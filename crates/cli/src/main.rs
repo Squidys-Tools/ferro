@@ -1,0 +1,382 @@
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand, ValueEnum};
+use ferro_core::Core;
+use ferro_core::content::{ContentKind, ContentManifest};
+use ferro_core::core::SearchKind;
+use ferro_core::download::{ProgressFn, Verify};
+use ferro_core::instance::LoaderKind;
+
+#[derive(Parser)]
+#[command(name = "ferro", version, about = "A fast, light Minecraft launcher")]
+struct Cli {
+    /// Data directory (defaults to %APPDATA%\ferro, or FERRO_HOME).
+    #[arg(long, global = true)]
+    root: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// List Minecraft versions.
+    Versions {
+        #[arg(long)]
+        snapshots: bool,
+    },
+    /// List loader versions for a Minecraft version.
+    Loaders { loader: LoaderArg, minecraft: String },
+    /// Create an instance.
+    Create {
+        name: String,
+        /// Minecraft version, `latest` or `snapshot`.
+        #[arg(long, default_value = "latest")]
+        mc: String,
+        #[arg(long, value_enum, default_value_t = LoaderChoice::Vanilla)]
+        loader: LoaderChoice,
+        /// Loader version; defaults to the newest stable one.
+        #[arg(long)]
+        loader_version: Option<String>,
+    },
+    /// List instances.
+    List,
+    /// Manage accounts.
+    Account {
+        #[command(subcommand)]
+        command: AccountCmd,
+    },
+    /// Launch an instance by id or name.
+    Launch {
+        instance: String,
+        #[arg(long)]
+        account: Option<String>,
+        /// Re-hash every file and rebuild the launch plan.
+        #[arg(long)]
+        verify: bool,
+        /// Return as soon as the game starts instead of waiting for it to exit.
+        #[arg(long)]
+        detach: bool,
+    },
+    /// Search Modrinth.
+    Search {
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long, value_enum, default_value_t = KindArg::Mod)]
+        kind: KindArg,
+        /// Only show results compatible with this instance.
+        #[arg(long)]
+        instance: Option<String>,
+    },
+    /// List an instance's mods, resource packs and shaders.
+    Content { instance: String },
+    /// Install a Modrinth project (slug or id) and its required dependencies into an instance.
+    Install {
+        instance: String,
+        project: String,
+        #[arg(long)]
+        version: Option<String>,
+    },
+    /// Remove a file from an instance (plus dependencies nothing else needs).
+    Remove {
+        instance: String,
+        file: String,
+        #[arg(long, value_enum, default_value_t = ContentArg::Mod)]
+        kind: ContentArg,
+    },
+    /// Enable or disable a file.
+    Toggle {
+        instance: String,
+        file: String,
+        #[arg(long, value_enum, default_value_t = ContentArg::Mod)]
+        kind: ContentArg,
+        #[arg(long)]
+        off: bool,
+    },
+    /// Check for updates; `--apply` installs them.
+    Updates {
+        instance: String,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Delete an instance (worlds included) and the files only it used.
+    Delete {
+        instance: String,
+        /// Required: deleting can't be undone.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Remove unused mods, libraries, assets and Java runtimes.
+    Clean,
+    /// List a Modrinth project's versions (filtered for an instance if given).
+    ProjectVersions {
+        project: String,
+        #[arg(long)]
+        instance: Option<String>,
+    },
+    /// Modpacks (.mrpack).
+    Modpack {
+        #[command(subcommand)]
+        command: ModpackCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModpackCmd {
+    /// Install a modpack from Modrinth as a new instance.
+    Install {
+        project: String,
+        #[arg(long)]
+        version: Option<String>,
+    },
+    /// Create an instance from a local .mrpack file.
+    Import { file: PathBuf },
+    /// Export an instance as a .mrpack file.
+    Export { instance: String, out: PathBuf },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum KindArg {
+    Mod,
+    Resourcepack,
+    Shader,
+    Modpack,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ContentArg {
+    Mod,
+    Resourcepack,
+    Shader,
+}
+
+impl From<KindArg> for SearchKind {
+    fn from(k: KindArg) -> Self {
+        match k {
+            KindArg::Mod => SearchKind::Mod,
+            KindArg::Resourcepack => SearchKind::Resourcepack,
+            KindArg::Shader => SearchKind::Shader,
+            KindArg::Modpack => SearchKind::Modpack,
+        }
+    }
+}
+
+impl From<ContentArg> for ContentKind {
+    fn from(k: ContentArg) -> Self {
+        match k {
+            ContentArg::Mod => ContentKind::Mod,
+            ContentArg::Resourcepack => ContentKind::Resourcepack,
+            ContentArg::Shader => ContentKind::Shader,
+        }
+    }
+}
+
+fn human(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
+        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
+        b => format!("{:.1} KB", b as f64 / 1024.0),
+    }
+}
+
+fn print_content(m: &ContentManifest) {
+    for e in &m.entries {
+        let flags = format!("{}{}", if e.enabled { "" } else { " [disabled]" }, if e.dependency { " [dependency]" } else { "" });
+        println!("{:<13} {:<32} {:<28} {}{flags}", e.kind.dir(), e.title, e.version_number.as_deref().unwrap_or("-"), e.file_name);
+    }
+}
+
+#[derive(Subcommand)]
+enum AccountCmd {
+    /// Sign in with a Microsoft account (device code).
+    Login,
+    /// Add an offline account for local development (singleplayer only).
+    Offline { name: String },
+    List,
+    /// Make an account the default.
+    Use { account: String },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum LoaderArg {
+    Fabric,
+    Quilt,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum LoaderChoice {
+    Vanilla,
+    Fabric,
+    Quilt,
+}
+
+impl From<LoaderArg> for LoaderKind {
+    fn from(l: LoaderArg) -> Self {
+        match l {
+            LoaderArg::Fabric => LoaderKind::Fabric,
+            LoaderArg::Quilt => LoaderKind::Quilt,
+        }
+    }
+}
+
+impl LoaderChoice {
+    fn kind(self) -> Option<LoaderKind> {
+        match self {
+            LoaderChoice::Vanilla => None,
+            LoaderChoice::Fabric => Some(LoaderKind::Fabric),
+            LoaderChoice::Quilt => Some(LoaderKind::Quilt),
+        }
+    }
+}
+
+/// One status line covering every stage that is running in parallel, redrawn at most every 50 ms.
+fn progress_bar() -> ProgressFn {
+    let state = std::sync::Mutex::new((Vec::<(String, u64, u64)>::new(), std::time::Instant::now()));
+    Arc::new(move |stage, done, total| {
+        let mut state = state.lock().unwrap();
+        match state.0.iter_mut().find(|s| s.0 == stage) {
+            Some(s) => (s.1, s.2) = (done, total),
+            None => state.0.push((stage.to_string(), done, total)),
+        }
+        if done != total && state.1.elapsed().as_millis() < 50 {
+            return;
+        }
+        state.1 = std::time::Instant::now();
+        let line: Vec<String> = state.0.iter().map(|(s, d, t)| format!("{s} {d}/{t}")).collect();
+        eprint!("\r{:<100}", line.join("  |  "));
+        let _ = std::io::stderr().flush();
+    })
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let core = Core::new(cli.root)?;
+    match cli.command {
+        Cmd::Versions { snapshots } => {
+            for v in core.versions(snapshots).await? {
+                println!("{:<24} {}", v.id, v.kind);
+            }
+        }
+        Cmd::Loaders { loader, minecraft } => {
+            for v in core.loader_versions(loader.into(), &minecraft).await? {
+                println!("{:<24} {}", v.version, if v.stable { "stable" } else { "" });
+            }
+        }
+        Cmd::Create { name, mc, loader, loader_version } => {
+            let i = core.create_instance(&name, &mc, loader.kind(), loader_version).await?;
+            println!("created `{}` ({} {:?}) at {}", i.id, i.config.minecraft, i.config.loader, i.dir.display());
+        }
+        Cmd::List => {
+            for i in core.instances()? {
+                let loader = i.config.loader.kind_and_version().map_or("vanilla".to_string(), |(k, v)| format!("{} {v}", k.as_str()));
+                println!("{:<24} {:<24} {:<10} {loader}", i.id, i.config.name, i.config.minecraft);
+            }
+        }
+        Cmd::Account { command } => match command {
+            AccountCmd::Login => {
+                let account = core
+                    .login_microsoft(|code| {
+                        eprintln!("Open {} and enter code {}", code.verification_uri, code.user_code);
+                    })
+                    .await?;
+                println!("signed in as {}", account.name);
+            }
+            AccountCmd::Offline { name } => {
+                let a = core.add_offline(&name).await?;
+                println!("added offline account {} ({})", a.name, a.uuid);
+            }
+            AccountCmd::List => {
+                let store = core.accounts()?;
+                for a in &store.accounts {
+                    let mark = if store.default.as_deref() == Some(&a.uuid) { "*" } else { " " };
+                    let kind = match a.kind {
+                        ferro_core::auth::AccountKind::Microsoft { .. } => "microsoft",
+                        ferro_core::auth::AccountKind::Offline => "offline",
+                    };
+                    println!("{mark} {:<20} {} {kind}", a.name, a.uuid);
+                }
+            }
+            AccountCmd::Use { account } => {
+                core.set_default_account(&account).await?;
+                println!("default account set");
+            }
+        },
+        Cmd::Launch { instance, account, verify, detach } => {
+            let verify = if verify { Verify::Hash } else { Verify::Size };
+            let mut launched = core.launch(&instance, account.as_deref(), verify, &progress_bar()).await?;
+            let t = launched.timings;
+            eprintln!(
+                "\nlaunched pid {} ({} path, prepare {} ms, spawn {} ms)",
+                launched.child.id(),
+                if t.fast_path { "fast" } else { "full" },
+                t.prepare_ms,
+                t.spawn_ms
+            );
+            if !detach {
+                let status = tokio::task::spawn_blocking(move || launched.child.wait()).await??;
+                eprintln!("game exited: {status}");
+            }
+        }
+        Cmd::Search { query, kind, instance } => {
+            let r = core.search(&query, kind.into(), instance.as_deref(), 0).await?;
+            for h in r.hits {
+                println!("{:<28} {:<36} {:>10} downloads  by {}", h.slug, h.title, h.downloads, h.author);
+            }
+            eprintln!("{} results", r.total_hits);
+        }
+        Cmd::Content { instance } => print_content(&core.content(&instance).await?),
+        Cmd::Install { instance, project, version } => {
+            let m = core.install_content(&instance, &project, version.as_deref(), &progress_bar()).await?;
+            eprintln!();
+            print_content(&m);
+        }
+        Cmd::Remove { instance, file, kind } => print_content(&core.remove_content(&instance, kind.into(), &file).await?),
+        Cmd::Toggle { instance, file, kind, off } => print_content(&core.set_content_enabled(&instance, kind.into(), &file, !off).await?),
+        Cmd::Updates { instance, apply } => {
+            let updates = core.check_updates(&instance).await?;
+            for u in &updates {
+                println!("{:<32} {} -> {}", u.title, u.current.as_deref().unwrap_or("?"), u.new_version_number);
+            }
+            eprintln!("{} update(s)", updates.len());
+            if apply && !updates.is_empty() {
+                print_content(&core.apply_updates(&instance, &progress_bar()).await?);
+            }
+        }
+        Cmd::Delete { instance, yes } => {
+            if !yes {
+                anyhow::bail!("this deletes `{instance}` and its worlds; pass --yes to confirm");
+            }
+            let freed = core.delete_instance(&instance).await?;
+            println!("deleted `{instance}`; freed {} from the store", human(freed.bytes));
+        }
+        Cmd::Clean => {
+            let freed = core.clean_all().await?;
+            println!("removed {} files, freed {}", freed.files, human(freed.bytes));
+        }
+        Cmd::ProjectVersions { project, instance } => {
+            for v in core.project_versions(&project, instance.as_deref()).await? {
+                println!("{:<10} {:<36} {:<8} {} [{}]", v.id, v.version_number, v.version_type, v.game_versions.join(","), v.loaders.join(","));
+            }
+        }
+        Cmd::Modpack { command } => match command {
+            ModpackCmd::Install { project, version } => {
+                let i = core.install_modpack(&project, version.as_deref(), &progress_bar()).await?;
+                eprintln!("
+created `{}` at {}", i.id, i.dir.display());
+            }
+            ModpackCmd::Import { file } => {
+                let i = core.import_modpack(&file, &progress_bar()).await?;
+                eprintln!("
+created `{}` at {}", i.id, i.dir.display());
+            }
+            ModpackCmd::Export { instance, out } => {
+                core.export_modpack(&instance, &out).await?;
+                eprintln!("wrote {}", out.display());
+            }
+        },
+    }
+    Ok(())
+}

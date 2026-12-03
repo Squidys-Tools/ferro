@@ -1,0 +1,367 @@
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::auth::{self, Account, AccountStore, DeviceCode};
+use crate::content::{self, ContentKind, ContentManifest, Update};
+use crate::download::{ProgressFn, Verify};
+use crate::instance::{self, Instance, InstanceConfig, Loader, LoaderKind};
+use crate::launch::{self, Launched};
+use crate::meta::{LoaderVersion, Meta};
+use crate::gc::{self, CleanReport};
+use crate::icons;
+use crate::modrinth::{Modrinth, SearchFilter, SearchResults, Version};
+use crate::mrpack;
+use crate::paths::Paths;
+
+/// Folder inside `instances/` that deleted instances are moved to before removal.
+const TRASH: &str = ".trash";
+
+/// Launcher-wide settings from `<root>/config.toml`.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Azure app (client) id used for Microsoft sign-in. `FERRO_MSA_CLIENT_ID` overrides it.
+    pub msa_client_id: Option<String>,
+    /// UI theme file stem (`themes/<theme>.json`).
+    pub theme: Option<String>,
+    pub on_launch: OnLaunch,
+}
+
+/// What the launcher window does once the game is running.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OnLaunch {
+    /// Stay open.
+    KeepOpen,
+    /// Release the window and GPU resources until the game exits, leaving only a tray icon.
+    #[default]
+    Hide,
+    /// Quit the launcher; the game keeps running.
+    Exit,
+}
+
+/// What to search Modrinth for.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchKind {
+    Mod,
+    Resourcepack,
+    Shader,
+    Modpack,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VersionSummary {
+    pub id: String,
+    pub kind: String,
+    pub release_time: String,
+}
+
+/// Everything the CLI and the UI can do. Owns the HTTP client so connections are reused across operations.
+pub struct Core {
+    pub paths: Paths,
+    pub http: reqwest::Client,
+    config: std::sync::Mutex<Config>,
+    accounts_lock: tokio::sync::Mutex<()>,
+    /// Serialises edits to instance content manifests.
+    content_lock: tokio::sync::Mutex<()>,
+    /// Anything that downloads into the shared store or game files holds this for reading; cleanup holds it for
+    /// writing, so it never deletes a file that's downloaded but not linked or recorded in a plan yet.
+    storage_lock: tokio::sync::RwLock<()>,
+}
+
+impl Core {
+    pub fn new(root: Option<PathBuf>) -> Result<Self> {
+        let paths = Paths::resolve(root)?;
+        std::fs::create_dir_all(&paths.root).with_context(|| format!("creating {}", paths.root.display()))?;
+        let config = match std::fs::read_to_string(paths.config()) {
+            Ok(text) => toml::from_str(&text).context("parsing config.toml")?,
+            Err(_) => Config::default(),
+        };
+        Ok(Self {
+            paths,
+            http: crate::download::client(),
+            config: std::sync::Mutex::new(config),
+            accounts_lock: Default::default(),
+            content_lock: Default::default(),
+            storage_lock: Default::default(),
+        })
+    }
+
+    fn meta(&self) -> Meta<'_> {
+        Meta { http: &self.http, paths: &self.paths }
+    }
+
+    pub fn msa_client_id(&self) -> Option<String> {
+        std::env::var("FERRO_MSA_CLIENT_ID").ok().filter(|s| !s.is_empty()).or_else(|| self.config().msa_client_id)
+    }
+
+    pub fn config(&self) -> Config {
+        self.config.lock().expect("config lock").clone()
+    }
+
+    /// Applies `edit` and writes `config.toml`.
+    pub fn update_config(&self, edit: impl FnOnce(&mut Config)) -> Result<Config> {
+        let mut config = self.config.lock().expect("config lock");
+        edit(&mut config);
+        std::fs::write(self.paths.config(), toml::to_string_pretty(&*config)?)?;
+        Ok(config.clone())
+    }
+
+    pub async fn versions(&self, snapshots: bool) -> Result<Vec<VersionSummary>> {
+        let manifest = self.meta().manifest(false).await?;
+        Ok(manifest
+            .versions
+            .into_iter()
+            .filter(|v| snapshots || v.kind == "release")
+            .map(|v| VersionSummary { id: v.id, kind: v.kind, release_time: v.release_time })
+            .collect())
+    }
+
+    pub async fn loader_versions(&self, kind: LoaderKind, minecraft: &str) -> Result<Vec<LoaderVersion>> {
+        self.meta().loader_versions(kind, minecraft).await
+    }
+
+    /// Creates an instance. `minecraft` may be `latest`/`snapshot`; a missing loader version picks the newest stable one.
+    pub async fn create_instance(
+        &self,
+        name: &str,
+        minecraft: &str,
+        loader: Option<LoaderKind>,
+        loader_version: Option<String>,
+    ) -> Result<Instance> {
+        let manifest = self.meta().manifest(false).await?;
+        let minecraft = manifest.find(minecraft)?.id.clone();
+        let loader = match loader {
+            None => Loader::Vanilla,
+            Some(kind) => {
+                let version = match loader_version {
+                    Some(v) => v,
+                    None => self.meta().latest_loader(kind, &minecraft).await?,
+                };
+                kind.with_version(version)
+            }
+        };
+        let config = InstanceConfig { name: name.to_string(), minecraft, loader, java: Default::default(), window: None, modpack: None };
+        instance::create(&self.paths, config)
+    }
+
+    pub fn instances(&self) -> Result<Vec<Instance>> {
+        instance::list(&self.paths)
+    }
+
+    pub fn accounts(&self) -> Result<AccountStore> {
+        AccountStore::load(&self.paths)
+    }
+
+    async fn update_accounts<T>(&self, f: impl FnOnce(&mut AccountStore) -> Result<T>) -> Result<T> {
+        let _guard = self.accounts_lock.lock().await;
+        let mut store = AccountStore::load(&self.paths)?;
+        let out = f(&mut store)?;
+        store.save(&self.paths)?;
+        Ok(out)
+    }
+
+    pub async fn login_microsoft(&self, on_code: impl FnOnce(&DeviceCode)) -> Result<Account> {
+        let client_id = self
+            .msa_client_id()
+            .context("set `msa_client_id` in config.toml (or FERRO_MSA_CLIENT_ID) to your Azure app id")?;
+        let account = auth::login_microsoft(&self.http, &client_id, on_code).await?;
+        self.update_accounts(|s| {
+            s.upsert(account.clone());
+            Ok(())
+        })
+        .await?;
+        Ok(account)
+    }
+
+    pub async fn add_offline(&self, name: &str) -> Result<Account> {
+        let account = auth::offline(name);
+        self.update_accounts(|s| {
+            s.upsert(account.clone());
+            Ok(())
+        })
+        .await?;
+        Ok(account)
+    }
+
+    pub async fn set_default_account(&self, which: &str) -> Result<()> {
+        self.update_accounts(|s| {
+            let uuid = s.select(Some(which))?.uuid.clone();
+            s.default = Some(uuid);
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn launch(&self, instance: &str, account: Option<&str>, verify: Verify, progress: &ProgressFn) -> Result<Launched> {
+        let instance = instance::find(&self.paths, instance)?;
+        let client_id = self.msa_client_id();
+        let auth = {
+            let _guard = self.accounts_lock.lock().await;
+            let mut store = AccountStore::load(&self.paths)?;
+            let account = store.select(account)?;
+            let (auth, changed) = auth::launch_auth(&self.http, client_id.as_deref(), account).await?;
+            if changed {
+                store.save(&self.paths)?;
+            }
+            auth
+        };
+        let _storage = self.storage_lock.read().await;
+        launch::launch(&self.http, &self.paths, &instance, &auth, verify, progress).await
+    }
+}
+
+impl Core {
+    fn instance(&self, id: &str) -> Result<Instance> {
+        instance::find(&self.paths, id)
+    }
+
+    /// Searches Modrinth. With an instance, results are limited to its Minecraft version and loader.
+    pub async fn search(&self, query: &str, kind: SearchKind, instance: Option<&str>, offset: u32) -> Result<SearchResults> {
+        let instance = instance.map(|i| self.instance(i)).transpose()?;
+        let (project_type, loaders): (&str, &[&str]) = match (kind, &instance) {
+            (SearchKind::Modpack, _) => ("modpack", &["fabric", "quilt"]),
+            (SearchKind::Mod, Some(i)) => ("mod", ContentKind::Mod.loaders(&i.config.loader)),
+            (SearchKind::Mod, None) => ("mod", &["fabric", "quilt"]),
+            (SearchKind::Resourcepack, _) => ("resourcepack", &[]),
+            (SearchKind::Shader, _) => ("shader", &[]),
+        };
+        let game_version = instance.as_ref().filter(|_| kind != SearchKind::Modpack).map(|i| i.config.minecraft.as_str());
+        let filter = SearchFilter { project_type, game_version, loaders };
+        Modrinth { http: &self.http }.search(query, &filter, offset, 20).await
+    }
+
+    pub async fn content(&self, instance: &str) -> Result<ContentManifest> {
+        let instance = self.instance(instance)?;
+        let _guard = self.content_lock.lock().await;
+        content::sync(&self.http, &instance).await
+    }
+
+    pub async fn install_content(&self, instance: &str, project: &str, version: Option<&str>, progress: &ProgressFn) -> Result<ContentManifest> {
+        let instance = self.instance(instance)?;
+        let manifest = {
+            let _storage = self.storage_lock.read().await;
+            let _guard = self.content_lock.lock().await;
+            content::install(&self.http, &self.paths, &instance, Some(project), version, true, progress).await?
+        };
+        self.clean_store().await?;
+        Ok(manifest)
+    }
+
+    pub async fn remove_content(&self, instance: &str, kind: ContentKind, file_name: &str) -> Result<ContentManifest> {
+        let instance = self.instance(instance)?;
+        let manifest = {
+            let _guard = self.content_lock.lock().await;
+            content::remove(&instance, kind, file_name)?
+        };
+        self.clean_store().await?;
+        Ok(manifest)
+    }
+
+    pub async fn set_content_enabled(&self, instance: &str, kind: ContentKind, file_name: &str, enabled: bool) -> Result<ContentManifest> {
+        let instance = self.instance(instance)?;
+        let _guard = self.content_lock.lock().await;
+        content::set_enabled(&instance, kind, file_name, enabled)
+    }
+
+    pub async fn check_updates(&self, instance: &str) -> Result<Vec<Update>> {
+        let instance = self.instance(instance)?;
+        let _guard = self.content_lock.lock().await;
+        content::check_updates(&self.http, &instance).await
+    }
+
+    pub async fn apply_updates(&self, instance: &str, progress: &ProgressFn) -> Result<ContentManifest> {
+        let instance = self.instance(instance)?;
+        let manifest = {
+            let _storage = self.storage_lock.read().await;
+            let _guard = self.content_lock.lock().await;
+            content::apply_updates(&self.http, &self.paths, &instance, progress).await?
+        };
+        self.clean_store().await?;
+        Ok(manifest)
+    }
+
+    pub async fn import_modpack(&self, path: &std::path::Path, progress: &ProgressFn) -> Result<Instance> {
+        let _storage = self.storage_lock.read().await;
+        mrpack::import(&self.http, &self.paths, path, None, progress).await
+    }
+
+    pub async fn install_modpack(&self, project: &str, version: Option<&str>, progress: &ProgressFn) -> Result<Instance> {
+        let instance = {
+            let _storage = self.storage_lock.read().await;
+            mrpack::install_from_modrinth(&self.http, &self.paths, project, version, progress).await?
+        };
+        // The downloaded .mrpack itself is no longer needed.
+        self.clean_store().await?;
+        Ok(instance)
+    }
+
+    pub async fn export_modpack(&self, instance: &str, out: &std::path::Path) -> Result<()> {
+        let instance = self.instance(instance)?;
+        let out = out.to_path_buf();
+        let _guard = self.content_lock.lock().await;
+        tokio::task::spawn_blocking(move || mrpack::export(&instance, &out)).await?
+    }
+}
+
+impl Core {
+    /// Removes store files that no instance links to.
+    pub async fn clean_store(&self) -> Result<CleanReport> {
+        let _storage = self.storage_lock.write().await;
+        let paths = self.paths.clone();
+        tokio::task::spawn_blocking(move || gc::clean_store(&paths)).await?
+    }
+
+    /// Store cleanup plus libraries, client jars, assets and Java runtimes that no launch plan needs.
+    pub async fn clean_all(&self) -> Result<CleanReport> {
+        let _storage = self.storage_lock.write().await;
+        let paths = self.paths.clone();
+        tokio::task::spawn_blocking(move || {
+            let trash = paths.instances().join(TRASH);
+            if trash.exists() {
+                let _ = std::fs::remove_dir_all(&trash);
+            }
+            let mut report = gc::clean_store(&paths)?;
+            report += gc::clean_game_files(&paths)?;
+            Ok(report)
+        })
+        .await?
+    }
+
+    /// Deletes an instance's folder (worlds included) and the store files only it used.
+    ///
+    /// The folder is first renamed into `instances/.trash`. That either succeeds as a whole or fails while the game
+    /// (or a helper it started) still has files open, so a failed delete never leaves half an instance behind.
+    /// Anything the final removal can't delete stays in the trash and is swept by `clean_all`.
+    pub async fn delete_instance(&self, id: &str) -> Result<CleanReport> {
+        let instance = self.instance(id)?;
+        {
+            let _guard = self.content_lock.lock().await;
+            let trash = self.paths.instances().join(TRASH);
+            std::fs::create_dir_all(&trash)?;
+            let target = trash.join(format!("{}-{}", instance.id, uuid::Uuid::new_v4().simple()));
+            std::fs::rename(&instance.dir, &target)
+                .with_context(|| format!("can't delete `{}` while its files are in use; close the game first", instance.config.name))?;
+            let _ = std::fs::remove_dir_all(&target);
+        }
+        self.clean_store().await
+    }
+
+    /// Versions of a project, newest first. With an instance, only versions that run in it.
+    pub async fn project_versions(&self, project: &str, instance: Option<&str>) -> Result<Vec<Version>> {
+        let mr = Modrinth { http: &self.http };
+        let Some(instance) = instance.map(|i| self.instance(i)).transpose()? else {
+            return mr.project_versions(project, &[], &[]).await;
+        };
+        let p = mr.project(project).await?;
+        let loaders = ContentKind::from_project_type(&p.project_type).map_or(&[][..], |k| k.loaders(&instance.config.loader));
+        mr.project_versions(&p.id, loaders, &[&instance.config.minecraft]).await
+    }
+
+    pub async fn icon(&self, url: &str, size: u32) -> Result<icons::Icon> {
+        icons::load(&self.http, &self.paths, url, size).await
+    }
+}

@@ -1,0 +1,379 @@
+package ferro_ui
+
+import "base:runtime"
+import "core:os"
+import "core:path/filepath"
+import "core:strings"
+import win "core:sys/windows"
+
+App :: struct {
+	hwnd:            win.HWND,
+	gfx:             Gfx,
+	fonts:           Fonts,
+	theme:           Theme,
+	themes_dir:      string,
+	theme_names:     []string,
+	theme_watch:     win.HANDLE,
+	theme_file:      string,
+	core:            Core,
+	core_error:      string,
+	dirty:           bool,
+	page:            Page,
+	tab:             Tab,
+	status:          string,
+	error:           string,
+	// instances and accounts
+	instances:       [dynamic]Instance,
+	instances_store: Store,
+	selected:        int,
+	pending_select:  string,
+	accounts:        [dynamic]Account,
+	accounts_store:  Store,
+	default_account: string,
+	versions:        [dynamic]string,
+	versions_store:  Store,
+	launch:          Launch,
+	// create page
+	new_name:        Text_Field,
+	version_index:   int,
+	loader_index:    int,
+	// settings page
+	offline_name:    Text_Field,
+	device_code:     string,
+	device_uri:      string,
+	on_launch:       On_Launch,
+	config_loaded:   bool,
+	// content and Modrinth
+	content:         [dynamic]Content_Entry,
+	content_store:   Store,
+	content_for:     string,
+	updates:         [dynamic]Update_Info,
+	updates_store:   Store,
+	updates_checked: bool,
+	hits:            [dynamic]Hit,
+	hits_store:      Store,
+	hits_total:      int,
+	search_field:    Text_Field,
+	search_kind:     int,
+	search_req:      u64,
+	search_key:      string,
+	search_loading:  bool,
+	op:              Operation,
+	op_project:      string,
+	op_stage:        string,
+	icons:           Icons,
+	dialog:          Dialog,
+	clean_result:    string,
+	// game mode
+	game_mode:       bool,
+}
+
+app: App
+
+TRAY_MESSAGE :: win.WM_APP + 1
+
+replace :: proc(dst: ^string, src: string) {
+	delete(dst^)
+	dst^ = strings.clone(src)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Theme
+
+apply_theme :: proc(name: string) {
+	path, _ := filepath.join({app.themes_dir, concat({name, ".json"})}, context.temp_allocator)
+	theme, ok := theme_load(path)
+	if !ok {
+		return
+	}
+	theme_destroy(&app.theme)
+	app.theme = theme
+	if name != app.theme_file {replace(&app.theme_file, name)}
+	rebake_fonts()
+	apply_title_bar()
+	app.dirty = true
+}
+
+// The title bar follows the theme too.
+apply_title_bar :: proc() {
+	dark := win.BOOL(app.theme.dark)
+	win.DwmSetWindowAttribute(app.hwnd, 20, &dark, size_of(dark)) // DWMWA_USE_IMMERSIVE_DARK_MODE
+	caption := colorref(app.theme.colors.caption)
+	text := colorref(app.theme.colors.text)
+	win.DwmSetWindowAttribute(app.hwnd, 35, &caption, size_of(caption)) // DWMWA_CAPTION_COLOR
+	win.DwmSetWindowAttribute(app.hwnd, 36, &text, size_of(text)) // DWMWA_TEXT_COLOR
+}
+
+colorref :: proc(c: Color) -> u32 {
+	return u32(c.r * 255) | u32(c.g * 255) << 8 | u32(c.b * 255) << 16
+}
+
+// Bakes the font atlas and uploads it; the CPU copy is freed straight away since only the GPU needs it.
+rebake_fonts :: proc() {
+	if app.gfx.device == nil {
+		return
+	}
+	fonts, ok := fonts_bake(app.theme, ui.scale)
+	if !ok {
+		return
+	}
+	gfx_set_atlas(&app.gfx, fonts.pixels, ATLAS_SIZE, ATLAS_SIZE)
+	delete(fonts.pixels)
+	fonts.pixels = nil
+	app.fonts = fonts
+}
+
+find_themes_dir :: proc() -> string {
+	dir, _ := os.get_executable_directory(context.temp_allocator)
+	for _ in 0 ..< 6 {
+		candidate, _ := filepath.join({dir, "themes"}, context.temp_allocator)
+		if os.exists(candidate) {
+			return strings.clone(candidate)
+		}
+		dir = filepath.dir(dir)
+	}
+	return ""
+}
+
+current_theme_index :: proc() -> int {
+	for n, i in app.theme_names {
+		if n == app.theme_file {return i}
+	}
+	return 0
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// File dialogs
+
+file_dialog :: proc(save: bool, default_name := "") -> (path: string, ok: bool) {
+	buf: [1024]u16
+	if save {
+		name := win.utf8_to_utf16(default_name, context.temp_allocator)
+		copy(buf[:len(buf) - 1], name)
+	}
+	filter := win.utf8_to_wstring("Modrinth modpack (*.mrpack)\x00*.mrpack\x00", context.temp_allocator)
+	ofn := win.OPENFILENAMEW {
+		lStructSize = size_of(win.OPENFILENAMEW),
+		hwndOwner   = app.hwnd,
+		lpstrFilter = filter,
+		lpstrFile   = &buf[0],
+		nMaxFile    = len(buf),
+		lpstrDefExt = win.utf8_to_wstring("mrpack", context.temp_allocator),
+		Flags       = win.OFN_NOCHANGEDIR | (win.OFN_OVERWRITEPROMPT | win.OFN_PATHMUSTEXIST if save else win.OFN_FILEMUSTEXIST | win.OFN_PATHMUSTEXIST),
+	}
+	picked := win.GetSaveFileNameW(&ofn) if save else win.GetOpenFileNameW(&ofn)
+	// The dialog swallows the mouse-up, so don't leave a widget pressed.
+	ui.active, ui.mouse_down = 0, false
+	if !picked {
+		return "", false
+	}
+	n := 0
+	for n < len(buf) && buf[n] != 0 {n += 1}
+	text, err := win.utf16_to_utf8(buf[:n], context.temp_allocator)
+	return text, err == nil
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Game mode: while the game runs, the launcher gives back its window, GPU device and caches, keeping only the
+// core (to notice the game exiting) and a tray icon.
+
+tray_icon :: proc(add: bool) {
+	nid := win.NOTIFYICONDATAW {
+		cbSize           = size_of(win.NOTIFYICONDATAW),
+		hWnd             = app.hwnd,
+		uID              = 1,
+		uFlags           = win.NIF_MESSAGE | win.NIF_ICON | win.NIF_TIP,
+		uCallbackMessage = TRAY_MESSAGE,
+		hIcon            = win.LoadIconW(nil, cstring16(win._IDI_APPLICATION)),
+	}
+	tip := win.utf8_to_utf16("ferro - game running (click to open)", context.temp_allocator)
+	copy(nid.szTip[:len(nid.szTip) - 1], tip)
+	win.Shell_NotifyIconW(win.NIM_ADD if add else win.NIM_DELETE, &nid)
+}
+
+enter_game_mode :: proc() {
+	if app.game_mode {
+		return
+	}
+	app.game_mode = true
+	win.ShowWindow(app.hwnd, win.SW_HIDE)
+	gfx_shutdown(&app.gfx)
+	icons_reset()
+	tray_icon(true)
+	free_all(context.temp_allocator)
+	// Hand the now-unused pages back to Windows right away.
+	win.SetProcessWorkingSetSizeEx(win.GetCurrentProcess(), ~uint(0), ~uint(0), 0)
+}
+
+leave_game_mode :: proc() {
+	if !app.game_mode {
+		return
+	}
+	app.game_mode = false
+	tray_icon(false)
+	if !gfx_init(&app.gfx, app.hwnd) {
+		replace(&app.core_error, "Direct3D 11 could not be restarted")
+	}
+	rc: win.RECT
+	win.GetClientRect(app.hwnd, &rc)
+	gfx_resize(&app.gfx, u32(rc.right - rc.left), u32(rc.bottom - rc.top))
+	rebake_fonts()
+	win.ShowWindow(app.hwnd, win.SW_SHOW)
+	win.SetForegroundWindow(app.hwnd)
+	app.dirty = true
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Window
+
+wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lparam: win.LPARAM) -> win.LRESULT {
+	context = runtime.default_context()
+	switch msg {
+	case win.WM_SIZE:
+		gfx_resize(&app.gfx, u32(win.LOWORD(lparam)), u32(win.HIWORD(lparam)))
+		app.dirty = true
+		if app.gfx.rtv != nil {frame()} // keep painting during interactive resize
+		return 0
+	case win.WM_MOUSEMOVE:
+		ui.mouse = {f32(win.GET_X_LPARAM(lparam)), f32(win.GET_Y_LPARAM(lparam))}
+		app.dirty = true
+	case win.WM_LBUTTONDOWN:
+		win.SetCapture(hwnd)
+		ui.mouse_down, ui.mouse_pressed = true, true
+		app.dirty = true
+	case win.WM_LBUTTONUP:
+		win.ReleaseCapture()
+		ui.mouse_down, ui.mouse_released = false, true
+		app.dirty = true
+	case win.WM_MOUSEWHEEL:
+		ui.wheel += f32(win.GET_WHEEL_DELTA_WPARAM(wparam)) / win.WHEEL_DELTA
+		app.dirty = true
+		return 0
+	case win.WM_CHAR:
+		append(&ui.typed, rune(wparam))
+		app.dirty = true
+	case win.WM_SETCURSOR:
+		if win.LOWORD(lparam) == win.HTCLIENT {
+			cursor := win.IDC_ARROW
+			switch ui.cursor {
+			case .Hand: cursor = win.IDC_HAND
+			case .Text: cursor = win.IDC_IBEAM
+			case .Arrow:
+			}
+			win.SetCursor(win.LoadCursorA(nil, cursor))
+			return 1
+		}
+	case win.WM_DPICHANGED:
+		ui.scale = f32(win.HIWORD(wparam)) / 96
+		suggested := (^win.RECT)(uintptr(lparam))
+		win.SetWindowPos(hwnd, nil, suggested.left, suggested.top, suggested.right - suggested.left, suggested.bottom - suggested.top, win.SWP_NOZORDER | win.SWP_NOACTIVATE)
+		rebake_fonts()
+		icons_reset()
+		app.dirty = true
+		return 0
+	case win.WM_KEYDOWN:
+		if wparam == win.VK_ESCAPE {
+			ui.escape = true
+			app.dirty = true
+		}
+	case TRAY_MESSAGE:
+		switch win.LOWORD(lparam) {
+		case win.WM_LBUTTONUP, win.WM_LBUTTONDBLCLK, win.WM_RBUTTONUP:
+			leave_game_mode()
+		}
+		return 0
+	case win.WM_ERASEBKGND:
+		return 1
+	case win.WM_PAINT:
+		ps: win.PAINTSTRUCT
+		win.BeginPaint(hwnd, &ps)
+		win.EndPaint(hwnd, &ps)
+		app.dirty = true
+		return 0
+	case win.WM_DESTROY:
+		if app.game_mode {tray_icon(false)}
+		win.PostQuitMessage(0)
+		return 0
+	}
+	return win.DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+main :: proc() {
+	win.SetProcessDpiAwarenessContext(win.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+	instance := win.HINSTANCE(win.GetModuleHandleW(nil))
+	class_name: cstring16 = "FerroWindow"
+	wc := win.WNDCLASSEXW {
+		cbSize        = size_of(win.WNDCLASSEXW),
+		style         = win.CS_HREDRAW | win.CS_VREDRAW,
+		lpfnWndProc   = wnd_proc,
+		hInstance     = instance,
+		hCursor       = win.LoadCursorA(nil, win.IDC_ARROW),
+		lpszClassName = class_name,
+	}
+	win.RegisterClassExW(&wc)
+	app.hwnd = win.CreateWindowExW(0, class_name, win.L("ferro"), win.WS_OVERLAPPEDWINDOW, win.CW_USEDEFAULT, win.CW_USEDEFAULT, 1100, 720, nil, nil, instance, nil)
+	ui.scale = f32(win.GetDpiForWindow(app.hwnd)) / 96
+	ui.clip = NO_CLIP_RECT
+	win.SetWindowPos(app.hwnd, nil, 0, 0, i32(1100 * ui.scale), i32(760 * ui.scale), win.SWP_NOMOVE | win.SWP_NOZORDER)
+
+	if !gfx_init(&app.gfx, app.hwnd) {
+		win.MessageBoxW(nil, win.L("Direct3D 11 initialisation failed."), win.L("ferro"), win.MB_ICONERROR)
+		return
+	}
+	app.theme = DEFAULT_THEME
+	app.themes_dir = find_themes_dir()
+	app.theme_names = theme_list(app.themes_dir)
+	rebake_fonts()
+	icons_reset()
+	apply_theme("sumi")
+
+	handles: [2]win.HANDLE
+	count: u32
+	if err, ok := core_open(&app.core); ok {
+		handles[count] = app.core.wait
+		count += 1
+		refresh_all()
+	} else {
+		app.core_error = err
+	}
+	if app.themes_dir != "" {
+		app.theme_watch = win.FindFirstChangeNotificationW((^u16)(rawptr(win.utf8_to_wstring(app.themes_dir))), false, win.FILE_NOTIFY_CHANGE_LAST_WRITE | win.FILE_NOTIFY_CHANGE_FILE_NAME)
+		if app.theme_watch != win.INVALID_HANDLE_VALUE {
+			handles[count] = app.theme_watch
+			count += 1
+		}
+	}
+
+	win.ShowWindow(app.hwnd, win.SW_SHOWDEFAULT)
+	// Idle costs nothing: the loop sleeps until input, a core event or a theme file change.
+	for {
+		msg: win.MSG
+		for win.PeekMessageW(&msg, nil, 0, 0, win.PM_REMOVE) {
+			if msg.message == win.WM_QUIT {
+				core_close(&app.core)
+				return
+			}
+			win.TranslateMessage(&msg)
+			win.DispatchMessageW(&msg)
+		}
+		for event in core_poll(&app.core) {
+			handle_event(event)
+			app.dirty = true
+		}
+		if app.dirty && !app.game_mode {
+			app.dirty = false
+			frame()
+			free_all(context.temp_allocator)
+			continue
+		}
+		free_all(context.temp_allocator)
+		wait := win.MsgWaitForMultipleObjects(count, &handles[0], false, win.INFINITE, win.QS_ALLINPUT)
+		if app.theme_watch != nil && count > 0 && wait == win.WAIT_OBJECT_0 + count - 1 && handles[count - 1] == app.theme_watch {
+			win.FindNextChangeNotification(app.theme_watch)
+			for n in app.theme_names {delete(n)}
+			delete(app.theme_names)
+			app.theme_names = theme_list(app.themes_dir)
+			if !app.game_mode {apply_theme(strings.clone(app.theme_file, context.temp_allocator))}
+		}
+	}
+}

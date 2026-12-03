@@ -1,0 +1,383 @@
+package ferro_ui
+
+// UI-side copies of core state, and the handler that applies core events to them.
+
+import "base:runtime"
+import "core:encoding/json"
+import "core:fmt"
+import vmem "core:mem/virtual"
+import "core:strings"
+import win "core:sys/windows"
+
+Instance :: struct {
+	id, name, minecraft, loader, loader_version, dir, modpack: string,
+}
+
+Account :: struct {
+	uuid, name, kind: string,
+}
+
+Content_Entry :: struct {
+	file_name, kind, title, version, project_id, icon_url: string,
+	enabled, dependency:                         bool,
+}
+
+Update_Info :: struct {
+	file_name, kind, version: string,
+}
+
+Hit :: struct {
+	project_id, title, description, author, icon_url: string,
+	downloads:                              u64,
+}
+
+// A long-running core request (install, update, modpack) whose progress the UI shows.
+Operation :: struct {
+	request: u64,
+	label:   string, // static text, e.g. "Installing"
+	done:    u64,
+	total:   u64,
+}
+
+Launch :: struct {
+	request: u64,
+	stage:   string,
+	done:    u64,
+	total:   u64,
+	running: bool,
+}
+
+Version_Row :: struct {
+	id, number, kind, games, loaders, date: string,
+}
+
+Dialog_Kind :: enum {
+	None,
+	Versions, // pick a version of `project_id` to install
+	Delete, // confirm deleting `instance`
+}
+
+Dialog :: struct {
+	kind:       Dialog_Kind,
+	project_id: string,
+	title:      string,
+	instance:   string, // target instance; empty for a modpack (which creates its own)
+	request:    u64,
+	loading:    bool,
+	rows:       [dynamic]Version_Row,
+	store:      Store,
+}
+
+open_dialog :: proc(kind: Dialog_Kind, title: string, instance := "", project_id := "") {
+	a := store_reset(&app.dialog.store)
+	app.dialog.kind = kind
+	app.dialog.title = strings.clone(title, a)
+	app.dialog.instance = strings.clone(instance, a)
+	app.dialog.project_id = strings.clone(project_id, a)
+	app.dialog.loading = kind == .Versions
+	clear(&app.dialog.rows)
+	ui.focus = 0
+	scroll_reset("versions")
+	if kind == .Versions {
+		app.dialog.request = send(struct {
+			op, project_id: string,
+			instance:       Maybe(string),
+		} {"list_project_versions", project_id, instance if instance != "" else nil})
+	}
+}
+
+close_dialog :: proc() {
+	app.dialog.kind = .None
+	app.dialog.request = 0
+}
+
+format_bytes :: proc(n: u64) -> string {
+	switch {
+	case n >= 1 << 30:
+		return fmt.tprintf("%.1f GB", f64(n) / f64(1 << 30))
+	case n >= 1 << 20:
+		return fmt.tprintf("%.1f MB", f64(n) / f64(1 << 20))
+	}
+	return fmt.tprintf("%.0f KB", f64(n) / 1024)
+}
+
+On_Launch :: enum {
+	Keep_Open,
+	Hide,
+	Exit,
+}
+
+ON_LAUNCH_IDS := [On_Launch]string {
+	.Keep_Open = "keep_open",
+	.Hide      = "hide",
+	.Exit      = "exit",
+}
+
+// A list of strings that are all freed together when the list is replaced.
+Store :: struct {
+	arena: vmem.Arena,
+}
+
+store_reset :: proc(s: ^Store) -> runtime.Allocator {
+	vmem.arena_free_all(&s.arena)
+	return vmem.arena_allocator(&s.arena)
+}
+
+store_allocator :: proc(s: ^Store) -> runtime.Allocator {
+	return vmem.arena_allocator(&s.arena)
+}
+
+selected_instance :: proc() -> (Instance, bool) {
+	if app.selected < len(app.instances) {
+		return app.instances[app.selected], true
+	}
+	return {}, false
+}
+
+send :: proc(command: any) -> u64 {
+	return core_send(&app.core, command)
+}
+
+op_start :: proc(request: u64, label: string, project := "") {
+	app.op = {request = request, label = label}
+	replace(&app.op_project, project)
+	replace(&app.op_stage, "")
+	replace(&app.error, "")
+}
+
+refresh_all :: proc() {
+	send(struct {op: string} {"get_config"})
+	send(struct {op: string} {"list_instances"})
+	send(struct {op: string} {"list_accounts"})
+	send(struct {op: string, snapshots: bool} {"list_versions", false})
+}
+
+request_content :: proc(instance: string) {
+	replace(&app.content_for, instance)
+	clear(&app.content)
+	clear(&app.updates)
+	app.updates_checked = false
+	send(struct {op, instance: string} {"list_content", instance})
+}
+
+search :: proc(instance: string, kind: string, offset: int) {
+	query := strings.trim_space(strings.to_string(app.search_field.text))
+	app.search_req = send(struct {
+		op, query, kind: string,
+		instance:        Maybe(string),
+		offset:          int,
+	} {"search", query, kind, instance if instance != "" else nil, offset})
+	replace(&app.search_key, concat({instance, "|", kind}))
+	app.search_loading = true
+	if offset == 0 {scroll_reset("results")}
+}
+
+handle_event :: proc(e: json.Object) {
+	request := u64(jnum(e, "request"))
+	switch jstr(e, "type") {
+	case "instances":
+		previous := app.instances[app.selected].id if app.selected < len(app.instances) else ""
+		target := strings.clone(app.pending_select if app.pending_select != "" else previous, context.temp_allocator)
+		replace(&app.pending_select, "")
+		a := store_reset(&app.instances_store)
+		clear(&app.instances)
+		for v in jarr(e, "instances") {
+			o := v.(json.Object) or_continue
+			append(&app.instances, Instance {
+				id = strings.clone(jstr(o, "id"), a),
+				name = strings.clone(jstr(o, "name"), a),
+				minecraft = strings.clone(jstr(o, "minecraft"), a),
+				loader = strings.clone(jstr(o, "loader"), a),
+				loader_version = strings.clone(jstr(o, "loader_version"), a),
+				dir = strings.clone(jstr(o, "dir"), a),
+				modpack = strings.clone(jstr(o, "modpack"), a),
+			})
+		}
+		app.selected = 0
+		for inst, i in app.instances {
+			if inst.id == target {app.selected = i}
+		}
+	case "instance_created":
+		o := e["instance"].(json.Object) or_else nil
+		app.page = .Instance
+		app.tab = .Overview
+		replace(&app.pending_select, jstr(o, "id"))
+		strings.builder_reset(&app.new_name.text)
+		send(struct {op: string} {"list_instances"})
+		if request == app.op.request {
+			app.op.request = 0
+			replace(&app.status, concat({"Created ", jstr(o, "name")}))
+		}
+	case "content":
+		if request == app.op.request {
+			app.op.request = 0
+			clear(&app.updates)
+		}
+		if jstr(e, "instance") != app.content_for {
+			return
+		}
+		a := store_reset(&app.content_store)
+		clear(&app.content)
+		for v in jarr(e, "entries") {
+			o := v.(json.Object) or_continue
+			append(&app.content, Content_Entry {
+				file_name = strings.clone(jstr(o, "file_name"), a),
+				kind = strings.clone(jstr(o, "kind"), a),
+				title = strings.clone(jstr(o, "title"), a),
+				version = strings.clone(jstr(o, "version"), a),
+				project_id = strings.clone(jstr(o, "project_id"), a),
+				icon_url = strings.clone(jstr(o, "icon_url"), a),
+				enabled = jbool(o, "enabled"),
+				dependency = jbool(o, "dependency"),
+			})
+		}
+	case "updates":
+		if request == app.op.request {app.op.request = 0}
+		if jstr(e, "instance") != app.content_for {
+			return
+		}
+		a := store_reset(&app.updates_store)
+		clear(&app.updates)
+		for v in jarr(e, "updates") {
+			o := v.(json.Object) or_continue
+			append(&app.updates, Update_Info {
+				file_name = strings.clone(jstr(o, "file_name"), a),
+				kind = strings.clone(jstr(o, "kind"), a),
+				version = strings.clone(jstr(o, "new_version_number"), a),
+			})
+		}
+		app.updates_checked = true
+	case "search_results":
+		if request != app.search_req {
+			return
+		}
+		a := store_allocator(&app.hits_store)
+		if jnum(e, "offset") == 0 {
+			a = store_reset(&app.hits_store)
+			clear(&app.hits)
+		}
+		for v in jarr(e, "hits") {
+			o := v.(json.Object) or_continue
+			append(&app.hits, Hit {
+				project_id = strings.clone(jstr(o, "project_id"), a),
+				title = strings.clone(jstr(o, "title"), a),
+				description = strings.clone(jstr(o, "description"), a),
+				author = strings.clone(jstr(o, "author"), a),
+				icon_url = strings.clone(jstr(o, "icon_url"), a),
+				downloads = u64(jnum(o, "downloads")),
+			})
+		}
+		app.hits_total = int(jnum(e, "total_hits"))
+		app.search_loading = false
+	case "icon":
+		on_icon(jstr(e, "url"), int(jnum(e, "size")), jstr(e, "rgba"))
+	case "project_versions":
+		if request != app.dialog.request {
+			return
+		}
+		a := store_allocator(&app.dialog.store)
+		for v in jarr(e, "versions") {
+			o := v.(json.Object) or_continue
+			join :: proc(arr: json.Array, a: runtime.Allocator) -> string {
+				parts := make([dynamic]string, context.temp_allocator)
+				for x in arr {append(&parts, x.(json.String) or_else "")}
+				return strings.join(parts[:], ", ", a)
+			}
+			append(&app.dialog.rows, Version_Row {
+				id = strings.clone(jstr(o, "id"), a),
+				number = strings.clone(jstr(o, "version_number"), a),
+				kind = strings.clone(jstr(o, "version_type"), a),
+				games = join(jarr(o, "game_versions"), a),
+				loaders = join(jarr(o, "loaders"), a),
+				date = strings.clone(jstr(o, "date_published")[:min(10, len(jstr(o, "date_published")))], a),
+			})
+		}
+		app.dialog.loading = false
+	case "instance_deleted":
+		if request == app.op.request {app.op.request = 0}
+		freed := e["freed"].(json.Object) or_else nil
+		replace(&app.status, concat({"Deleted instance, freed ", format_bytes(u64(jnum(freed, "bytes")))}))
+		replace(&app.content_for, "")
+		app.selected = 0
+		app.tab = .Overview
+		send(struct {op: string} {"list_instances"})
+	case "cleaned":
+		if request == app.op.request {app.op.request = 0}
+		freed := e["freed"].(json.Object) or_else nil
+		replace(&app.clean_result, fmt.tprintf("Removed %d unused files, freed %s", u64(jnum(freed, "files")), format_bytes(u64(jnum(freed, "bytes")))))
+	case "config":
+		for id, mode in ON_LAUNCH_IDS {
+			if id == jstr(e, "on_launch") {app.on_launch = mode}
+		}
+		// The saved theme only applies at startup; later config events come from our own changes.
+		if theme := jstr(e, "theme"); theme != "" && !app.config_loaded && theme != app.theme_file {
+			apply_theme(strings.clone(theme, context.temp_allocator))
+		}
+		app.config_loaded = true
+	case "accounts":
+		a := store_reset(&app.accounts_store)
+		clear(&app.accounts)
+		for v in jarr(e, "accounts") {
+			o := v.(json.Object) or_continue
+			append(&app.accounts, Account{strings.clone(jstr(o, "uuid"), a), strings.clone(jstr(o, "name"), a), strings.clone(jstr(o, "kind"), a)})
+		}
+		replace(&app.default_account, jstr(e, "default"))
+	case "account_added":
+		replace(&app.device_code, "")
+		strings.builder_reset(&app.offline_name.text)
+		send(struct {op: string} {"list_accounts"})
+	case "ok":
+		if request == app.op.request {
+			app.op.request = 0
+			replace(&app.status, "Modpack exported")
+		} else {
+			send(struct {op: string} {"list_accounts"})
+		}
+	case "versions":
+		a := store_reset(&app.versions_store)
+		clear(&app.versions)
+		for v in jarr(e, "versions") {
+			o := v.(json.Object) or_continue
+			append(&app.versions, strings.clone(jstr(o, "id"), a))
+		}
+		app.version_index = 0
+	case "device_code":
+		replace(&app.device_code, jstr(e, "user_code"))
+		replace(&app.device_uri, jstr(e, "verification_uri"))
+	case "progress":
+		stage := jstr(e, "stage")
+		done, total := u64(jnum(e, "done")), u64(jnum(e, "total"))
+		if request == app.launch.request {
+			replace(&app.launch.stage, stage)
+			app.launch.done, app.launch.total = done, total
+		} else if request == app.op.request {
+			replace(&app.op_stage, stage)
+			app.op.done, app.op.total = done, total
+		}
+	case "launched":
+		t := e["timings"].(json.Object) or_else nil
+		path := "fast path" if jbool(t, "fast_path") else "full prepare"
+		replace(&app.status, fmt.tprintf("Running  ·  pid %d  ·  %s %d ms + spawn %d ms", u64(jnum(e, "pid")), path, u64(jnum(t, "prepare_ms")), u64(jnum(t, "spawn_ms"))))
+		app.launch.request = 0
+		app.launch.running = true
+		switch app.on_launch {
+		case .Keep_Open:
+		case .Hide:
+			enter_game_mode()
+		case .Exit:
+			win.PostQuitMessage(0)
+		}
+	case "game_exited":
+		code := e["code"]
+		replace(&app.status, fmt.tprintf("Game exited (code %v)", jnum(e, "code") if code != nil else -1))
+		app.launch.running = false
+		leave_game_mode()
+	case "error":
+		replace(&app.error, jstr(e, "message"))
+		if request == app.launch.request {app.launch.request = 0}
+		if request == app.op.request {app.op.request = 0}
+		if request == app.search_req {app.search_loading = false}
+		if request == app.dialog.request {app.dialog.loading = false}
+		if app.game_mode {leave_game_mode()}
+	}
+}

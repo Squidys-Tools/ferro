@@ -1,0 +1,33 @@
+{
+  "name": "Sumi",
+  "dark": false,
+  "radius": 2,
+  "spacing": 12,
+  "font_family": "ShipporiMincho-Regular.ttf",
+  "title_family": "ShipporiMincho-SemiBold.ttf",
+  "font_size": 16,
+  "title_size": 30,
+  "colors": {
+    "background": "#efede6",
+    "sidebar": "#e6e3da",
+    "surface": "#f6f4ee",
+    "surface_hover": "#14141412",
+    "border": "#14141438",
+    "text": "#141414",
+    "text_muted": "#6b6862",
+    "accent": "#141414",
+    "accent_hover": "#2e2e2e",
+    "accent_text": "#efede6",
+    "success": "#141414",
+    "danger": "#000000",
+    "track": "#1414141f",
+    "caption": "#efede6"
+  },
+  "decor": {
+    "paper_grain": 1.0,
+    "brush": true,
+    "enso": true,
+    "mountains": 0.13,
+    "monochrome_icons": true
+  }
+}

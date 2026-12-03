@@ -1,0 +1,12 @@
+[package]
+name = "ferro-ffi"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "ferro"
+crate-type = ["cdylib"]
+
+[dependencies]
+ferro-core.workspace = true
+windows-sys.workspace = true

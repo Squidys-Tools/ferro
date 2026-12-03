@@ -1,0 +1,26 @@
+{
+  "name": "Paper",
+  "dark": false,
+  "radius": 6,
+  "spacing": 12,
+  "font_family": "segoeui.ttf",
+  "title_family": "seguisb.ttf",
+  "font_size": 15,
+  "title_size": 26,
+  "colors": {
+    "background": "#f7f5f0",
+    "sidebar": "#efece4",
+    "surface": "#ffffff",
+    "surface_hover": "#e8e4d9",
+    "border": "#d9d4c7",
+    "text": "#1d1b16",
+    "text_muted": "#6f6a5e",
+    "accent": "#2f6f4f",
+    "accent_hover": "#3a8560",
+    "accent_text": "#ffffff",
+    "success": "#2f6f4f",
+    "danger": "#b3261e",
+    "track": "#e2ddd0",
+    "caption": "#efece4"
+  }
+}

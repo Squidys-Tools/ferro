@@ -1,0 +1,26 @@
+{
+  "name": "Midnight",
+  "dark": true,
+  "radius": 10,
+  "spacing": 12,
+  "font_family": "segoeui.ttf",
+  "title_family": "seguisb.ttf",
+  "font_size": 15,
+  "title_size": 26,
+  "colors": {
+    "background": "#0f1115",
+    "sidebar": "#121419",
+    "surface": "#171a21",
+    "surface_hover": "#1f2330",
+    "border": "#262b38",
+    "text": "#e6e8ef",
+    "text_muted": "#8b91a3",
+    "accent": "#7c5cff",
+    "accent_hover": "#8f75ff",
+    "accent_text": "#ffffff",
+    "success": "#3ccf91",
+    "danger": "#ff5c7a",
+    "track": "#232838",
+    "caption": "#0f1115"
+  }
+}

@@ -1,0 +1,475 @@
+//! Message protocol for front-ends (the Odin UI talks to this through `ferro-ffi`).
+//!
+//! A front-end sends JSON `Command`s and gets back a request id. Results arrive later as JSON `Event`s carrying
+//! that id. The host calls `notify` whenever an event is queued so the UI can sleep until there is work.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+use crate::Core;
+use crate::auth::{Account, AccountKind};
+use crate::content::{ContentEntry, ContentKind, ContentManifest, Update};
+use crate::core::{OnLaunch, SearchKind, VersionSummary};
+use crate::gc::CleanReport;
+use crate::download::{ProgressFn, Verify};
+use crate::instance::{Instance, LoaderKind};
+use crate::launch::Timings;
+use crate::meta::LoaderVersion;
+use crate::modrinth::SearchHit;
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Command {
+    ListInstances,
+    ListVersions {
+        #[serde(default)]
+        snapshots: bool,
+    },
+    ListLoaderVersions {
+        loader: LoaderKind,
+        minecraft: String,
+    },
+    CreateInstance {
+        name: String,
+        minecraft: String,
+        #[serde(default)]
+        loader: Option<LoaderKind>,
+        #[serde(default)]
+        loader_version: Option<String>,
+    },
+    ListAccounts,
+    LoginMicrosoft,
+    AddOfflineAccount {
+        name: String,
+    },
+    SetDefaultAccount {
+        account: String,
+    },
+    Launch {
+        instance: String,
+        #[serde(default)]
+        account: Option<String>,
+        #[serde(default)]
+        verify: bool,
+    },
+    GetConfig,
+    SetConfig {
+        #[serde(default)]
+        theme: Option<String>,
+        #[serde(default)]
+        on_launch: Option<OnLaunch>,
+    },
+    Search {
+        #[serde(default)]
+        query: String,
+        kind: SearchKind,
+        #[serde(default)]
+        instance: Option<String>,
+        #[serde(default)]
+        offset: u32,
+    },
+    ListContent {
+        instance: String,
+    },
+    InstallContent {
+        instance: String,
+        project_id: String,
+        #[serde(default)]
+        version_id: Option<String>,
+    },
+    RemoveContent {
+        instance: String,
+        kind: ContentKind,
+        file_name: String,
+    },
+    SetContentEnabled {
+        instance: String,
+        kind: ContentKind,
+        file_name: String,
+        enabled: bool,
+    },
+    CheckUpdates {
+        instance: String,
+    },
+    ApplyUpdates {
+        instance: String,
+    },
+    ImportModpack {
+        path: PathBuf,
+    },
+    InstallModpack {
+        project_id: String,
+        #[serde(default)]
+        version_id: Option<String>,
+    },
+    ExportModpack {
+        instance: String,
+        path: PathBuf,
+    },
+    DeleteInstance {
+        instance: String,
+    },
+    /// Removes unused store files, libraries, assets and Java runtimes.
+    CleanStorage,
+    ListProjectVersions {
+        project_id: String,
+        /// Only versions that run in this instance.
+        #[serde(default)]
+        instance: Option<String>,
+    },
+    /// Fetches icons; each one arrives as its own `icon` event.
+    GetIcons {
+        urls: Vec<String>,
+        size: u32,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub struct VersionInfo {
+    pub id: String,
+    pub name: String,
+    pub version_number: String,
+    pub version_type: String,
+    pub game_versions: Vec<String>,
+    pub loaders: Vec<String>,
+    pub date_published: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ContentSummary {
+    pub file_name: String,
+    pub kind: ContentKind,
+    pub title: String,
+    pub version: Option<String>,
+    pub project_id: Option<String>,
+    pub enabled: bool,
+    pub dependency: bool,
+    pub icon_url: Option<String>,
+}
+
+impl From<&ContentEntry> for ContentSummary {
+    fn from(e: &ContentEntry) -> Self {
+        Self {
+            file_name: e.file_name.clone(),
+            kind: e.kind,
+            title: e.title.clone(),
+            version: e.version_number.clone(),
+            project_id: e.project_id.clone(),
+            enabled: e.enabled,
+            dependency: e.dependency,
+            icon_url: e.icon_url.clone().filter(|u| !u.is_empty()),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct InstanceSummary {
+    pub id: String,
+    pub name: String,
+    pub minecraft: String,
+    pub loader: &'static str,
+    pub loader_version: Option<String>,
+    pub dir: PathBuf,
+    pub modpack: Option<String>,
+}
+
+impl From<&Instance> for InstanceSummary {
+    fn from(i: &Instance) -> Self {
+        let lv = i.config.loader.kind_and_version();
+        Self {
+            id: i.id.clone(),
+            name: i.config.name.clone(),
+            minecraft: i.config.minecraft.clone(),
+            loader: lv.map_or("vanilla", |(k, _)| k.as_str()),
+            loader_version: lv.map(|(_, v)| v.to_string()),
+            dir: i.dir.clone(),
+            modpack: i.config.modpack.as_ref().map(|m| format!("{} {}", m.name, m.version)),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct AccountSummary {
+    pub uuid: String,
+    pub name: String,
+    pub kind: &'static str,
+}
+
+impl From<&Account> for AccountSummary {
+    fn from(a: &Account) -> Self {
+        let kind = match a.kind {
+            AccountKind::Microsoft { .. } => "microsoft",
+            AccountKind::Offline => "offline",
+        };
+        Self { uuid: a.uuid.clone(), name: a.name.clone(), kind }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    Instances { request: u64, instances: Vec<InstanceSummary> },
+    Versions { request: u64, versions: Vec<VersionSummary> },
+    LoaderVersions { request: u64, versions: Vec<LoaderVersion> },
+    InstanceCreated { request: u64, instance: InstanceSummary },
+    Accounts { request: u64, accounts: Vec<AccountSummary>, default: Option<String> },
+    DeviceCode { request: u64, user_code: String, verification_uri: String, message: String },
+    AccountAdded { request: u64, account: AccountSummary },
+    Ok { request: u64 },
+    Progress { request: u64, stage: String, done: u64, total: u64 },
+    Launched { request: u64, pid: u32, timings: Timings },
+    GameExited { request: u64, code: Option<i32> },
+    Config { request: u64, theme: Option<String>, on_launch: OnLaunch },
+    SearchResults { request: u64, hits: Vec<SearchHit>, offset: u32, total_hits: u32 },
+    Content { request: u64, instance: String, entries: Vec<ContentSummary> },
+    Updates { request: u64, instance: String, updates: Vec<Update> },
+    InstanceDeleted { request: u64, instance: String, freed: CleanReport },
+    Cleaned { request: u64, freed: CleanReport },
+    ProjectVersions { request: u64, project_id: String, versions: Vec<VersionInfo> },
+    /// `rgba` is base64 of `size` x `size` RGBA8 pixels; empty when the icon couldn't be loaded.
+    Icon { request: u64, url: String, size: u32, rgba: String },
+    Error { request: u64, message: String },
+}
+
+pub type Notify = Box<dyn Fn() + Send + Sync>;
+
+#[derive(Clone)]
+struct Sink {
+    tx: mpsc::Sender<String>,
+    notify: Arc<Notify>,
+}
+
+impl Sink {
+    fn emit(&self, event: Event) {
+        if let Ok(json) = serde_json::to_string(&event)
+            && self.tx.send(json).is_ok() {
+                (self.notify)();
+            }
+    }
+}
+
+pub struct Host {
+    rt: Option<tokio::runtime::Runtime>,
+    core: Arc<Core>,
+    sink: Sink,
+    rx: Mutex<mpsc::Receiver<String>>,
+    next_id: AtomicU64,
+}
+
+impl Host {
+    pub fn new(root: Option<PathBuf>, notify: Notify) -> Result<Self> {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).thread_name("ferro-core").enable_all().build()?;
+        let core = Arc::new(Core::new(root)?);
+        let (tx, rx) = mpsc::channel();
+        Ok(Self { rt: Some(rt), core, sink: Sink { tx, notify: Arc::new(notify) }, rx: Mutex::new(rx), next_id: AtomicU64::new(1) })
+    }
+
+    /// Queues a command and returns its request id. Parse errors are reported as an `error` event.
+    pub fn send(&self, json: &str) -> u64 {
+        let request = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let sink = self.sink.clone();
+        let command = match serde_json::from_str::<Command>(json) {
+            Ok(c) => c,
+            Err(e) => {
+                sink.emit(Event::Error { request, message: format!("bad command: {e}") });
+                return request;
+            }
+        };
+        let core = self.core.clone();
+        self.rt.as_ref().expect("runtime alive").spawn(async move {
+            if let Err(e) = run(&core, &sink, request, command).await {
+                sink.emit(Event::Error { request, message: format!("{e:#}") });
+            }
+        });
+        request
+    }
+
+    pub fn poll(&self) -> Option<String> {
+        self.rx.lock().ok()?.try_recv().ok()
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+/// Coalesces progress so a 4000-file asset download produces ~30 events per second, not 4000.
+fn throttled_progress(sink: Sink, request: u64) -> ProgressFn {
+    let last = Mutex::new(Instant::now() - Duration::from_secs(1));
+    Arc::new(move |stage, done, total| {
+        let mut last = last.lock().expect("progress lock");
+        if done == 0 || done == total || last.elapsed() >= Duration::from_millis(33) {
+            *last = Instant::now();
+            sink.emit(Event::Progress { request, stage: stage.to_string(), done, total });
+        }
+    })
+}
+
+async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> Result<()> {
+    match command {
+        Command::ListInstances => {
+            let instances = core.instances()?.iter().map(InstanceSummary::from).collect();
+            sink.emit(Event::Instances { request, instances });
+        }
+        Command::ListVersions { snapshots } => {
+            sink.emit(Event::Versions { request, versions: core.versions(snapshots).await? });
+        }
+        Command::ListLoaderVersions { loader, minecraft } => {
+            sink.emit(Event::LoaderVersions { request, versions: core.loader_versions(loader, &minecraft).await? });
+        }
+        Command::CreateInstance { name, minecraft, loader, loader_version } => {
+            let instance = core.create_instance(&name, &minecraft, loader, loader_version).await?;
+            sink.emit(Event::InstanceCreated { request, instance: (&instance).into() });
+        }
+        Command::ListAccounts => {
+            let store = core.accounts()?;
+            let accounts = store.accounts.iter().map(AccountSummary::from).collect();
+            sink.emit(Event::Accounts { request, accounts, default: store.default });
+        }
+        Command::LoginMicrosoft => {
+            let account = core
+                .login_microsoft(|code| {
+                    sink.emit(Event::DeviceCode {
+                        request,
+                        user_code: code.user_code.clone(),
+                        verification_uri: code.verification_uri.clone(),
+                        message: code.message.clone(),
+                    })
+                })
+                .await?;
+            sink.emit(Event::AccountAdded { request, account: (&account).into() });
+        }
+        Command::AddOfflineAccount { name } => {
+            let account = core.add_offline(&name).await?;
+            sink.emit(Event::AccountAdded { request, account: (&account).into() });
+        }
+        Command::SetDefaultAccount { account } => {
+            core.set_default_account(&account).await?;
+            sink.emit(Event::Ok { request });
+        }
+        Command::Launch { instance, account, verify } => {
+            let progress = throttled_progress(sink.clone(), request);
+            let verify = if verify { Verify::Hash } else { Verify::Size };
+            let mut launched = core.launch(&instance, account.as_deref(), verify, &progress).await?;
+            sink.emit(Event::Launched { request, pid: launched.child.id(), timings: launched.timings });
+            let sink = sink.clone();
+            tokio::task::spawn_blocking(move || {
+                let code = launched.child.wait().ok().and_then(|s| s.code());
+                sink.emit(Event::GameExited { request, code });
+            });
+        }
+        Command::GetConfig => emit_config(sink, request, core.config()),
+        Command::SetConfig { theme, on_launch } => {
+            let config = core.update_config(|c| {
+                if theme.is_some() {
+                    c.theme = theme;
+                }
+                if let Some(o) = on_launch {
+                    c.on_launch = o;
+                }
+            })?;
+            emit_config(sink, request, config);
+        }
+        Command::Search { query, kind, instance, offset } => {
+            let r = core.search(&query, kind, instance.as_deref(), offset).await?;
+            sink.emit(Event::SearchResults { request, hits: r.hits, offset: r.offset, total_hits: r.total_hits });
+        }
+        Command::ListContent { instance } => {
+            let manifest = core.content(&instance).await?;
+            emit_content(sink, request, instance, &manifest);
+        }
+        Command::InstallContent { instance, project_id, version_id } => {
+            let progress = throttled_progress(sink.clone(), request);
+            let manifest = core.install_content(&instance, &project_id, version_id.as_deref(), &progress).await?;
+            emit_content(sink, request, instance, &manifest);
+        }
+        Command::RemoveContent { instance, kind, file_name } => {
+            let manifest = core.remove_content(&instance, kind, &file_name).await?;
+            emit_content(sink, request, instance, &manifest);
+        }
+        Command::SetContentEnabled { instance, kind, file_name, enabled } => {
+            let manifest = core.set_content_enabled(&instance, kind, &file_name, enabled).await?;
+            emit_content(sink, request, instance, &manifest);
+        }
+        Command::CheckUpdates { instance } => {
+            let updates = core.check_updates(&instance).await?;
+            sink.emit(Event::Updates { request, instance, updates });
+        }
+        Command::ApplyUpdates { instance } => {
+            let progress = throttled_progress(sink.clone(), request);
+            let manifest = core.apply_updates(&instance, &progress).await?;
+            emit_content(sink, request, instance, &manifest);
+        }
+        Command::ImportModpack { path } => {
+            let progress = throttled_progress(sink.clone(), request);
+            let instance = core.import_modpack(&path, &progress).await?;
+            sink.emit(Event::InstanceCreated { request, instance: (&instance).into() });
+        }
+        Command::InstallModpack { project_id, version_id } => {
+            let progress = throttled_progress(sink.clone(), request);
+            let instance = core.install_modpack(&project_id, version_id.as_deref(), &progress).await?;
+            sink.emit(Event::InstanceCreated { request, instance: (&instance).into() });
+        }
+        Command::ExportModpack { instance, path } => {
+            core.export_modpack(&instance, &path).await?;
+            sink.emit(Event::Ok { request });
+        }
+        Command::DeleteInstance { instance } => {
+            let freed = core.delete_instance(&instance).await?;
+            sink.emit(Event::InstanceDeleted { request, instance, freed });
+        }
+        Command::CleanStorage => {
+            let freed = core.clean_all().await?;
+            sink.emit(Event::Cleaned { request, freed });
+        }
+        Command::ListProjectVersions { project_id, instance } => {
+            let versions = core
+                .project_versions(&project_id, instance.as_deref())
+                .await?
+                .into_iter()
+                .map(|v| VersionInfo {
+                    id: v.id,
+                    name: v.name,
+                    version_number: v.version_number,
+                    version_type: v.version_type,
+                    game_versions: v.game_versions,
+                    loaders: v.loaders,
+                    date_published: v.date_published,
+                })
+                .collect();
+            sink.emit(Event::ProjectVersions { request, project_id, versions });
+        }
+        Command::GetIcons { urls, size } => {
+            use base64::Engine;
+            use futures_util::StreamExt;
+            futures_util::stream::iter(urls)
+                .for_each_concurrent(8, |url| async move {
+                    let rgba = match core.icon(&url, size).await {
+                        Ok(icon) => base64::engine::general_purpose::STANDARD.encode(icon.rgba),
+                        Err(_) => String::new(),
+                    };
+                    sink.emit(Event::Icon { request, url, size: size.clamp(16, 256), rgba });
+                })
+                .await;
+        }
+    }
+    Ok(())
+}
+
+fn emit_config(sink: &Sink, request: u64, config: crate::core::Config) {
+    sink.emit(Event::Config { request, theme: config.theme, on_launch: config.on_launch });
+}
+
+fn emit_content(sink: &Sink, request: u64, instance: String, manifest: &ContentManifest) {
+    let entries = manifest.entries.iter().map(ContentSummary::from).collect();
+    sink.emit(Event::Content { request, instance, entries });
+}
