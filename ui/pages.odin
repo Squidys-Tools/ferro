@@ -11,6 +11,7 @@ Page :: enum {
 	Create,
 	Modpacks,
 	Settings,
+	Theme_Editor,
 }
 
 Tab :: enum {
@@ -106,7 +107,11 @@ frame :: proc() {
 	// Page
 	x0 := sidebar_w + pad
 	content := Rect{x0, pad, W - pad - x0, H - pad * 2 - fonts.body.height - 16 * s}
+	page_t := page_transition()
+	g.alpha, g.offset_y = page_t, (1 - page_t) * 10 * s
 	switch app.page {
+	case .Theme_Editor:
+		page_theme_editor(content)
 	case .Instance:
 		page_instance(content)
 	case .Create:
@@ -115,6 +120,13 @@ frame :: proc() {
 		page_modpacks(content)
 	case .Settings:
 		page_settings(content)
+	}
+
+	g.alpha, g.offset_y = 1, 0
+	if app.editor.picking {
+		banner := Rect{x0, H - pad - fonts.body.height - 10 * s, content.w, fonts.body.height + 16 * s}
+		fill(g, banner, c.accent, 6 * s)
+		draw_text(g, &fonts.body, "Click any part of the window to edit it  ·  Esc to cancel", banner.x + 12 * s, banner.y + 8 * s, c.accent_text)
 	}
 
 	// Status line
@@ -127,15 +139,19 @@ frame :: proc() {
 		if app.op.total > 0 {label = fmt.tprintf("%s  ·  %s %d / %d", app.op.label, app.op_stage, app.op.done, app.op.total)}
 		progress_bar(g, {x0, footer - 10 * s, min(content.w, 420 * s), 4 * s}, app.op.done, app.op.total)
 		muted(label, x0, footer)
-	} else if app.theme.owned {
+	} else if app.theme.owned && app.page != .Theme_Editor {
 		muted(concat({"Theme file: ", app.theme_file, ".json in the themes folder - changes apply live"}), x0, footer)
 	}
 
+	dialog_t := dialog_transition()
 	if app.dialog.kind != .None {
 		ui.in_modal = true
+		g.alpha, g.offset_y = dialog_t, (1 - dialog_t) * 14 * s
 		draw_dialog(W, H)
+		g.alpha, g.offset_y = 1, 0
 		ui.in_modal = false
 	}
+	editor_pick_end_frame()
 
 	icons_flush()
 	gfx_frame(g, c.canvas)
@@ -579,8 +595,20 @@ page_settings :: proc(r: Rect) {
 	if button(g, fonts, t, "Open themes folder", {r.x, ty + 52 * s, 200 * s, 40 * s}, .Ghost) && app.themes_dir != "" {
 		win.ShellExecuteW(nil, win.L("open"), win.utf8_to_wstring(app.themes_dir, context.temp_allocator), nil, nil, win.SW_SHOWNORMAL)
 	}
-	muted("Ctrl+Alt+A switches back to Ferro Dark.", r.x + 216 * s, ty + 52 * s + (40 * s - fonts.body.height) / 2)
+	if button(g, fonts, t, "Edit theme" if app.theme.owned else "Customise (makes a copy)", {r.x + 208 * s, ty + 52 * s, 240 * s, 40 * s}) && app.themes_dir != "" {
+		editor_open()
+	}
+	muted("Ctrl+Alt+A switches back to Ferro Dark.", r.x + 462 * s, ty + 52 * s + (40 * s - fonts.body.height) / 2)
 	y = ty + 116 * s
+
+	muted(concat({"Panel animations  ·  ", "off" if app.animation_ms == 0 else concat({itoa(app.animation_ms), " ms"})}), r.x, y)
+	ms := slider(g, t, "animation", app.animation_ms, 0, 400, 25, {r.x, y + 24 * s, min(w, 420 * s), 28 * s})
+	if ms != app.animation_ms {
+		app.animation_ms = ms
+		send(struct {op: string, animation_ms: int} {"set_config", ms})
+	}
+	if !app.motion {muted("Windows animations are off, so these stay instant.", r.x + 436 * s, y + 28 * s)}
+	y += 72 * s
 
 	muted("Storage", r.x, y)
 	if button(g, fonts, t, "Clean up unused files", {r.x, y + 24 * s, 240 * s, 42 * s}) && app.op.request == 0 {

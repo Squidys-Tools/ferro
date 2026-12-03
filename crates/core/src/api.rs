@@ -65,6 +65,8 @@ pub enum Command {
         theme: Option<String>,
         #[serde(default)]
         on_launch: Option<OnLaunch>,
+        #[serde(default)]
+        animation_ms: Option<u32>,
     },
     Search {
         #[serde(default)]
@@ -132,6 +134,11 @@ pub enum Command {
         changes: InstanceChanges,
     },
     /// Fetches icons; each one arrives as its own `icon` event.
+    /// Decodes an image from the themes folder, scaled to fit `max_size`; arrives as an `image` event.
+    DecodeImage {
+        path: PathBuf,
+        max_size: u32,
+    },
     GetIcons {
         urls: Vec<String>,
         size: u32,
@@ -234,7 +241,9 @@ pub enum Event {
     Launched { request: u64, pid: u32, timings: Timings },
     GameExited { request: u64, code: Option<i32> },
     /// `themes_dir` is where user theme files live (created if missing).
-    Config { request: u64, theme: Option<String>, on_launch: OnLaunch, themes_dir: PathBuf },
+    Config { request: u64, theme: Option<String>, on_launch: OnLaunch, animation_ms: u32, themes_dir: PathBuf },
+    /// `rgba` is base64 of `width` x `height` RGBA8 pixels.
+    Image { request: u64, path: PathBuf, width: u32, height: u32, rgba: String },
     SearchResults { request: u64, hits: Vec<SearchHit>, offset: u32, total_hits: u32 },
     Content { request: u64, instance: String, entries: Vec<ContentSummary> },
     Updates { request: u64, instance: String, updates: Vec<Update> },
@@ -379,13 +388,16 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
             });
         }
         Command::GetConfig => emit_config(sink, core, request, core.config()),
-        Command::SetConfig { theme, on_launch } => {
+        Command::SetConfig { theme, on_launch, animation_ms } => {
             let config = core.update_config(|c| {
                 if theme.is_some() {
                     c.theme = theme;
                 }
                 if let Some(o) = on_launch {
                     c.on_launch = o;
+                }
+                if let Some(ms) = animation_ms {
+                    c.animation_ms = ms.min(400);
                 }
             })?;
             emit_config(sink, core, request, config);
@@ -467,6 +479,26 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
             let config = core.update_instance(&instance, changes).await?;
             sink.emit(Event::InstanceSettings { request, instance, config, total_memory_mb: core.total_memory_mb() });
         }
+        Command::DecodeImage { path, max_size } => {
+            let themes = std::path::absolute(core.paths.root.join("themes"))?;
+            let path = std::path::absolute(&path)?;
+            // Themes can only reference images inside the themes folder.
+            if !path.starts_with(&themes) {
+                anyhow::bail!("theme images must be inside {}", themes.display());
+            }
+            let max = max_size.clamp(64, 2048);
+            let p = path.clone();
+            let img = tokio::task::spawn_blocking(move || -> Result<image::RgbaImage> {
+                let img = image::open(&p)?;
+                let img = if img.width() > max || img.height() > max { img.resize(max, max, image::imageops::FilterType::Triangle) } else { img };
+                Ok(img.to_rgba8())
+            })
+            .await??;
+            use base64::Engine;
+            let (width, height) = img.dimensions();
+            let rgba = base64::engine::general_purpose::STANDARD.encode(img.into_raw());
+            sink.emit(Event::Image { request, path, width, height, rgba });
+        }
         Command::GetIcons { urls, size } => {
             use base64::Engine;
             use futures_util::StreamExt;
@@ -487,7 +519,7 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
 fn emit_config(sink: &Sink, core: &Core, request: u64, config: crate::core::Config) {
     let themes_dir = core.paths.root.join("themes");
     let _ = std::fs::create_dir_all(&themes_dir);
-    sink.emit(Event::Config { request, theme: config.theme, on_launch: config.on_launch, themes_dir });
+    sink.emit(Event::Config { request, theme: config.theme, on_launch: config.on_launch, animation_ms: config.animation_ms, themes_dir });
 }
 
 fn emit_content(sink: &Sink, request: u64, instance: String, manifest: &ContentManifest) {

@@ -10,6 +10,7 @@ package ferro_ui
 // restyles its states too.
 
 import "core:encoding/json"
+import "core:fmt"
 import "core:math"
 import "core:os"
 import "core:path/filepath"
@@ -53,6 +54,8 @@ Style :: struct {
 	text:         Color,
 	effect:       Effect,
 	strength:     f32,
+	image:        string, // file in the themes folder, drawn over the fill (cover-fit)
+	image_opacity: f32,
 }
 
 Slot :: enum {
@@ -167,6 +170,8 @@ Slot_File :: struct {
 	text:         Maybe(string),
 	effect:       Maybe(string),
 	strength:     Maybe(f32),
+	image:        Maybe(string),
+	image_opacity: Maybe(f32),
 }
 
 DEFAULT_THEME_ID :: "ferro-dark"
@@ -322,7 +327,13 @@ slot_parent :: proc(slot: Slot) -> (Slot, bool) {
 	return slot_by_name(name[:i])
 }
 
-apply_slot :: proc(style: ^Style, f: Slot_File) {
+apply_slot :: proc(style: ^Style, f: Slot_File, allocator := context.allocator) {
+	if v, ok := f.image.?; ok {
+		// Only a bare file name: images must live in the themes folder.
+		style.image = strings.clone(filepath.base(v), allocator) if v != "" else ""
+		if style.image_opacity == 0 {style.image_opacity = 1}
+	}
+	if v, ok := f.image_opacity.?; ok {style.image_opacity = clamp(v, 0, 1)}
 	if v, ok := f.fill.?; ok {if c, parsed := parse_hex(v); parsed {style.fill = c}}
 	if v, ok := f.border.?; ok {if c, parsed := parse_hex(v); parsed {style.border = c}}
 	if v, ok := f.text.?; ok {if c, parsed := parse_hex(v); parsed {style.text = c}}
@@ -336,20 +347,30 @@ apply_slot :: proc(style: ^Style, f: Slot_File) {
 	}
 }
 
-// Loads a theme over the defaults. Unknown names are ignored; an unreadable file returns ok = false so the
-// caller keeps the current theme (editors often save a file in several partial writes).
-theme_load :: proc(path: string, allocator := context.allocator) -> (theme: Theme, ok: bool) {
+// Reads and parses a theme file (strings in the temp allocator unless given another).
+theme_read :: proc(path: string, allocator := context.temp_allocator) -> (file: Theme_File, ok: bool) {
 	data, err := os.read_entire_file(path, context.temp_allocator)
 	if err != nil {
 		return
 	}
-	file: Theme_File
-	if json.unmarshal(data, &file, allocator = context.temp_allocator) != nil {
+	if json.unmarshal(data, &file, allocator = allocator) != nil {
 		return
 	}
+	return file, true
+}
+
+// Loads a theme over the defaults. Unknown names are ignored; an unreadable file returns ok = false so the
+// caller keeps the current theme (editors often save a file in several partial writes).
+theme_load :: proc(path: string, allocator := context.allocator) -> (theme: Theme, ok: bool) {
+	file := theme_read(path) or_return
+	return theme_build(&file, filepath.stem(path), allocator), true
+}
+
+// Turns a parsed (or edited) theme file into a ready-to-draw theme.
+theme_build :: proc(file: ^Theme_File, fallback_name: string, allocator := context.allocator) -> (theme: Theme) {
 	theme = default_theme()
 	theme.owned = true
-	theme.name = strings.clone(file.name if file.name != "" else filepath.stem(path), allocator)
+	theme.name = strings.clone(file.name if file.name != "" else fallback_name, allocator)
 	theme.font_family = strings.clone(file.font.family if file.font.family != "" else theme.font_family, allocator)
 	theme.title_family = strings.clone(file.font.title_family if file.font.title_family != "" else theme.title_family, allocator)
 	theme.font_size = clamp(file.font.size.? or_else theme.font_size, 10, 28)
@@ -375,16 +396,16 @@ theme_load :: proc(path: string, allocator := context.allocator) -> (theme: Them
 			slot := slot_by_name(name) or_continue
 			_, has_parent := slot_parent(slot)
 			if pass == 0 && !has_parent {
-				apply_slot(&theme.slots[slot], f)
+				apply_slot(&theme.slots[slot], f, allocator)
 				for child in Slot {
-					if p, ok := slot_parent(child); ok && p == slot {apply_slot(&theme.slots[child], f)}
+					if p, ok := slot_parent(child); ok && p == slot {apply_slot(&theme.slots[child], f, allocator)}
 				}
 			} else if pass == 1 && has_parent {
-				apply_slot(&theme.slots[slot], f)
+				apply_slot(&theme.slots[slot], f, allocator)
 			}
 		}
 	}
-	return theme, true
+	return
 }
 
 theme_destroy :: proc(t: ^Theme) {
@@ -392,7 +413,57 @@ theme_destroy :: proc(t: ^Theme) {
 		delete(t.name)
 		delete(t.font_family)
 		delete(t.title_family)
+		// Child slots may share their parent's image string; free each distinct one once.
+		seen: map[rawptr]bool
+		defer delete(seen)
+		for st in t.slots {
+			if st.image != "" && raw_data(st.image) not_in seen {
+				seen[raw_data(st.image)] = true
+				delete(st.image)
+			}
+		}
 	}
+}
+
+// `#rrggbb` (or `#rrggbbaa` when not opaque).
+color_hex :: proc(c: Color, allocator := context.temp_allocator) -> string {
+	b :: proc(v: f32) -> int {return int(math.round(clamp(v, 0, 1) * 255))}
+	if c.a >= 0.999 {
+		return fmt.aprintf("#%02x%02x%02x", b(c.r), b(c.g), b(c.b), allocator = allocator)
+	}
+	return fmt.aprintf("#%02x%02x%02x%02x", b(c.r), b(c.g), b(c.b), b(c.a), allocator = allocator)
+}
+
+rgb_to_hsv :: proc(c: Color) -> (h, s, v: f32) {
+	mx := max(c.r, c.g, c.b)
+	mn := min(c.r, c.g, c.b)
+	d := mx - mn
+	v = mx
+	s = 0 if mx == 0 else d / mx
+	switch {
+	case d == 0: h = 0
+	case mx == c.r: h = 60 * math.mod((c.g - c.b) / d, 6)
+	case mx == c.g: h = 60 * ((c.b - c.r) / d + 2)
+	case: h = 60 * ((c.r - c.g) / d + 4)
+	}
+	if h < 0 {h += 360}
+	return
+}
+
+hsv_to_rgb :: proc(h, s, v, a: f32) -> Color {
+	c := v * s
+	x := c * (1 - abs(math.mod(h / 60, 2) - 1))
+	m := v - c
+	r, g, b: f32
+	switch {
+	case h < 60: r, g, b = c, x, 0
+	case h < 120: r, g, b = x, c, 0
+	case h < 180: r, g, b = 0, c, x
+	case h < 240: r, g, b = 0, x, c
+	case h < 300: r, g, b = x, 0, c
+	case: r, g, b = c, 0, x
+	}
+	return {r + m, g + m, b + m, a}
 }
 
 // Sorted `*.json` file stems in `dir`.

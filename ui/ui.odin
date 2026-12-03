@@ -64,7 +64,7 @@ inset :: proc(r: Rect, d: f32) -> Rect {
 interact :: proc(wid: u64, r: Rect) -> (clicked, hovered, pressed: bool) {
 	// Behind an open dialog nothing reacts, and nothing may touch the press state either: a button with the same
 	// label under the dialog would otherwise swallow the dialog button's click.
-	if ui.modal && !ui.in_modal {
+	if (ui.modal && !ui.in_modal) || app.editor.picking {
 		return
 	}
 	hovered = contains(r, ui.mouse) && contains(ui.clip, ui.mouse)
@@ -196,6 +196,12 @@ draw_slot :: proc(g: ^Gfx, slot: Slot, r: Rect, seed: f32 = 0) {
 		far.a, near.a = st.fill.a * strength * 0.55, st.fill.a * strength
 		mountains(g, {r.x, r.y + r.h * 0.42, r.w, r.h * 0.58}, far, 3.7 + seed, 1.6)
 		mountains(g, {r.x, r.y + r.h * 0.58, r.w, r.h * 0.42}, near, 11.2 + seed, 2.4)
+	}
+	if st.image != "" {
+		draw_image(g, st.image, r, st.radius * s, st.image_opacity if st.image_opacity > 0 else 1)
+	}
+	if app.editor.picking {
+		append(&app.editor.hits, Slot_Hit{slot, r})
 	}
 }
 

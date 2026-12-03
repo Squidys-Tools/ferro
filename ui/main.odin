@@ -67,6 +67,11 @@ App :: struct {
 	form:            Instance_Form,
 	// game mode
 	game_mode:       bool,
+	images:          Images,
+	editor:          Editor,
+	animation_ms:    int,
+	motion:          bool, // Windows "show animations" setting
+	transition:      Transition,
 }
 
 app: App
@@ -95,11 +100,23 @@ apply_theme :: proc(name: string) {
 		}
 		theme = loaded
 	}
-	theme_destroy(&app.theme)
-	app.theme = theme
+	set_theme(theme)
 	id := name if name != "" else DEFAULT_THEME_ID
 	if id != app.theme_file {replace(&app.theme_file, id)}
-	rebake_fonts()
+	app.dirty = true
+}
+
+// Swaps in a built theme. Fonts are rebaked only when they changed (the editor rebuilds on every edit).
+set_theme :: proc(theme: Theme) {
+	fonts_changed := theme.font_family != app.theme.font_family || theme.title_family != app.theme.title_family || theme.font_size != app.theme.font_size || theme.title_size != app.theme.title_size || app.fonts.body.height == 0
+	images_changed := false
+	for st, slot in theme.slots {
+		if st.image != app.theme.slots[slot].image {images_changed = true}
+	}
+	theme_destroy(&app.theme)
+	app.theme = theme
+	if fonts_changed {rebake_fonts()}
+	if images_changed {images_reset()}
 	apply_title_bar()
 	app.dirty = true
 }
@@ -215,6 +232,7 @@ enter_game_mode :: proc() {
 	win.ShowWindow(app.hwnd, win.SW_HIDE)
 	gfx_shutdown(&app.gfx)
 	icons_reset()
+	images_reset()
 	tray_icon(true)
 	free_all(context.temp_allocator)
 	// Hand the now-unused pages back to Windows right away.
@@ -342,6 +360,7 @@ main :: proc() {
 		win.MessageBoxW(nil, win.L("Direct3D 11 initialisation failed."), win.L("ferro"), win.MB_ICONERROR)
 		return
 	}
+	app.motion = motion_allowed()
 	app.theme = default_theme()
 	replace(&app.theme_file, DEFAULT_THEME_ID)
 	rebake_fonts()

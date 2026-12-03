@@ -28,6 +28,8 @@ pub struct Config {
     /// UI theme file stem (`themes/<theme>.json`).
     pub theme: Option<String>,
     pub on_launch: OnLaunch,
+    /// Panel and dialog transition length in milliseconds (0 = instant).
+    pub animation_ms: u32,
 }
 
 /// What the launcher window does once the game is running.

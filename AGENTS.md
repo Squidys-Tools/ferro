@@ -1,5 +1,7 @@
 # ferro
 
+Hosted only on GitCafe (git.cafe), not GitHub or GitLab. Use the `cafe` CLI for repos, pull requests and issues; never `gh`.
+
 Minecraft launcher: Rust core + Odin UI, Windows-only for now. Scope: vanilla, Fabric, Quilt, Modrinth (content + `.mrpack`). CurseForge, Forge/NeoForge not yet.
 
 ## Layout
@@ -16,6 +18,9 @@ Minecraft launcher: Rust core + Odin UI, Windows-only for now. Scope: vanilla, F
   - `main.odin` window/loop/theme/file dialogs/game mode, `events.odin` core event handling and UI-side state, `pages.odin` screens, `ui.odin` widgets, `gfx.odin` renderer.
   - `settings.odin`: instance Settings tab (form loaded with `get_instance`, saved with one `update_instance`; `Form_Values` compares against what was loaded for "unsaved changes").
   - `theme.odin`: fixed layout, themable look. Built-in theme is `ferro-dark` (only default; no light theme for now). Theme files live in `<root>/themes/<id>.json` (path comes from the core's `config` event; hot-reloaded). Minimum file: `name`, `canvas`, `accent`; the rest of the palette is derived and text is nudged to readable contrast. Optional `colors` (any `Theme_Colors` field), `font`, `radius`, `spacing`, and `slots`: per-slot `fill`/`border`/`border_width`/`radius`/`text`/`effect`/`strength`. Slot names are in `SLOT_NAMES` (stable; `name:state` slots inherit their base slot's overrides). Effects: `paper`, `brush`, `enso`, `mountains`, `greyscale`.
+  - Slots can also take `image` (a file name in the themes folder, decoded by the core's `decode_image`, drawn cover-fit, up to 4 per theme) and `image_opacity`.
+  - `editor.odin`: theme editor page (Settings → Edit theme / Customise). Edits a draft `Theme_File` and rebuilds the live theme on every change; "Pick from window" records `draw_slot` hits for one frame-click and selects the topmost. Save writes `<themes_dir>/<id>.json` atomically; editing the built-in theme makes a copy. Import/Export copy JSON files.
+  - `transition.odin`: page/tab/dialog fade+slide over `animation_ms` (launcher config, 0-400, default 0), disabled when Windows animations are off. `Gfx.alpha`/`offset_y` apply to every quad pushed.
   - All themable drawing goes through `draw_slot(slot, rect)` / `slot_text(slot)` in `ui.odin`; new UI should use slots rather than raw colours. Ctrl+Alt+A resets to the built-in theme.
   - `icons.odin`: icon atlas (RGBA, `ICON_ATLAS` px, cell = 44 px × DPI); reset when full, on DPI change and in game mode. Shader mode 6 draws it (greyscale when the `icon` slot has `effect: greyscale`).
   - Dialogs (version picker, delete confirmation) set `ui.modal`; `interact` ignores everything not drawn with `ui.in_modal`, including press state, so same-label buttons underneath can't steal clicks.

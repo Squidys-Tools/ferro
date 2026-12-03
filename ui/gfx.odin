@@ -36,6 +36,10 @@ Gfx :: struct {
 	atlas_srv:    ^d3d.IShaderResourceView,
 	icon_tex:     ^d3d.ITexture2D,
 	icon_srv:     ^d3d.IShaderResourceView,
+	image_tex:    ^d3d.ITexture2D,
+	image_srv:    ^d3d.IShaderResourceView,
+	alpha:        f32, // multiplies every quad's opacity (page transitions)
+	offset_y:     f32, // shifts every quad (page transitions)
 	width:        u32,
 	height:       u32,
 	quads:        [dynamic]Quad,
@@ -46,6 +50,11 @@ Gfx :: struct {
 push_quad :: proc(g: ^Gfx, q: Quad) {
 	q := q
 	q.clip = g.clip
+	if g.alpha < 1 {
+		q.color.a *= g.alpha
+		q.bcolor.a *= g.alpha
+	}
+	q.rect.y += g.offset_y
 	append(&g.quads, q)
 }
 
@@ -134,7 +143,7 @@ gfx_init :: proc(g: ^Gfx, hwnd: win.HWND) -> (ok: bool) {
 	g.device->CreateRasterizerState(&raster_desc, &g.raster)
 
 	sampler_desc := d3d.SAMPLER_DESC {
-		Filter   = .MIN_MAG_MIP_POINT,
+		Filter   = .MIN_MAG_MIP_LINEAR,
 		AddressU = .CLAMP,
 		AddressV = .CLAMP,
 		AddressW = .CLAMP,
@@ -154,11 +163,28 @@ gfx_init :: proc(g: ^Gfx, hwnd: win.HWND) -> (ok: bool) {
 	}
 	g.device->CreateTexture2D(&icon_desc, nil, &g.icon_tex)
 	g.device->CreateShaderResourceView(g.icon_tex, nil, &g.icon_srv)
+	// Theme background images: one atlas split into IMAGE_SLOTS quadrants.
+	icon_desc.Width, icon_desc.Height = IMAGE_ATLAS, IMAGE_ATLAS
+	g.device->CreateTexture2D(&icon_desc, nil, &g.image_tex)
+	g.device->CreateShaderResourceView(g.image_tex, nil, &g.image_srv)
+	g.alpha = 1
 	g.clip = NO_CLIP
 	return true
 }
 
 ICON_ATLAS :: 1536
+IMAGE_ATLAS :: 2048
+IMAGE_CELL :: 1024 // each theme image is scaled to fit one quadrant
+IMAGE_SLOTS :: 4
+
+gfx_image_upload :: proc(g: ^Gfx, slot, width, height: int, rgba: []u8) {
+	if g.image_tex == nil || width > IMAGE_CELL || height > IMAGE_CELL {
+		return
+	}
+	x, y := u32((slot % 2) * IMAGE_CELL), u32((slot / 2) * IMAGE_CELL)
+	box := d3d.BOX{x, y, 0, x + u32(width), y + u32(height), 1}
+	g.ctx->UpdateSubresource((^d3d.IResource)(g.image_tex), 0, &box, raw_data(rgba), u32(width * 4), 0)
+}
 
 // Copies a `cell` x `cell` RGBA image into the icon atlas at grid position `slot`.
 gfx_icon_upload :: proc(g: ^Gfx, slot, cell: int, rgba: []u8) {
@@ -186,6 +212,8 @@ gfx_shutdown :: proc(g: ^Gfx) {
 	release(&g.atlas_srv)
 	release(&g.icon_srv)
 	release(&g.icon_tex)
+	release(&g.image_srv)
+	release(&g.image_tex)
 	release(&g.sampler)
 	release(&g.raster)
 	release(&g.blend)
@@ -285,8 +313,8 @@ gfx_frame :: proc(g: ^Gfx, clear_color: Color) {
 	g.ctx->VSSetShader(g.vs, nil, 0)
 	g.ctx->VSSetConstantBuffers(0, 1, &g.globals)
 	g.ctx->PSSetShader(g.ps, nil, 0)
-	views := [2]^d3d.IShaderResourceView{g.atlas_srv, g.icon_srv}
-	g.ctx->PSSetShaderResources(0, 2, &views[0])
+	views := [3]^d3d.IShaderResourceView{g.atlas_srv, g.icon_srv, g.image_srv}
+	g.ctx->PSSetShaderResources(0, 3, &views[0])
 	g.ctx->PSSetSamplers(0, 1, &g.sampler)
 	g.ctx->OMSetBlendState(g.blend, nil, 0xffffffff)
 	if count > 0 {

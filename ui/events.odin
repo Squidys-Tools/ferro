@@ -273,6 +273,8 @@ handle_event :: proc(e: json.Object) {
 		on_instance_settings(e)
 	case "loader_versions":
 		on_loader_versions(e, request)
+	case "image":
+		on_image(request, int(jnum(e, "width")), int(jnum(e, "height")), jstr(e, "rgba"))
 	case "icon":
 		on_icon(jstr(e, "url"), int(jnum(e, "size")), jstr(e, "rgba"))
 	case "project_versions":
@@ -314,6 +316,7 @@ handle_event :: proc(e: json.Object) {
 			if id == jstr(e, "on_launch") {app.on_launch = mode}
 		}
 		set_themes_dir(jstr(e, "themes_dir"))
+		app.animation_ms = int(jnum(e, "animation_ms"))
 		// The saved theme only applies at startup; later config events come from our own changes.
 		if theme := jstr(e, "theme"); theme != "" && !app.config_loaded && theme != app.theme_file {
 			apply_theme(strings.clone(theme, context.temp_allocator))
