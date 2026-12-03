@@ -124,7 +124,7 @@ scroll_end :: proc(g: ^Gfx, t: ^Theme, key: string, r: Rect, content_h: f32) {
 	if content_h > r.h {
 		thumb := max(r.h * r.h / content_h, 24 * ui.scale)
 		y := r.y + (-offset) / (content_h - r.h) * (r.h - thumb)
-		fill(g, {r.x + r.w - 4 * ui.scale, y, 3 * ui.scale, thumb}, t.colors.border, 2 * ui.scale)
+		draw_slot(g, .Scrollbar, {r.x + r.w - 4 * ui.scale, y, 3 * ui.scale, thumb})
 	}
 }
 
@@ -138,11 +138,6 @@ fill :: proc(g: ^Gfx, r: Rect, color: Color, radius: f32 = 0) {
 
 outline :: proc(g: ^Gfx, r: Rect, color, border: Color, radius, width: f32) {
 	push_quad(g, Quad{rect = {r.x, r.y, r.w, r.h}, color = color, bcolor = border, params = {radius, width, 0, 0}})
-}
-
-// Soft-edged shape, like ink bleeding into wet paper.
-wash :: proc(g: ^Gfx, r: Rect, color: Color, feather: f32) {
-	push_quad(g, Quad{rect = {r.x, r.y, r.w, r.h}, color = color, params = {feather, 0, 0, feather}})
 }
 
 paper :: proc(g: ^Gfx, r: Rect, color: Color, grain: f32) {
@@ -166,39 +161,65 @@ seed_of :: proc(label: string) -> f32 {
 	return f32(id(label) % 997) / 37
 }
 
+style :: proc(slot: Slot) -> Style {
+	return app.theme.slots[slot]
+}
+
+// Text colour of a slot, falling back to the theme's text colour.
+slot_text :: proc(slot: Slot) -> Color {
+	c := app.theme.slots[slot].text
+	return c if c.a > 0 else app.theme.colors.text
+}
+
+// Paints a slot's background in `r`. Every themable surface goes through here, so a theme's slot style (fill,
+// border, radius, effect) applies everywhere that slot appears.
+draw_slot :: proc(g: ^Gfx, slot: Slot, r: Rect, seed: f32 = 0) {
+	st := app.theme.slots[slot]
+	s := ui.scale
+	switch st.effect {
+	case .None, .Greyscale:
+		if st.fill.a > 0 || (st.border_width > 0 && st.border.a > 0) {
+			outline(g, r, st.fill, st.border, st.radius * s, st.border_width * s if st.border.a > 0 else 0)
+		}
+	case .Paper:
+		paper(g, r, st.fill, st.strength if st.strength > 0 else 1)
+		if st.border_width > 0 && st.border.a > 0 {outline(g, r, {}, st.border, st.radius * s, st.border_width * s)}
+	case .Brush:
+		// A loaded brush dragged a little past the rect.
+		brush_stroke(g, {r.x - 6 * s, r.y - 2 * s, r.w + 16 * s, r.h + 4 * s}, st.fill, seed)
+	case .Enso:
+		size := min(r.w, r.h)
+		enso(g, {r.x, r.y + (r.h - size) / 2, size, size}, st.fill, seed + 2.3)
+	case .Mountains:
+		far, near := st.fill, st.fill
+		strength := st.strength if st.strength > 0 else 0.12
+		far.a, near.a = st.fill.a * strength * 0.55, st.fill.a * strength
+		mountains(g, {r.x, r.y + r.h * 0.42, r.w, r.h * 0.58}, far, 3.7 + seed, 1.6)
+		mountains(g, {r.x, r.y + r.h * 0.58, r.w, r.h * 0.42}, near, 11.2 + seed, 2.4)
+	}
+}
+
 Button_Style :: enum {
 	Primary,
 	Secondary,
 	Ghost,
 }
 
-button :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, label: string, r: Rect, style := Button_Style.Secondary, key := "") -> bool {
+button :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, label: string, r: Rect, kind := Button_Style.Secondary, key := "") -> bool {
 	clicked, hovered, pressed := interact(id(concat({"button:", label, key})), r)
-	c := &t.colors
-	bg, fg, border: Color
-	switch style {
+	slot: Slot
+	switch kind {
 	case .Primary:
-		bg, fg, border = c.accent_hover if hovered else c.accent, c.accent_text, {}
+		slot = .Button_Primary_Hover if hovered || pressed else .Button_Primary
 	case .Secondary:
-		bg, fg, border = c.surface_hover if hovered else c.surface, c.text, c.border
+		slot = .Button_Hover if hovered || pressed else .Button
 	case .Ghost:
-		bg, fg, border = c.surface_hover if hovered else {}, c.text, {}
+		slot = .Button_Ghost_Hover if hovered || pressed else .Content
 	}
-	if pressed {bg.rgb *= 0.9}
-	if style == .Primary && t.decor.brush {
-		// A loaded brush dragged a little past the button's bounds.
-		brush_stroke(g, {r.x - 10 * ui.scale, r.y - 3 * ui.scale, r.w + 26 * ui.scale, r.h + 6 * ui.scale}, bg, seed_of(label))
-	} else if t.decor.brush {
-		// Other buttons are a pale ink wash that darkens under the cursor.
-		ink := c.text
-		ink.a = 0.10 if hovered else (0.05 if style == .Secondary else 0)
-		if pressed {ink.a += 0.05}
-		wash(g, r, ink, 5 * ui.scale)
-	} else {
-		outline(g, r, bg, border, t.radius * ui.scale, 1 if border.a > 0 else 0)
-	}
+	if kind != .Ghost || hovered || pressed {draw_slot(g, slot, r, seed_of(label))}
 	tw := text_width(&fonts.body, label)
-	draw_text(g, &fonts.body, label, r.x + (r.w - tw) / 2, r.y + (r.h - fonts.body.height) / 2, fg)
+	color := slot_text(slot) if kind != .Ghost || hovered else t.colors.text
+	draw_text(g, &fonts.body, label, r.x + (r.w - tw) / 2, r.y + (r.h - fonts.body.height) / 2, color)
 	return clicked
 }
 
@@ -235,53 +256,41 @@ text_field :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, field: ^Text_Field, placeh
 	if len(text) == 0 && !focused {
 		draw_text(g, &fonts.body, placeholder, r.x + pad, ty, c.text_muted)
 	} else {
-		w := draw_text(g, &fonts.body, fit_text(&fonts.body, text, r.w - 2 * pad), r.x + pad, ty, c.text)
+		w := draw_text(g, &fonts.body, fit_text(&fonts.body, text, r.w - 2 * pad), r.x + pad, ty, slot_text(.Input))
 		if focused {fill(g, {r.x + pad + w + 1, ty, 1.5 * ui.scale, fonts.body.height}, c.accent)}
 	}
 	return
 }
 
-// Background of inputs: a bordered box, or for brush themes a faint wash ruled by an ink line.
+// Background of inputs and other value boxes.
 field_box :: proc(g: ^Gfx, t: ^Theme, r: Rect, focused := false) {
-	c := &t.colors
-	if t.decor.brush {
-		ink := c.text
-		ink.a = 0.045
-		wash(g, r, ink, 4 * ui.scale)
-		line := c.accent if focused else c.border
-		h := 2 * ui.scale if focused else ui.scale
-		fill(g, {r.x, r.y + r.h - h, r.w, h}, line)
-		return
-	}
-	outline(g, r, c.surface, c.accent if focused else c.border, t.radius * ui.scale, 1.5 * ui.scale if focused else ui.scale)
+	draw_slot(g, .Input_Focus if focused else .Input, r)
 }
 
-// Row of mutually exclusive options; returns the selected index.
+// Row of mutually exclusive options; returns the selected index (or `selected` when nothing was clicked).
 segmented :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, options: []string, selected: int, r: Rect) -> int {
-	c := &t.colors
-	field_box(g, t, r)
+	draw_slot(g, .Segmented, r)
 	w := r.w / f32(len(options))
 	result := selected
 	for opt, i in options {
 		cell := Rect{r.x + f32(i) * w, r.y, w, r.h}
 		clicked, hovered, _ := interact(id(concat({"segment:", opt})), cell)
 		if clicked {result = i}
-		if i == selected && t.decor.brush {
-			brush_stroke(g, inset(cell, 4 * ui.scale), c.accent, seed_of(opt))
-		} else if i == selected {
-			fill(g, inset(cell, 3 * ui.scale), c.accent, (t.radius - 2) * ui.scale)
+		color := slot_text(.Segmented)
+		if i == selected {
+			draw_slot(g, .Segmented_Item_Selected, inset(cell, 3 * ui.scale), seed_of(opt))
+			color = slot_text(.Segmented_Item_Selected)
 		} else if hovered {
-			fill(g, inset(cell, 3 * ui.scale), c.surface_hover, (t.radius - 2) * ui.scale)
+			draw_slot(g, .Segmented_Item_Hover, inset(cell, 3 * ui.scale))
 		}
 		tw := text_width(&fonts.body, opt)
-		draw_text(g, &fonts.body, opt, cell.x + (w - tw) / 2, cell.y + (r.h - fonts.body.height) / 2, c.accent_text if i == selected else c.text)
+		draw_text(g, &fonts.body, opt, cell.x + (w - tw) / 2, cell.y + (r.h - fonts.body.height) / 2, color)
 	}
 	return result
 }
 
-// Text tabs; the active one is underlined (a brush stroke in brush themes). Returns the selected index.
+// Text tabs; the active one gets the `tab:selected` underline. Returns the selected index.
 tabs :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, options: []string, selected: int, x, y: f32) -> int {
-	c := &t.colors
 	s := ui.scale
 	result := selected
 	cx := x
@@ -290,22 +299,17 @@ tabs :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, options: []string, selected: int
 		r := Rect{cx - 8 * s, y - 6 * s, w + 16 * s, fonts.body.height + 12 * s}
 		clicked, hovered, _ := interact(id(concat({"tab:", opt})), r)
 		if clicked {result = i}
-		draw_text(g, &fonts.body, opt, cx, y, c.text if i == selected || hovered else c.text_muted)
+		draw_text(g, &fonts.body, opt, cx, y, slot_text(.Tab_Selected) if i == selected || hovered else slot_text(.Tab))
 		if i == selected {
-			if t.decor.brush {
-				brush_stroke(g, {cx - 4 * s, y + fonts.body.height + 4 * s, w + 16 * s, 6 * s}, c.accent, seed_of(opt))
-			} else {
-				fill(g, {cx, y + fonts.body.height + 6 * s, w, 2 * s}, c.accent, s)
-			}
+			draw_slot(g, .Tab_Selected, {cx, y + fonts.body.height + 6 * s, w, 2 * s}, seed_of(opt))
 		}
-		cx += w + 36 * s
+		cx += w + 32 * s
 	}
 	return result
 }
 
 // Horizontal slider snapping to `step`; drag anywhere on it. Returns the new value.
 slider :: proc(g: ^Gfx, t: ^Theme, key: string, value, lo, hi, step: int, r: Rect) -> int {
-	c := &t.colors
 	s := ui.scale
 	_, hovered, pressed := interact(id(concat({"slider:", key})), r)
 	v := clamp(value, lo, hi)
@@ -316,13 +320,17 @@ slider :: proc(g: ^Gfx, t: ^Theme, key: string, value, lo, hi, step: int, r: Rec
 	}
 	frac := f32(v - lo) / f32(max(hi - lo, 1))
 	mid := r.y + r.h / 2
-	fill(g, {r.x, mid - 2 * s, r.w, 4 * s}, c.track, 2 * s)
-	if t.decor.brush {
-		brush_stroke(g, {r.x - 2 * s, mid - 5 * s, max(frac * r.w + 8 * s, 12 * s), 10 * s}, c.accent, seed_of(key))
-	} else {
-		fill(g, {r.x, mid - 2 * s, frac * r.w, 4 * s}, c.accent, 2 * s)
-	}
-	knob := (11 if hovered || pressed else 9) * s
-	fill(g, {r.x + frac * r.w - knob, mid - knob, knob * 2, knob * 2}, c.accent, knob)
+	draw_slot(g, .Slider, {r.x, mid - 2 * s, r.w, 4 * s})
+	draw_slot(g, .Slider_Fill, {r.x, mid - 2 * s, max(frac * r.w, 4 * s), 4 * s}, seed_of(key))
+	knob := (9 if hovered || pressed else 7) * s
+	draw_slot(g, .Slider_Knob, {r.x + frac * r.w - knob, mid - knob, knob * 2, knob * 2})
 	return v
+}
+
+// A thin progress bar.
+progress_bar :: proc(g: ^Gfx, r: Rect, done, total: u64) {
+	draw_slot(g, .Progress, r)
+	if total > 0 {
+		draw_slot(g, .Progress_Fill, {r.x, r.y, max(r.w * f32(done) / f32(total), r.h), r.h})
+	}
 }

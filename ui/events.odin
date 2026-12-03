@@ -313,6 +313,7 @@ handle_event :: proc(e: json.Object) {
 		for id, mode in ON_LAUNCH_IDS {
 			if id == jstr(e, "on_launch") {app.on_launch = mode}
 		}
+		set_themes_dir(jstr(e, "themes_dir"))
 		// The saved theme only applies at startup; later config events come from our own changes.
 		if theme := jstr(e, "theme"); theme != "" && !app.config_loaded && theme != app.theme_file {
 			apply_theme(strings.clone(theme, context.temp_allocator))

@@ -58,8 +58,8 @@ bake :: proc(font: ^Font, file: string, size: f32, pixels: []u8, row: int) -> bo
 // Bakes body and title fonts at the window's DPI into one 1024x1024 coverage atlas.
 fonts_bake :: proc(theme: Theme, scale: f32) -> (fonts: Fonts, ok: bool) {
 	fonts.pixels = make([]u8, ATLAS_SIZE * ATLAS_SIZE)
-	body_ok := bake(&fonts.body, theme.font_family, theme.font_size * scale, fonts.pixels, 0) || bake(&fonts.body, DEFAULT_THEME.font_family, theme.font_size * scale, fonts.pixels, 0)
-	title_ok := bake(&fonts.title, theme.title_family, theme.title_size * scale, fonts.pixels, HALF) || bake(&fonts.title, DEFAULT_THEME.title_family, theme.title_size * scale, fonts.pixels, HALF)
+	body_ok := bake(&fonts.body, theme.font_family, theme.font_size * scale, fonts.pixels, 0) || bake(&fonts.body, "segoeui.ttf", theme.font_size * scale, fonts.pixels, 0)
+	title_ok := bake(&fonts.title, theme.title_family, theme.title_size * scale, fonts.pixels, HALF) || bake(&fonts.title, "seguisb.ttf", theme.title_size * scale, fonts.pixels, HALF)
 	if !body_ok || !title_ok {
 		delete(fonts.pixels)
 		return {}, false

@@ -233,7 +233,8 @@ pub enum Event {
     Progress { request: u64, stage: String, done: u64, total: u64 },
     Launched { request: u64, pid: u32, timings: Timings },
     GameExited { request: u64, code: Option<i32> },
-    Config { request: u64, theme: Option<String>, on_launch: OnLaunch },
+    /// `themes_dir` is where user theme files live (created if missing).
+    Config { request: u64, theme: Option<String>, on_launch: OnLaunch, themes_dir: PathBuf },
     SearchResults { request: u64, hits: Vec<SearchHit>, offset: u32, total_hits: u32 },
     Content { request: u64, instance: String, entries: Vec<ContentSummary> },
     Updates { request: u64, instance: String, updates: Vec<Update> },
@@ -377,7 +378,7 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
                 sink.emit(Event::GameExited { request, code });
             });
         }
-        Command::GetConfig => emit_config(sink, request, core.config()),
+        Command::GetConfig => emit_config(sink, core, request, core.config()),
         Command::SetConfig { theme, on_launch } => {
             let config = core.update_config(|c| {
                 if theme.is_some() {
@@ -387,7 +388,7 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
                     c.on_launch = o;
                 }
             })?;
-            emit_config(sink, request, config);
+            emit_config(sink, core, request, config);
         }
         Command::Search { query, kind, instance, offset } => {
             let r = core.search(&query, kind, instance.as_deref(), offset).await?;
@@ -483,8 +484,10 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
     Ok(())
 }
 
-fn emit_config(sink: &Sink, request: u64, config: crate::core::Config) {
-    sink.emit(Event::Config { request, theme: config.theme, on_launch: config.on_launch });
+fn emit_config(sink: &Sink, core: &Core, request: u64, config: crate::core::Config) {
+    let themes_dir = core.paths.root.join("themes");
+    let _ = std::fs::create_dir_all(&themes_dir);
+    sink.emit(Event::Config { request, theme: config.theme, on_launch: config.on_launch, themes_dir });
 }
 
 fn emit_content(sink: &Sink, request: u64, instance: String, manifest: &ContentManifest) {

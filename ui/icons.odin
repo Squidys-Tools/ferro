@@ -40,13 +40,12 @@ draw_icon :: proc(g: ^Gfx, url: string, x, y: f32) {
 		u0 := f32((slot % per_row) * app.icons.cell) / ICON_ATLAS
 		v0 := f32((slot / per_row) * app.icons.cell) / ICON_ATLAS
 		uv := [4]f32{u0, v0, u0 + cell / ICON_ATLAS, v0 + cell / ICON_ATLAS}
-		saturation: f32 = 0 if t.decor.monochrome_icons else 1
-		push_quad(g, Quad{rect = {r.x, r.y, r.w, r.h}, uv = uv, color = {1, 1, 1, 1}, params = {t.radius * ui.scale + 4 * ui.scale, 0, 6, saturation}})
+		st := style(.Icon)
+		saturation: f32 = 0 if st.effect == .Greyscale else 1
+		push_quad(g, Quad{rect = {r.x, r.y, r.w, r.h}, uv = uv, color = {1, 1, 1, 1}, params = {st.radius * ui.scale, 0, 6, saturation}})
 		return
 	}
-	ink := t.colors.text
-	ink.a = 0.06
-	fill(g, r, ink, t.radius * ui.scale + 4 * ui.scale)
+	fill(g, r, t.colors.surface, style(.Icon).radius * ui.scale)
 	if url != "" && url not_in app.icons.pending && url not_in app.icons.slots {
 		key := strings.clone(url, store_allocator(&app.icons.store))
 		app.icons.pending[key] = true

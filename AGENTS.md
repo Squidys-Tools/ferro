@@ -12,12 +12,14 @@ Minecraft launcher: Rust core + Odin UI, Windows-only for now. Scope: vanilla, F
 - `crates/ffi` - `ferro.dll`, a C ABI over `ferro_core::api::Host`: JSON commands in, JSON events out, plus a Win32 event handle the UI waits on.
 - `crates/cli` - `ferro.exe`, a CLI over `ferro_core::Core`.
 - `ui/` - Odin UI (`ferro-ui.exe`): Win32 + D3D11, one instanced-quad shader (`ui/shaders.hlsl`, per-quad clip rect for scroll areas), immediate-mode widgets, loads `ferro.dll` with `core:dynlib`.
+  - Layout: sidebar (logo, instance list, New instance / Modpacks / Settings) and the page area; no top bar.
   - `main.odin` window/loop/theme/file dialogs/game mode, `events.odin` core event handling and UI-side state, `pages.odin` screens, `ui.odin` widgets, `gfx.odin` renderer.
   - `settings.odin`: instance Settings tab (form loaded with `get_instance`, saved with one `update_instance`; `Form_Values` compares against what was loaded for "unsaved changes").
-  - `icons.odin`: icon atlas (RGBA, `ICON_ATLAS` px, cell = 44 px × DPI); reset when full, on DPI change and in game mode. Shader mode 6 draws it (greyscale when the theme sets `decor.monochrome_icons`).
+  - `theme.odin`: fixed layout, themable look. Built-in theme is `ferro-dark` (only default; no light theme for now). Theme files live in `<root>/themes/<id>.json` (path comes from the core's `config` event; hot-reloaded). Minimum file: `name`, `canvas`, `accent`; the rest of the palette is derived and text is nudged to readable contrast. Optional `colors` (any `Theme_Colors` field), `font`, `radius`, `spacing`, and `slots`: per-slot `fill`/`border`/`border_width`/`radius`/`text`/`effect`/`strength`. Slot names are in `SLOT_NAMES` (stable; `name:state` slots inherit their base slot's overrides). Effects: `paper`, `brush`, `enso`, `mountains`, `greyscale`.
+  - All themable drawing goes through `draw_slot(slot, rect)` / `slot_text(slot)` in `ui.odin`; new UI should use slots rather than raw colours. Ctrl+Alt+A resets to the built-in theme.
+  - `icons.odin`: icon atlas (RGBA, `ICON_ATLAS` px, cell = 44 px × DPI); reset when full, on DPI change and in game mode. Shader mode 6 draws it (greyscale when the `icon` slot has `effect: greyscale`).
   - Dialogs (version picker, delete confirmation) set `ui.modal`; `interact` ignores everything not drawn with `ui.in_modal`, including press state, so same-label buttons underneath can't steal clicks.
   - Game mode (`on_launch = hide`): on `launched` the UI hides the window, releases the D3D device (`gfx_shutdown`) and trims its working set; a tray icon or `game_exited` restores it.
-- `themes/*.json` - UI themes, hot-reloaded. `sumi.json` is the default. Fonts in `themes/fonts` are subset to Latin-1 (OFL).
 
 ## Commands
 - Build everything: `powershell -File build.ps1` (Odin lives at `%LOCALAPPDATA%\Programs\odin\odin.exe` if not on PATH).

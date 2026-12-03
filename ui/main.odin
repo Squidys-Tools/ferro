@@ -81,25 +81,40 @@ replace :: proc(dst: ^string, src: string) {
 // ---------------------------------------------------------------------------------------------------------------
 // Theme
 
+// Switches to a theme by id: the built-in `ferro-dark`, or `<themes_dir>/<id>.json`. A file that can't be read
+// keeps the current theme (editors often save in several partial writes).
 apply_theme :: proc(name: string) {
-	path, _ := filepath.join({app.themes_dir, concat({name, ".json"})}, context.temp_allocator)
-	theme, ok := theme_load(path)
-	if !ok {
-		return
+	theme: Theme
+	if name == "" || name == DEFAULT_THEME_ID {
+		theme = default_theme()
+	} else {
+		path, _ := filepath.join({app.themes_dir, concat({name, ".json"})}, context.temp_allocator)
+		loaded, ok := theme_load(path)
+		if !ok {
+			return
+		}
+		theme = loaded
 	}
 	theme_destroy(&app.theme)
 	app.theme = theme
-	if name != app.theme_file {replace(&app.theme_file, name)}
+	id := name if name != "" else DEFAULT_THEME_ID
+	if id != app.theme_file {replace(&app.theme_file, id)}
 	rebake_fonts()
 	apply_title_bar()
 	app.dirty = true
 }
 
+// Applies and remembers a theme the user picked.
+choose_theme :: proc(id: string) {
+	apply_theme(id)
+	send(struct {op, theme: string} {"set_config", app.theme_file})
+}
+
 // The title bar follows the theme too.
 apply_title_bar :: proc() {
-	dark := win.BOOL(app.theme.dark)
+	dark := win.BOOL(true)
 	win.DwmSetWindowAttribute(app.hwnd, 20, &dark, size_of(dark)) // DWMWA_USE_IMMERSIVE_DARK_MODE
-	caption := colorref(app.theme.colors.caption)
+	caption := colorref(style(.Sidebar).fill if style(.Sidebar).fill.a > 0 else app.theme.colors.canvas)
 	text := colorref(app.theme.colors.text)
 	win.DwmSetWindowAttribute(app.hwnd, 35, &caption, size_of(caption)) // DWMWA_CAPTION_COLOR
 	win.DwmSetWindowAttribute(app.hwnd, 36, &text, size_of(text)) // DWMWA_TEXT_COLOR
@@ -107,6 +122,25 @@ apply_title_bar :: proc() {
 
 colorref :: proc(c: Color) -> u32 {
 	return u32(c.r * 255) | u32(c.g * 255) << 8 | u32(c.b * 255) << 16
+}
+
+// Called when the core says where theme files live: list them and watch the folder for edits.
+set_themes_dir :: proc(dir: string) {
+	if dir == app.themes_dir {
+		return
+	}
+	replace(&app.themes_dir, dir)
+	refresh_theme_list()
+	if app.theme_watch == nil {
+		app.theme_watch = win.FindFirstChangeNotificationW((^u16)(rawptr(win.utf8_to_wstring(dir))), false, win.FILE_NOTIFY_CHANGE_LAST_WRITE | win.FILE_NOTIFY_CHANGE_FILE_NAME)
+		if app.theme_watch == win.INVALID_HANDLE_VALUE {app.theme_watch = nil}
+	}
+}
+
+refresh_theme_list :: proc() {
+	for n in app.theme_names {delete(n)}
+	delete(app.theme_names)
+	app.theme_names = theme_list(app.themes_dir)
 }
 
 // Bakes the font atlas and uploads it; the CPU copy is freed straight away since only the GPU needs it.
@@ -122,25 +156,6 @@ rebake_fonts :: proc() {
 	delete(fonts.pixels)
 	fonts.pixels = nil
 	app.fonts = fonts
-}
-
-find_themes_dir :: proc() -> string {
-	dir, _ := os.get_executable_directory(context.temp_allocator)
-	for _ in 0 ..< 6 {
-		candidate, _ := filepath.join({dir, "themes"}, context.temp_allocator)
-		if os.exists(candidate) {
-			return strings.clone(candidate)
-		}
-		dir = filepath.dir(dir)
-	}
-	return ""
-}
-
-current_theme_index :: proc() -> int {
-	for n, i in app.theme_names {
-		if n == app.theme_file {return i}
-	}
-	return 0
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -272,6 +287,12 @@ wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lp
 		icons_reset()
 		app.dirty = true
 		return 0
+	case win.WM_SYSKEYDOWN:
+		// Ctrl+Alt+A always gets back to the built-in theme, whatever a custom theme did.
+		if wparam == 'A' && win.GetKeyState(win.VK_CONTROL) < 0 {
+			choose_theme(DEFAULT_THEME_ID)
+			return 0
+		}
 	case win.WM_KEYDOWN:
 		if wparam == win.VK_ESCAPE {
 			ui.escape = true
@@ -321,28 +342,16 @@ main :: proc() {
 		win.MessageBoxW(nil, win.L("Direct3D 11 initialisation failed."), win.L("ferro"), win.MB_ICONERROR)
 		return
 	}
-	app.theme = DEFAULT_THEME
-	app.themes_dir = find_themes_dir()
-	app.theme_names = theme_list(app.themes_dir)
+	app.theme = default_theme()
+	replace(&app.theme_file, DEFAULT_THEME_ID)
 	rebake_fonts()
 	icons_reset()
-	apply_theme("sumi")
+	apply_title_bar()
 
-	handles: [2]win.HANDLE
-	count: u32
 	if err, ok := core_open(&app.core); ok {
-		handles[count] = app.core.wait
-		count += 1
 		refresh_all()
 	} else {
 		app.core_error = err
-	}
-	if app.themes_dir != "" {
-		app.theme_watch = win.FindFirstChangeNotificationW((^u16)(rawptr(win.utf8_to_wstring(app.themes_dir))), false, win.FILE_NOTIFY_CHANGE_LAST_WRITE | win.FILE_NOTIFY_CHANGE_FILE_NAME)
-		if app.theme_watch != win.INVALID_HANDLE_VALUE {
-			handles[count] = app.theme_watch
-			count += 1
-		}
 	}
 
 	win.ShowWindow(app.hwnd, win.SW_SHOWDEFAULT)
@@ -368,12 +377,16 @@ main :: proc() {
 			continue
 		}
 		free_all(context.temp_allocator)
+		// The theme folder watch only exists once the core has told us where it is.
+		handles: [2]win.HANDLE
+		count: u32
+		if app.core.wait != nil {handles[count] = app.core.wait; count += 1}
+		watch_index := count
+		if app.theme_watch != nil {handles[count] = app.theme_watch; count += 1}
 		wait := win.MsgWaitForMultipleObjects(count, &handles[0], false, win.INFINITE, win.QS_ALLINPUT)
-		if app.theme_watch != nil && count > 0 && wait == win.WAIT_OBJECT_0 + count - 1 && handles[count - 1] == app.theme_watch {
+		if app.theme_watch != nil && wait == win.WAIT_OBJECT_0 + watch_index {
 			win.FindNextChangeNotification(app.theme_watch)
-			for n in app.theme_names {delete(n)}
-			delete(app.theme_names)
-			app.theme_names = theme_list(app.themes_dir)
+			refresh_theme_list()
 			if !app.game_mode {apply_theme(strings.clone(app.theme_file, context.temp_allocator))}
 		}
 	}

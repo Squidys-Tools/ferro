@@ -1,6 +1,16 @@
 package ferro_ui
 
+// Themes. The layout and navigation are fixed; a theme only changes how things look.
+//
+// A theme file can be as small as `{"name": "...", "canvas": "#..", "accent": "#.."}`: every other colour is
+// derived from those two, with text nudged until it's readable. Beyond that a theme can set any colour by name
+// (`colors`) and restyle any named part of the UI (`slots`): fill, border, corner radius, text colour and an
+// effect (paper grain, brush stroke, ensō, ink mountains, greyscale icons). Slot names are stable, so themes keep
+// working as the app changes. A `"button:hover"` style starts from `"button"`, so overriding the base slot
+// restyles its states too.
+
 import "core:encoding/json"
+import "core:math"
 import "core:os"
 import "core:path/filepath"
 import "core:reflect"
@@ -10,9 +20,8 @@ import "core:strings"
 
 Color :: [4]f32
 
-// Every color the UI draws with. A theme file may set any subset; the rest come from the default theme.
 Theme_Colors :: struct {
-	background:    Color,
+	canvas:        Color,
 	sidebar:       Color,
 	surface:       Color,
 	surface_hover: Color,
@@ -25,80 +34,261 @@ Theme_Colors :: struct {
 	success:       Color,
 	danger:        Color,
 	track:         Color,
-	caption:       Color,
+}
+
+Effect :: enum {
+	None,
+	Paper, // fill colour with paper grain; `strength` = grain amount
+	Brush, // a tapered ink stroke across the rect
+	Enso, // a hand-drawn circle (used by `logo`)
+	Mountains, // ink-wash ridges in the lower part of the rect; `strength` = opacity
+	Greyscale, // images are drawn without colour (used by `icon`)
+}
+
+Style :: struct {
+	fill:         Color,
+	border:       Color,
+	border_width: f32, // device-independent pixels
+	radius:       f32,
+	text:         Color,
+	effect:       Effect,
+	strength:     f32,
+}
+
+Slot :: enum {
+	Window,
+	Sidebar,
+	Content,
+	Logo,
+	Nav_Item,
+	Nav_Item_Hover,
+	Nav_Item_Selected,
+	Button,
+	Button_Hover,
+	Button_Primary,
+	Button_Primary_Hover,
+	Button_Ghost_Hover,
+	Input,
+	Input_Focus,
+	Segmented,
+	Segmented_Item_Hover,
+	Segmented_Item_Selected,
+	Tab,
+	Tab_Selected,
+	Page_Title,
+	Row_Hover,
+	Dialog,
+	Dialog_Backdrop,
+	Progress,
+	Progress_Fill,
+	Slider,
+	Slider_Fill,
+	Slider_Knob,
+	Scrollbar,
+	Icon,
+}
+
+SLOT_NAMES := [Slot]string {
+	.Window                  = "window",
+	.Sidebar                 = "sidebar",
+	.Content                 = "content",
+	.Logo                    = "logo",
+	.Nav_Item                = "nav.item",
+	.Nav_Item_Hover          = "nav.item:hover",
+	.Nav_Item_Selected       = "nav.item:selected",
+	.Button                  = "button",
+	.Button_Hover            = "button:hover",
+	.Button_Primary          = "button.primary",
+	.Button_Primary_Hover    = "button.primary:hover",
+	.Button_Ghost_Hover      = "button.ghost:hover",
+	.Input                   = "input",
+	.Input_Focus             = "input:focus",
+	.Segmented               = "segmented",
+	.Segmented_Item_Hover    = "segmented.item:hover",
+	.Segmented_Item_Selected = "segmented.item:selected",
+	.Tab                     = "tab",
+	.Tab_Selected            = "tab:selected",
+	.Page_Title              = "page.title",
+	.Row_Hover               = "row:hover",
+	.Dialog                  = "dialog",
+	.Dialog_Backdrop         = "dialog.backdrop",
+	.Progress                = "progress",
+	.Progress_Fill           = "progress.fill",
+	.Slider                  = "slider",
+	.Slider_Fill             = "slider.fill",
+	.Slider_Knob             = "slider.knob",
+	.Scrollbar               = "scrollbar",
+	.Icon                    = "icon",
+}
+
+EFFECT_NAMES := [Effect]string {
+	.None      = "none",
+	.Paper     = "paper",
+	.Brush     = "brush",
+	.Enso      = "enso",
+	.Mountains = "mountains",
+	.Greyscale = "greyscale",
 }
 
 Theme :: struct {
 	name:         string,
-	dark:         bool,
-	radius:       f32,
-	spacing:      f32,
 	font_family:  string,
 	title_family: string,
 	font_size:    f32,
 	title_size:   f32,
+	spacing:      f32,
 	colors:       Theme_Colors,
-	decor:        Theme_Decor,
+	slots:        [Slot]Style,
 	owned:        bool, // strings are heap-allocated (loaded from a file)
 }
 
-// Optional painterly elements drawn by the shader.
-Theme_Decor :: struct {
-	paper_grain: f32, // 0 = flat background, 1 = strong washi texture
-	brush:       bool, // primary buttons and selections are ink brush strokes
-	enso:        bool, // zen circle next to the logo
-	mountains:   f32, // opacity of the ink-wash landscape behind the content (0 = off)
-	monochrome_icons: bool, // draw project icons in greyscale
-}
-
-// Shape of a theme file on disk.
+// Shape of a theme file on disk. Everything but `canvas` and `accent` is optional.
 Theme_File :: struct {
-	name:         string,
-	dark:         Maybe(bool),
-	radius:       Maybe(f32),
-	spacing:      Maybe(f32),
-	font_family:  string,
-	title_family: string,
-	font_size:    Maybe(f32),
-	title_size:   Maybe(f32),
-	colors:       map[string]string,
-	decor:        struct {
-		paper_grain: Maybe(f32),
-		brush:       Maybe(bool),
-		enso:        Maybe(bool),
-		mountains:   Maybe(f32),
-		monochrome_icons: Maybe(bool),
+	name:    string,
+	canvas:  string,
+	accent:  string,
+	radius:  Maybe(f32),
+	spacing: Maybe(f32),
+	font:    struct {
+		family:       string,
+		title_family: string,
+		size:         Maybe(f32),
+		title_size:   Maybe(f32),
 	},
+	colors:  map[string]string,
+	slots:   map[string]Slot_File,
 }
 
-// Built-in fallback: the Sumi palette with system fonts, used until a theme file loads.
-DEFAULT_THEME :: Theme {
-	name         = "Sumi",
-	dark         = false,
-	radius       = 2,
-	spacing      = 12,
-	font_family  = "segoeui.ttf",
-	title_family = "seguisb.ttf",
-	font_size    = 15,
-	title_size   = 28,
-	colors       = {
-		background    = {0.937, 0.929, 0.902, 1},
-		sidebar       = {0.906, 0.894, 0.859, 1},
-		surface       = {0.969, 0.961, 0.937, 1},
-		surface_hover = {0.078, 0.078, 0.078, 0.07},
-		border        = {0.078, 0.078, 0.078, 0.22},
-		text          = {0.078, 0.078, 0.078, 1},
-		text_muted    = {0.420, 0.408, 0.384, 1},
-		accent        = {0.078, 0.078, 0.078, 1},
-		accent_hover  = {0.180, 0.180, 0.180, 1},
-		accent_text   = {0.937, 0.929, 0.902, 1},
-		success       = {0.078, 0.078, 0.078, 1},
-		danger        = {0, 0, 0, 1},
-		track         = {0.078, 0.078, 0.078, 0.12},
-		caption       = {0.937, 0.929, 0.902, 1},
-	},
-	decor        = {paper_grain = 1, brush = true, enso = true, mountains = 0.12, monochrome_icons = true},
+Slot_File :: struct {
+	fill:         Maybe(string),
+	border:       Maybe(string),
+	border_width: Maybe(f32),
+	radius:       Maybe(f32),
+	text:         Maybe(string),
+	effect:       Maybe(string),
+	strength:     Maybe(f32),
 }
+
+DEFAULT_THEME_ID :: "ferro-dark"
+DEFAULT_CANVAS :: Color{0.063, 0.067, 0.075, 1} // #101113
+DEFAULT_ACCENT :: Color{0.333, 0.502, 1.000, 1} // #5580ff
+DEFAULT_RADIUS :: 8
+
+default_theme :: proc() -> Theme {
+	t := Theme {
+		name         = "Ferro Dark",
+		font_family  = "segoeui.ttf",
+		title_family = "seguisb.ttf",
+		font_size    = 15,
+		title_size   = 24,
+		spacing      = 12,
+		colors       = derive_colors(DEFAULT_CANVAS, DEFAULT_ACCENT),
+	}
+	t.slots = default_slots(t.colors, DEFAULT_RADIUS)
+	return t
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Colour maths
+
+mix :: proc(a, b: Color, t: f32) -> Color {
+	return a + (b - a) * t
+}
+
+WHITE :: Color{1, 1, 1, 1}
+BLACK :: Color{0, 0, 0, 1}
+
+luminance :: proc(c: Color) -> f32 {
+	channel :: proc(v: f32) -> f32 {
+		return v / 12.92 if v <= 0.03928 else math.pow((v + 0.055) / 1.055, 2.4)
+	}
+	return 0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
+}
+
+contrast :: proc(a, b: Color) -> f32 {
+	la, lb := luminance(a), luminance(b)
+	return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+}
+
+// Moves `fg` towards white or black (whichever contrasts with `bg`) until the WCAG ratio reaches `minimum`.
+readable :: proc(fg, bg: Color, minimum: f32) -> Color {
+	target := WHITE if luminance(bg) < 0.4 else BLACK
+	c := fg
+	for i := 0; i < 20 && contrast(c, bg) < minimum; i += 1 {
+		c = mix(c, target, 0.15)
+	}
+	c.a = fg.a
+	return c
+}
+
+// The whole palette from a background and an accent (dark appearance).
+derive_colors :: proc(canvas, accent: Color) -> Theme_Colors {
+	c := Theme_Colors {
+		canvas        = canvas,
+		sidebar       = mix(canvas, BLACK, 0.25),
+		surface       = mix(canvas, WHITE, 0.055),
+		surface_hover = mix(canvas, WHITE, 0.095),
+		border        = mix(canvas, WHITE, 0.13),
+		track         = mix(canvas, WHITE, 0.10),
+		text          = mix(WHITE, canvas, 0.08),
+		text_muted    = mix(WHITE, canvas, 0.45),
+		accent        = accent,
+		accent_hover  = mix(accent, WHITE, 0.12),
+		success       = {0.290, 0.871, 0.502, 1},
+		danger        = {0.973, 0.443, 0.443, 1},
+	}
+	c.accent_text = WHITE if contrast(WHITE, accent) >= contrast(BLACK, accent) else BLACK
+	return c
+}
+
+// Keeps text legible whatever a theme sets.
+enforce_contrast :: proc(c: ^Theme_Colors) {
+	c.text = readable(c.text, c.canvas, 7)
+	c.text_muted = readable(c.text_muted, c.canvas, 3.5)
+	c.accent_text = readable(c.accent_text, c.accent, 4.5)
+}
+
+// What every slot looks like before a theme touches it.
+default_slots :: proc(c: Theme_Colors, radius: f32) -> (s: [Slot]Style) {
+	box :: proc(fill, border: Color, bw, radius: f32, text: Color) -> Style {
+		return {fill = fill, border = border, border_width = bw, radius = radius, text = text}
+	}
+	none: Color
+	s[.Window] = box(c.canvas, none, 0, 0, c.text)
+	s[.Sidebar] = box(c.sidebar, c.border, 0, 0, c.text) // `border` is the divider line
+	s[.Content] = box(none, none, 0, 0, c.text)
+	s[.Logo] = box(none, none, 0, 0, c.text)
+	s[.Nav_Item] = box(none, none, 0, radius, c.text)
+	s[.Nav_Item_Hover] = box(c.surface, none, 0, radius, c.text)
+	s[.Nav_Item_Selected] = box(c.surface_hover, none, 0, radius, c.text)
+	s[.Button] = box(c.surface, c.border, 1, radius, c.text)
+	s[.Button_Hover] = box(c.surface_hover, c.border, 1, radius, c.text)
+	s[.Button_Primary] = box(c.accent, none, 0, radius, c.accent_text)
+	s[.Button_Primary_Hover] = box(c.accent_hover, none, 0, radius, c.accent_text)
+	s[.Button_Ghost_Hover] = box(c.surface_hover, none, 0, radius, c.text)
+	s[.Input] = box(c.surface, c.border, 1, radius, c.text)
+	s[.Input_Focus] = box(c.surface, c.accent, 1.5, radius, c.text)
+	s[.Segmented] = box(c.surface, c.border, 1, radius, c.text)
+	s[.Segmented_Item_Hover] = box(c.surface_hover, none, 0, max(radius - 2, 0), c.text)
+	s[.Segmented_Item_Selected] = box(c.accent, none, 0, max(radius - 2, 0), c.accent_text)
+	s[.Tab] = box(none, none, 0, 1, c.text_muted)
+	s[.Tab_Selected] = box(c.accent, none, 0, 1, c.text) // fill is the underline
+	s[.Page_Title] = box(none, none, 0, 1, c.text) // fill is an optional underline
+	s[.Row_Hover] = box(c.surface, none, 0, radius, c.text)
+	s[.Dialog] = box(mix(c.canvas, WHITE, 0.035), c.border, 1, radius + 4, c.text)
+	s[.Dialog_Backdrop] = box({0, 0, 0, 0.55}, none, 0, 0, c.text)
+	s[.Progress] = box(c.track, none, 0, 2, c.text)
+	s[.Progress_Fill] = box(c.accent, none, 0, 2, c.text)
+	s[.Slider] = box(c.track, none, 0, 2, c.text)
+	s[.Slider_Fill] = box(c.accent, none, 0, 2, c.text)
+	s[.Slider_Knob] = box(c.text, none, 0, 99, c.text)
+	s[.Scrollbar] = box(c.border, none, 0, 2, c.text)
+	s[.Icon] = box(none, none, 0, radius, c.text)
+	return
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Loading
 
 parse_hex :: proc(s: string) -> (c: Color, ok: bool) {
 	hex := strings.trim_prefix(strings.trim_space(s), "#")
@@ -115,8 +305,39 @@ parse_hex :: proc(s: string) -> (c: Color, ok: bool) {
 	return c, true
 }
 
-// Loads a theme file over the defaults. Unknown color names are ignored, bad files return ok = false
-// so the caller keeps the current theme (editors often save a file in several partial writes).
+slot_by_name :: proc(name: string) -> (Slot, bool) {
+	for n, slot in SLOT_NAMES {
+		if n == name {return slot, true}
+	}
+	return {}, false
+}
+
+// `button.primary:hover` -> `button.primary`; base slots have no parent.
+slot_parent :: proc(slot: Slot) -> (Slot, bool) {
+	name := SLOT_NAMES[slot]
+	i := strings.index_byte(name, ':')
+	if i < 0 {
+		return {}, false
+	}
+	return slot_by_name(name[:i])
+}
+
+apply_slot :: proc(style: ^Style, f: Slot_File) {
+	if v, ok := f.fill.?; ok {if c, parsed := parse_hex(v); parsed {style.fill = c}}
+	if v, ok := f.border.?; ok {if c, parsed := parse_hex(v); parsed {style.border = c}}
+	if v, ok := f.text.?; ok {if c, parsed := parse_hex(v); parsed {style.text = c}}
+	if v, ok := f.border_width.?; ok {style.border_width = clamp(v, 0, 8)}
+	if v, ok := f.radius.?; ok {style.radius = clamp(v, 0, 999)}
+	if v, ok := f.strength.?; ok {style.strength = clamp(v, 0, 1)}
+	if v, ok := f.effect.?; ok {
+		for name, e in EFFECT_NAMES {
+			if name == v {style.effect = e}
+		}
+	}
+}
+
+// Loads a theme over the defaults. Unknown names are ignored; an unreadable file returns ok = false so the
+// caller keeps the current theme (editors often save a file in several partial writes).
 theme_load :: proc(path: string, allocator := context.allocator) -> (theme: Theme, ok: bool) {
 	data, err := os.read_entire_file(path, context.temp_allocator)
 	if err != nil {
@@ -126,27 +347,40 @@ theme_load :: proc(path: string, allocator := context.allocator) -> (theme: Them
 	if json.unmarshal(data, &file, allocator = context.temp_allocator) != nil {
 		return
 	}
-	theme = DEFAULT_THEME
+	theme = default_theme()
 	theme.owned = true
 	theme.name = strings.clone(file.name if file.name != "" else filepath.stem(path), allocator)
-	theme.dark = file.dark.? or_else theme.dark
-	theme.radius = file.radius.? or_else theme.radius
-	theme.spacing = file.spacing.? or_else theme.spacing
-	theme.font_size = file.font_size.? or_else theme.font_size
-	theme.title_size = file.title_size.? or_else theme.title_size
-	theme.font_family = strings.clone(file.font_family if file.font_family != "" else theme.font_family, allocator)
-	theme.title_family = strings.clone(file.title_family if file.title_family != "" else theme.title_family, allocator)
-	theme.decor = {
-		paper_grain = file.decor.paper_grain.? or_else 0,
-		brush       = file.decor.brush.? or_else false,
-		enso        = file.decor.enso.? or_else false,
-		mountains   = file.decor.mountains.? or_else 0,
-		monochrome_icons = file.decor.monochrome_icons.? or_else false,
-	}
+	theme.font_family = strings.clone(file.font.family if file.font.family != "" else theme.font_family, allocator)
+	theme.title_family = strings.clone(file.font.title_family if file.font.title_family != "" else theme.title_family, allocator)
+	theme.font_size = clamp(file.font.size.? or_else theme.font_size, 10, 28)
+	theme.title_size = clamp(file.font.title_size.? or_else theme.title_size, 14, 48)
+	theme.spacing = clamp(file.spacing.? or_else theme.spacing, 6, 24)
+
+	canvas := parse_hex(file.canvas) or_else DEFAULT_CANVAS
+	accent := parse_hex(file.accent) or_else DEFAULT_ACCENT
+	theme.colors = derive_colors(canvas, accent)
 	for field in reflect.struct_fields_zipped(Theme_Colors) {
 		if hex, found := file.colors[field.name]; found {
 			if c, parsed := parse_hex(hex); parsed {
 				(^Color)(uintptr(&theme.colors) + field.offset)^ = c
+			}
+		}
+	}
+	enforce_contrast(&theme.colors)
+
+	theme.slots = default_slots(theme.colors, clamp(file.radius.? or_else DEFAULT_RADIUS, 0, 24))
+	// Base slots first, so their overrides flow into their states; then the states themselves.
+	for pass in 0 ..< 2 {
+		for name, f in file.slots {
+			slot := slot_by_name(name) or_continue
+			_, has_parent := slot_parent(slot)
+			if pass == 0 && !has_parent {
+				apply_slot(&theme.slots[slot], f)
+				for child in Slot {
+					if p, ok := slot_parent(child); ok && p == slot {apply_slot(&theme.slots[child], f)}
+				}
+			} else if pass == 1 && has_parent {
+				apply_slot(&theme.slots[slot], f)
 			}
 		}
 	}

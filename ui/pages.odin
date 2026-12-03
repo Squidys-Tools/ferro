@@ -43,94 +43,69 @@ frame :: proc() {
 	ui.modal = app.dialog.kind != .None
 	ui.in_modal = false
 
-	sidebar_w := 280 * s
-	decor := t.decor
-	if decor.paper_grain > 0 {
-		paper(g, {0, 0, W, H}, c.background, decor.paper_grain)
-		paper(g, {0, 0, sidebar_w, H}, c.sidebar, decor.paper_grain)
-	} else {
-		fill(g, {0, 0, sidebar_w, H}, c.sidebar)
+	// Fixed layout: sidebar navigation on the left, the current page on the right.
+	sidebar_w := 260 * s
+	draw_slot(g, .Window, {0, 0, W, H})
+	draw_slot(g, .Content, {sidebar_w, 0, W - sidebar_w, H})
+	draw_slot(g, .Sidebar, {0, 0, sidebar_w, H})
+	if divider := style(.Sidebar).border; divider.a > 0 {
+		fill(g, {sidebar_w - s, 0, s, H}, divider)
 	}
-	if decor.mountains > 0 {
-		// Two ridges, the far one paler, dissolving into mist behind the content.
-		far, near := c.text, c.text
-		far.a, near.a = decor.mountains * 0.55, decor.mountains
-		mountains(g, {sidebar_w, H * 0.42, W - sidebar_w, H * 0.58}, far, 3.7, 1.6)
-		mountains(g, {sidebar_w, H * 0.58, W - sidebar_w, H * 0.42}, near, 11.2, 2.4)
-	}
-	fill(g, {sidebar_w - s, 0, s, H}, c.border)
 
 	// Logo
+	logo := Rect{pad - 4 * s, pad, fonts.title.height * 1.4, fonts.title.height}
 	logo_x := pad
-	if decor.enso {
-		size := fonts.title.height * 1.7
-		enso(g, {pad - 6 * s, pad - (size - fonts.title.height) / 2, size, size}, c.text, 2.3)
-		logo_x += size + 4 * s
+	if style(.Logo).effect != .None {
+		draw_slot(g, .Logo, {logo.x, logo.y - fonts.title.height * 0.2, logo.w, fonts.title.height * 1.4}, 0)
+		logo_x += logo.w + 2 * s
 	}
-	draw_text(g, &fonts.title, "ferro", logo_x, pad, c.text)
-	draw_text(g, &fonts.body, "instances", pad, pad + fonts.title.height + 22 * s, c.text_muted)
+	draw_text(g, &fonts.title, "ferro", logo_x, pad, slot_text(.Logo))
 
-	// Instance list
-	row_h := 58 * s
-	list := Rect{0, pad + fonts.title.height + fonts.body.height + 36 * s, sidebar_w - s, 0}
-	list.h = H - 76 * s - list.y
+	// Instances
+	nav_x, nav_w := 10 * s, sidebar_w - 20 * s
+	section_y := pad + fonts.title.height + 26 * s
+	muted("Instances", pad, section_y)
+	bottom_nav := 3 * (40 * s + 2 * s) + 12 * s
+	list := Rect{0, section_y + fonts.body.height + 10 * s, sidebar_w - s, 0}
+	list.h = H - bottom_nav - list.y - 8 * s
 	offset := scroll_begin(g, "instances", list)
-	y := list.y + 6 * s + offset
+	y := list.y + offset
+	row_h := 52 * s
 	for inst, i in app.instances {
-		r := Rect{12 * s, y, sidebar_w - 24 * s, row_h}
-		clicked, hovered, _ := interact(id(concat({"instance:", inst.id})), r)
-		if clicked {
+		detail := inst.minecraft if inst.loader == "vanilla" else concat({inst.minecraft, "  ·  ", inst.loader, " ", inst.loader_version})
+		if nav_item(inst.id, inst.name, detail, {nav_x, y, nav_w, row_h}, i == app.selected && app.page == .Instance) {
 			app.selected = i
 			app.page = .Instance
 		}
-		selected := i == app.selected && app.page == .Instance
-		name := fit_text(&fonts.body, inst.name, r.w - 32 * s)
-		if decor.brush {
-			if hovered {wash(g, r, c.surface_hover, 10 * s)}
-			if selected {
-				// An ink stroke under the entry instead of a highlight bar.
-				brush_stroke(g, {r.x + 10 * s, r.y + r.h - 8 * s, r.w * 0.72, 7 * s}, c.accent, seed_of(inst.id))
-			}
-		} else {
-			if selected || hovered {
-				fill(g, r, c.surface_hover if hovered else c.surface, t.radius * s)
-			}
-			if selected {fill(g, {r.x, r.y + 14 * s, 3 * s, r.h - 28 * s}, c.accent, 2 * s)}
-		}
-		draw_text(g, &fonts.body, name, r.x + 16 * s, r.y + 10 * s, c.text)
-		detail := inst.minecraft if inst.loader == "vanilla" else concat({inst.minecraft, "  ·  ", inst.loader, " ", inst.loader_version})
-		draw_text(g, &fonts.body, fit_text(&fonts.body, detail, r.w - 32 * s), r.x + 16 * s, r.y + 12 * s + fonts.body.height, c.text_muted)
-		y += row_h + 4 * s
+		y += row_h + 2 * s
 	}
 	if len(app.instances) == 0 {
-		draw_text(g, &fonts.body, "No instances yet", pad, y, c.text_muted)
+		muted("No instances yet", pad, y + 4 * s)
 	}
 	scroll_end(g, t, "instances", list, y - offset - list.y)
-	if button(g, fonts, t, "+  New instance", {12 * s, H - 64 * s, sidebar_w - 24 * s, 44 * s}) {
+
+	// Bottom navigation
+	by := H - bottom_nav
+	fill(g, {nav_x, by - 6 * s, nav_w, s}, style(.Sidebar).border if style(.Sidebar).border.a > 0 else c.border)
+	if nav_item("nav:new", "+  New instance", "", {nav_x, by, nav_w, 40 * s}, app.page == .Create) {
 		app.page = .Create
 		if len(app.versions) == 0 {send(struct {op: string, snapshots: bool} {"list_versions", false})}
 	}
-
-	// Top bar: theme switcher and settings
-	x0 := sidebar_w + pad
-	right := W - pad
-	theme_label := concat({"Theme: ", app.theme.name})
-	tw := text_width(&fonts.body, theme_label) + 32 * s
-	if button(g, fonts, t, theme_label, {right - tw, pad, tw, 38 * s}) && len(app.theme_names) > 0 {
-		next := app.theme_names[(current_theme_index() + 1) % len(app.theme_names)]
-		apply_theme(next)
-		send(struct {op, theme: string} {"set_config", next})
+	if nav_item("nav:modpacks", "Modpacks", "", {nav_x, by + 42 * s, nav_w, 40 * s}, app.page == .Modpacks) {
+		if app.page != .Modpacks {strings.builder_reset(&app.search_field.text)}
+		app.page = .Modpacks
 	}
-	account_label := "Settings"
+	account := ""
 	for a in app.accounts {
-		if a.uuid == app.default_account {account_label = concat({a.name, "  ·  settings"})}
+		if a.uuid == app.default_account {account = a.name}
 	}
-	aw := text_width(&fonts.body, account_label) + 32 * s
-	if button(g, fonts, t, account_label, {right - tw - aw - 8 * s, pad, aw, 38 * s}) {
-		app.page = .Settings if app.page != .Settings else .Instance
+	if nav_item("nav:settings", "Settings", account, {nav_x, by + 84 * s, nav_w, 40 * s}, app.page == .Settings, inline_detail = true) {
+		app.page = .Settings
 	}
 
-	content := Rect{x0, pad + 70 * s, right - x0, H - pad * 2 - 70 * s - fonts.body.height - 12 * s}
+	// Page
+	x0 := sidebar_w + pad
+	content := Rect{x0, pad, W - pad - x0, H - pad * 2 - fonts.body.height - 16 * s}
 	switch app.page {
 	case .Instance:
 		page_instance(content)
@@ -142,6 +117,7 @@ frame :: proc() {
 		page_settings(content)
 	}
 
+	// Status line
 	footer := H - pad - fonts.body.height
 	if app.core_error != "" || app.error != "" {
 		msg := app.core_error if app.core_error != "" else app.error
@@ -149,13 +125,10 @@ frame :: proc() {
 	} else if app.op.request != 0 {
 		label := app.op.label
 		if app.op.total > 0 {label = fmt.tprintf("%s  ·  %s %d / %d", app.op.label, app.op_stage, app.op.done, app.op.total)}
-		bar := Rect{x0, footer - 10 * s, min(content.w, 420 * s), 4 * s}
-		fill(g, bar, c.track, 2 * s)
-		if app.op.total > 0 {fill(g, {bar.x, bar.y, bar.w * f32(app.op.done) / f32(app.op.total), bar.h}, c.accent, 2 * s)}
-		draw_text(g, &fonts.body, label, x0, footer, c.text_muted)
-	} else {
-		hint := concat({"Edit themes\\", app.theme_names[current_theme_index()] if len(app.theme_names) > 0 else "?", ".json - changes apply live"})
-		draw_text(g, &fonts.body, hint, x0, footer, c.text_muted)
+		progress_bar(g, {x0, footer - 10 * s, min(content.w, 420 * s), 4 * s}, app.op.done, app.op.total)
+		muted(label, x0, footer)
+	} else if app.theme.owned {
+		muted(concat({"Theme file: ", app.theme_file, ".json in the themes folder - changes apply live"}), x0, footer)
 	}
 
 	if app.dialog.kind != .None {
@@ -165,18 +138,38 @@ frame :: proc() {
 	}
 
 	icons_flush()
-	gfx_frame(g, c.background)
+	gfx_frame(g, c.canvas)
 	ui_end_frame()
 	if ui.clicked {app.dirty = true}
+}
+
+// A sidebar entry: label, optional detail line (or inline detail on the right), hover and selected states.
+nav_item :: proc(key, label, detail: string, r: Rect, selected: bool, inline_detail := false) -> bool {
+	g, fonts, s := &app.gfx, &app.fonts, ui.scale
+	clicked, hovered, _ := interact(id(concat({"nav:", key})), r)
+	slot: Slot = .Nav_Item_Selected if selected else (.Nav_Item_Hover if hovered else .Nav_Item)
+	draw_slot(g, slot, r, seed_of(key))
+	color := slot_text(slot)
+	pad := 12 * s
+	if detail == "" || inline_detail {
+		draw_text(g, &fonts.body, fit_text(&fonts.body, label, r.w - 2 * pad), r.x + pad, r.y + (r.h - fonts.body.height) / 2, color)
+		if detail != "" {
+			dw := text_width(&fonts.body, detail)
+			muted(fit_text(&fonts.body, detail, r.w / 2), r.x + r.w - pad - min(dw, r.w / 2), r.y + (r.h - fonts.body.height) / 2)
+		}
+	} else {
+		top := r.y + (r.h - fonts.body.height * 2 - 2 * s) / 2
+		draw_text(g, &fonts.body, fit_text(&fonts.body, label, r.w - 2 * pad), r.x + pad, top, color)
+		muted(fit_text(&fonts.body, detail, r.w - 2 * pad), r.x + pad, top + fonts.body.height + 2 * s)
+	}
+	return clicked
 }
 
 // The open dialog, centred over a dimmed window. Escape or a click outside closes it.
 draw_dialog :: proc(W, H: f32) {
 	g, t, fonts, s := &app.gfx, &app.theme, &app.fonts, ui.scale
 	c := &t.colors
-	dim := c.text
-	dim.a = 0.22
-	fill(g, {0, 0, W, H}, dim)
+	draw_slot(g, .Dialog_Backdrop, {0, 0, W, H})
 	w := min(W - 80 * s, 640 * s)
 	h := min(H - 80 * s, 520 * s) if app.dialog.kind == .Versions else 220 * s
 	panel := Rect{(W - w) / 2, (H - h) / 2, w, h}
@@ -184,12 +177,7 @@ draw_dialog :: proc(W, H: f32) {
 		close_dialog()
 		return
 	}
-	if t.decor.paper_grain > 0 {
-		paper(g, panel, c.background, t.decor.paper_grain)
-		outline(g, panel, {}, c.border, t.radius * s, s)
-	} else {
-		outline(g, panel, c.surface, c.border, t.radius * s, s)
-	}
+	draw_slot(g, .Dialog, panel)
 	inner := inset(panel, 24 * s)
 
 	switch app.dialog.kind {
@@ -219,7 +207,7 @@ draw_dialog :: proc(W, H: f32) {
 		for v in app.dialog.rows {
 			row := Rect{list.x, y, list.w - 12 * s, row_h}
 			_, hovered, _ := interact(id(concat({"version:", v.id})), row)
-			if hovered {wash(g, row, c.surface_hover, 6 * s)}
+			if hovered {draw_slot(g, .Row_Hover, row)}
 			label := v.number if v.kind == "release" else concat({v.number, "  (", v.kind, ")"})
 			draw_text(g, &fonts.body, fit_text(&fonts.body, label, row.w - 160 * s), row.x + 10 * s, row.y + 8 * s, c.text)
 			muted(fit_text(&fonts.body, concat({v.games, "  ·  ", v.loaders, "  ·  ", v.date}), row.w - 160 * s), row.x + 10 * s, row.y + 10 * s + fonts.body.height)
@@ -244,13 +232,13 @@ draw_dialog :: proc(W, H: f32) {
 	}
 }
 
-// Page heading; brush themes underline it with a single stroke.
+// Page heading, with the `page.title` underline when a theme gives it a fill.
 page_title :: proc(text: string, r: Rect) {
 	g, fonts, s := &app.gfx, &app.fonts, ui.scale
 	shown := fit_text(&fonts.title, text, r.w)
-	w := draw_text(g, &fonts.title, shown, r.x, r.y, app.theme.colors.text)
-	if app.theme.decor.brush {
-		brush_stroke(g, {r.x - 4 * s, r.y + fonts.title.height + 2 * s, w * 0.9 + 30 * s, 9 * s}, app.theme.colors.text, seed_of(text))
+	w := draw_text(g, &fonts.title, shown, r.x, r.y, slot_text(.Page_Title))
+	if style(.Page_Title).fill.a > 0 {
+		draw_slot(g, .Page_Title, {r.x, r.y + fonts.title.height + 4 * s, w * 0.9 + 16 * s, 4 * s}, seed_of(text))
 	}
 }
 
@@ -324,9 +312,7 @@ tab_overview :: proc(r: Rect, inst: Instance) {
 
 	y := play.y + play.h + 24 * s
 	if busy && app.launch.total > 0 {
-		bar := Rect{r.x, y, min(r.w, 520 * s), 8 * s}
-		fill(g, bar, c.track, 4 * s)
-		fill(g, {bar.x, bar.y, bar.w * f32(app.launch.done) / f32(app.launch.total), bar.h}, c.accent, 4 * s)
+		progress_bar(g, {r.x, y, min(r.w, 520 * s), 6 * s}, app.launch.done, app.launch.total)
 		muted(fmt.tprintf("%s  %d / %d", app.launch.stage, app.launch.done, app.launch.total), r.x, y + 16 * s)
 	} else if app.status != "" {
 		draw_text(g, &fonts.body, app.status, r.x, y, c.success)
@@ -376,7 +362,7 @@ tab_content :: proc(r: Rect, inst: Instance) {
 	for e in app.content {
 		row := Rect{r.x, y, r.w - 12 * s, row_h}
 		_, hovered, _ := interact(id(concat({"row:", e.kind, e.file_name})), row)
-		if hovered {wash(g, row, c.surface_hover, 6 * s)}
+		if hovered {draw_slot(g, .Row_Hover, row)}
 		icon := f32(app.icons.cell)
 		draw_icon(g, e.icon_url, row.x + 8 * s, row.y + (row_h - icon) / 2)
 		row.x += icon + 14 * s
@@ -440,7 +426,7 @@ results_list :: proc(r: Rect, instance: string, kinds: []string, kind_ids: []str
 	for h in app.hits {
 		row := Rect{r.x, y, r.w - 12 * s, row_h}
 		_, hovered, _ := interact(id(concat({"hit:", h.project_id})), row)
-		if hovered {wash(g, row, c.surface_hover, 6 * s)}
+		if hovered {draw_slot(g, .Row_Hover, row)}
 		icon := f32(app.icons.cell)
 		draw_icon(g, h.icon_url, row.x + 8 * s, row.y + (row_h - icon) / 2)
 		row.x += icon + 14 * s
@@ -570,6 +556,32 @@ page_settings :: proc(r: Rect) {
 	muted(hint[app.on_launch], r.x, y + 74 * s)
 	y += 120 * s
 
+	muted("Theme", r.x, y)
+	tx := r.x
+	ty := y + 24 * s
+	theme_button :: proc(label, id: string, x, y: f32) -> f32 {
+		g, t, fonts, s := &app.gfx, &app.theme, &app.fonts, ui.scale
+		w := text_width(&fonts.body, label) + 32 * s
+		kind: Button_Style = .Primary if app.theme_file == id else .Secondary
+		if button(g, fonts, t, label, {x, y, w, 40 * s}, kind, concat({"theme:", id})) && app.theme_file != id {
+			choose_theme(id)
+		}
+		return w + 8 * s
+	}
+	tx += theme_button("Ferro Dark", DEFAULT_THEME_ID, tx, ty)
+	for name in app.theme_names {
+		if tx > r.x + w - 120 * s {
+			tx = r.x
+			ty += 48 * s
+		}
+		tx += theme_button(name, name, tx, ty)
+	}
+	if button(g, fonts, t, "Open themes folder", {r.x, ty + 52 * s, 200 * s, 40 * s}, .Ghost) && app.themes_dir != "" {
+		win.ShellExecuteW(nil, win.L("open"), win.utf8_to_wstring(app.themes_dir, context.temp_allocator), nil, nil, win.SW_SHOWNORMAL)
+	}
+	muted("Ctrl+Alt+A switches back to Ferro Dark.", r.x + 216 * s, ty + 52 * s + (40 * s - fonts.body.height) / 2)
+	y = ty + 116 * s
+
 	muted("Storage", r.x, y)
 	if button(g, fonts, t, "Clean up unused files", {r.x, y + 24 * s, 240 * s, 42 * s}) && app.op.request == 0 {
 		replace(&app.clean_result, "")
@@ -586,7 +598,7 @@ page_settings :: proc(r: Rect) {
 		is_default := a.uuid == app.default_account
 		clicked, hovered, _ := interact(id(concat({"account:", a.uuid})), row)
 		field_box(g, t, row, is_default)
-		if hovered {wash(g, row, c.surface_hover, 4 * s)}
+		if hovered {draw_slot(g, .Row_Hover, row)}
 		draw_text(g, &fonts.body, a.name, row.x + 16 * s, row.y + (row.h - fonts.body.height) / 2, c.text)
 		kind := concat({a.kind, "  ·  default" if is_default else ""})
 		kw := text_width(&fonts.body, kind)
