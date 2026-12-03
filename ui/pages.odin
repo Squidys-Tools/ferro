@@ -17,9 +17,10 @@ Tab :: enum {
 	Overview,
 	Content,
 	Browse,
+	Settings,
 }
 
-TABS := [?]string{"Overview", "Content", "Browse"}
+TABS := [?]string{"Overview", "Content", "Browse", "Settings"}
 LOADERS := [?]string{"Vanilla", "Fabric", "Quilt"}
 LOADER_IDS := [?]Maybe(string){nil, "fabric", "quilt"}
 SEARCH_KINDS := [?]string{"Mods", "Resource packs", "Shaders"}
@@ -292,6 +293,8 @@ page_instance :: proc(r: Rect) {
 		tab_content(body, inst)
 	case .Browse:
 		tab_browse(body, inst)
+	case .Settings:
+		tab_settings(body, inst)
 	}
 }
 

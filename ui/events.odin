@@ -269,6 +269,10 @@ handle_event :: proc(e: json.Object) {
 		}
 		app.hits_total = int(jnum(e, "total_hits"))
 		app.search_loading = false
+	case "instance_settings":
+		on_instance_settings(e)
+	case "loader_versions":
+		on_loader_versions(e, request)
 	case "icon":
 		on_icon(jstr(e, "url"), int(jnum(e, "size")), jstr(e, "rgba"))
 	case "project_versions":
@@ -378,6 +382,7 @@ handle_event :: proc(e: json.Object) {
 		if request == app.op.request {app.op.request = 0}
 		if request == app.search_req {app.search_loading = false}
 		if request == app.dialog.request {app.dialog.loading = false}
+		if request == app.form.request {app.form.saving = false}
 		if app.game_mode {leave_game_mode()}
 	}
 }

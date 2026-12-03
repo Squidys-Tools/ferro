@@ -2,7 +2,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use ferro_core::Core;
 use ferro_core::content::{ContentKind, ContentManifest};
@@ -110,6 +110,33 @@ enum Cmd {
     },
     /// Remove unused mods, libraries, assets and Java runtimes.
     Clean,
+    /// Show or change an instance's settings.
+    Settings {
+        instance: String,
+        #[arg(long)]
+        name: Option<String>,
+        /// Minecraft version (`latest` works too).
+        #[arg(long)]
+        mc: Option<String>,
+        #[arg(long, value_enum)]
+        loader: Option<LoaderChoice>,
+        /// Loader version; defaults to the newest stable one.
+        #[arg(long)]
+        loader_version: Option<String>,
+        #[arg(long)]
+        memory_max: Option<u32>,
+        #[arg(long)]
+        memory_min: Option<u32>,
+        /// Path to javaw.exe, or "" for the bundled Mojang runtime.
+        #[arg(long)]
+        java: Option<String>,
+        /// Extra JVM arguments, e.g. "-XX:+UseZGC".
+        #[arg(long, allow_hyphen_values = true)]
+        jvm_args: Option<String>,
+        /// Window size as WIDTHxHEIGHT, or "default".
+        #[arg(long)]
+        window: Option<String>,
+    },
     /// List a Modrinth project's versions (filtered for an instance if given).
     ProjectVersions {
         project: String,
@@ -351,6 +378,36 @@ async fn main() -> Result<()> {
             }
             let freed = core.delete_instance(&instance).await?;
             println!("deleted `{instance}`; freed {} from the store", human(freed.bytes));
+        }
+        Cmd::Settings { instance, name, mc, loader, loader_version, memory_max, memory_min, java, jvm_args, window } => {
+            let (window_width, window_height) = match window.as_deref() {
+                None => (None, None),
+                Some("default") => (Some(0), Some(0)),
+                Some(w) => {
+                    let (a, b) = w.split_once('x').context("window size must look like 1280x720")?;
+                    (Some(a.trim().parse()?), Some(b.trim().parse()?))
+                }
+            };
+            let loader = match (loader, loader_version) {
+                (None, None) => None,
+                (kind, version) => Some(ferro_core::settings::LoaderChoice {
+                    kind: kind.map_or_else(|| core.instance_config(&instance).ok().and_then(|c| c.loader.kind_and_version().map(|(k, _)| k)), LoaderChoice::kind),
+                    version,
+                }),
+            };
+            let changes = ferro_core::settings::InstanceChanges {
+                name,
+                minecraft: mc,
+                loader,
+                memory_min_mb: memory_min,
+                memory_max_mb: memory_max,
+                java_path: java,
+                jvm_args,
+                window_width,
+                window_height,
+            };
+            let config = core.update_instance(&instance, changes).await?;
+            println!("{}", toml::to_string_pretty(&config)?);
         }
         Cmd::Clean => {
             let freed = core.clean_all().await?;

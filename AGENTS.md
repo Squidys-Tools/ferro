@@ -6,12 +6,14 @@ Minecraft launcher: Rust core + Odin UI, Windows-only for now. Scope: vanilla, F
 - `crates/core` - all launcher logic (metadata, downloads, Java runtimes, launch plans, Microsoft auth, instances, `api` message protocol).
   - `modrinth.rs` API client; `content.rs` per-instance mods/packs/shaders (`content.json`, hash-addressed `store/` hard-linked into instances, dependency resolution, updates); `mrpack.rs` modpack import/export (path + download-host validation).
   - `Config` (`<root>/config.toml`): `theme`, `on_launch` (`keep_open` | `hide` | `exit`).
+  - `settings.rs` validates instance setting changes (`InstanceChanges`, all fields optional); `Core::update_instance` resolves Minecraft/loader versions (an unsupported loader version falls back to the newest stable one when the Minecraft version changes) and saves `instance.toml`. Plans rebuild automatically because the plan key covers the config.
   - `icons.rs` downloads project icons into `<root>/cache/icons`, decodes (png/webp/jpeg/gif) and scales them; the UI gets raw RGBA (base64) in `icon` events.
   - `gc.rs` reclaims disk: store files with link count 1, and libraries/assets/client jars/runtimes no `launch-plan.json` references. `Core::storage_lock` (RwLock) keeps cleanup from racing downloads. Deleted instances are renamed into `instances/.trash` first so a locked folder never ends up half-deleted.
 - `crates/ffi` - `ferro.dll`, a C ABI over `ferro_core::api::Host`: JSON commands in, JSON events out, plus a Win32 event handle the UI waits on.
 - `crates/cli` - `ferro.exe`, a CLI over `ferro_core::Core`.
 - `ui/` - Odin UI (`ferro-ui.exe`): Win32 + D3D11, one instanced-quad shader (`ui/shaders.hlsl`, per-quad clip rect for scroll areas), immediate-mode widgets, loads `ferro.dll` with `core:dynlib`.
   - `main.odin` window/loop/theme/file dialogs/game mode, `events.odin` core event handling and UI-side state, `pages.odin` screens, `ui.odin` widgets, `gfx.odin` renderer.
+  - `settings.odin`: instance Settings tab (form loaded with `get_instance`, saved with one `update_instance`; `Form_Values` compares against what was loaded for "unsaved changes").
   - `icons.odin`: icon atlas (RGBA, `ICON_ATLAS` px, cell = 44 px × DPI); reset when full, on DPI change and in game mode. Shader mode 6 draws it (greyscale when the theme sets `decor.monochrome_icons`).
   - Dialogs (version picker, delete confirmation) set `ui.modal`; `interact` ignores everything not drawn with `ui.in_modal`, including press state, so same-label buttons underneath can't steal clicks.
   - Game mode (`on_launch = hide`): on `launched` the UI hides the window, releases the D3D device (`gfx_shutdown`) and trims its working set; a tray icon or `game_exited` restores it.
@@ -23,8 +25,8 @@ Minecraft launcher: Rust core + Odin UI, Windows-only for now. Scope: vanilla, F
 - Odin UI only: `odin build ui -out:target/release/ferro-ui.exe -subsystem:windows -o:speed` (needs `ferro.dll` next to the exe).
 - Dev data dir: pass `--root .dev-data` to the CLI or set `FERRO_HOME` (the UI honours `FERRO_HOME`). `.dev-data` is gitignored.
 - End-to-end check: `ferro --root .dev-data create Test --loader fabric`, `ferro --root .dev-data account offline Dev`, `ferro --root .dev-data launch test --detach`, then look for `Loading Minecraft ... with Fabric Loader` in `.dev-data/instances/test/logs/game-output.log`.
-- Modrinth check: `ferro --root .dev-data install test iris` (pulls Sodium as a dependency), `ferro ... updates test --apply`, `ferro ... modpack install fabulously-optimized`, `ferro ... modpack export <instance> out.mrpack`, `ferro ... project-versions fabulously-optimized`, `ferro ... delete <instance> --yes`, `ferro ... clean`.
-- UI screenshots / synthetic input: `powershell -File scripts/ui-shot.ps1 -ProcId <pid> [-Click "x,y"] [-Move "x,y"] [-Wheel -3] [-Type "text"] [-Out file.png]` (client-area coordinates; uses PrintWindow so it works without focus). Screenshots are 1100 px wide; client x ≈ window x - 7, y ≈ window y - 31.
+- Modrinth check: `ferro --root .dev-data install test iris` (pulls Sodium as a dependency), `ferro ... updates test --apply`, `ferro ... modpack install fabulously-optimized`, `ferro ... modpack export <instance> out.mrpack`, `ferro ... project-versions fabulously-optimized`, `ferro ... delete <instance> --yes`, `ferro ... clean`, `ferro ... settings <instance> --memory-max 6144 --window 1280x720 --jvm-args "-XX:+UseZGC"`.
+- UI screenshots / synthetic input: `powershell -File scripts/ui-shot.ps1 -ProcId <pid> [-Click "x,y"] [-Move "x,y"] [-Wheel -3] [-Type "text"] [-Out file.png]` (client-area coordinates; uses PrintWindow so it works without focus). Screenshots are 1100 px wide; client x ≈ window x - 7, y ≈ window y - 31. `-Type` text starting with `-` needs a leading space (PowerShell reads it as a parameter).
 
 ## Notes
 - Rust toolchain is `x86_64-pc-windows-gnu`; Odin links with MSVC Build Tools 2022.

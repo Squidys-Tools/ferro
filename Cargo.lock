@@ -353,6 +353,7 @@ dependencies = [
  "clap",
  "ferro-core",
  "tokio",
+ "toml",
 ]
 
 [[package]]

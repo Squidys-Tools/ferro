@@ -13,6 +13,7 @@ pub mod modrinth;
 pub mod mrpack;
 pub mod paths;
 pub mod rules;
+pub mod settings;
 mod win;
 
 pub use crate::core::Core;

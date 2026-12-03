@@ -14,6 +14,7 @@ use crate::icons;
 use crate::modrinth::{Modrinth, SearchFilter, SearchResults, Version};
 use crate::mrpack;
 use crate::paths::Paths;
+use crate::settings::{self, InstanceChanges};
 
 /// Folder inside `instances/` that deleted instances are moved to before removal.
 const TRASH: &str = ".trash";
@@ -363,5 +364,61 @@ impl Core {
 
     pub async fn icon(&self, url: &str, size: u32) -> Result<icons::Icon> {
         icons::load(&self.http, &self.paths, url, size).await
+    }
+}
+
+impl Core {
+    pub fn total_memory_mb(&self) -> u32 {
+        crate::win::total_memory_mb()
+    }
+
+    pub fn instance_config(&self, id: &str) -> Result<InstanceConfig> {
+        Ok(self.instance(id)?.config)
+    }
+
+    /// Validates and saves settings changes. Changing the Minecraft version keeps the loader, moving it to its newest
+    /// stable version for the new Minecraft version if the current one doesn't support it.
+    pub async fn update_instance(&self, id: &str, changes: InstanceChanges) -> Result<InstanceConfig> {
+        let mut instance = self.instance(id)?;
+        let mut config = instance.config.clone();
+        if let Some(minecraft) = &changes.minecraft {
+            config.minecraft = self.meta().manifest(false).await?.find(minecraft)?.id.clone();
+        }
+        let minecraft_changed = config.minecraft != instance.config.minecraft;
+        let wanted = match &changes.loader {
+            Some(choice) => choice.kind.map(|k| (k, choice.version.clone())),
+            None => config.loader.kind_and_version().map(|(k, v)| (k, Some(v.to_string()))),
+        };
+        if changes.loader.is_some() || minecraft_changed {
+            config.loader = match wanted {
+                None => Loader::Vanilla,
+                Some((kind, requested)) => {
+                    let available = self.meta().loader_versions(kind, &config.minecraft).await?;
+                    let explicit = changes.loader.as_ref().and_then(|c| c.version.clone());
+                    let version = match requested {
+                        Some(v) if available.iter().any(|a| a.version == v) => v,
+                        _ if explicit.is_some() => anyhow::bail!(
+                            "{} {} isn't available for Minecraft {}",
+                            kind.as_str(),
+                            explicit.unwrap_or_default(),
+                            config.minecraft
+                        ),
+                        // None asked for, or the current one doesn't support the new Minecraft: newest stable.
+                        _ => available
+                            .iter()
+                            .find(|v| v.stable)
+                            .or(available.first())
+                            .map(|v| v.version.clone())
+                            .with_context(|| format!("{} has no loader for Minecraft {}", kind.as_str(), config.minecraft))?,
+                    };
+                    kind.with_version(version)
+                }
+            };
+        }
+        let config = settings::apply_local(config, &changes, self.total_memory_mb())?;
+        let _guard = self.content_lock.lock().await;
+        instance.config = config;
+        instance.save()?;
+        Ok(instance.config)
     }
 }

@@ -16,6 +16,8 @@ use crate::auth::{Account, AccountKind};
 use crate::content::{ContentEntry, ContentKind, ContentManifest, Update};
 use crate::core::{OnLaunch, SearchKind, VersionSummary};
 use crate::gc::CleanReport;
+use crate::instance::InstanceConfig;
+use crate::settings::InstanceChanges;
 use crate::download::{ProgressFn, Verify};
 use crate::instance::{Instance, LoaderKind};
 use crate::launch::Timings;
@@ -121,6 +123,13 @@ pub enum Command {
         /// Only versions that run in this instance.
         #[serde(default)]
         instance: Option<String>,
+    },
+    GetInstance {
+        instance: String,
+    },
+    UpdateInstance {
+        instance: String,
+        changes: InstanceChanges,
     },
     /// Fetches icons; each one arrives as its own `icon` event.
     GetIcons {
@@ -229,6 +238,7 @@ pub enum Event {
     Content { request: u64, instance: String, entries: Vec<ContentSummary> },
     Updates { request: u64, instance: String, updates: Vec<Update> },
     InstanceDeleted { request: u64, instance: String, freed: CleanReport },
+    InstanceSettings { request: u64, instance: String, config: InstanceConfig, total_memory_mb: u32 },
     Cleaned { request: u64, freed: CleanReport },
     ProjectVersions { request: u64, project_id: String, versions: Vec<VersionInfo> },
     /// `rgba` is base64 of `size` x `size` RGBA8 pixels; empty when the icon couldn't be loaded.
@@ -447,6 +457,14 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
                 })
                 .collect();
             sink.emit(Event::ProjectVersions { request, project_id, versions });
+        }
+        Command::GetInstance { instance } => {
+            let config = core.instance_config(&instance)?;
+            sink.emit(Event::InstanceSettings { request, instance, config, total_memory_mb: core.total_memory_mb() });
+        }
+        Command::UpdateInstance { instance, changes } => {
+            let config = core.update_instance(&instance, changes).await?;
+            sink.emit(Event::InstanceSettings { request, instance, config, total_memory_mb: core.total_memory_mb() });
         }
         Command::GetIcons { urls, size } => {
             use base64::Engine;

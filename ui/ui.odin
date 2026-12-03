@@ -3,6 +3,7 @@ package ferro_ui
 // Tiny immediate-mode widget layer. Widgets are re-declared every frame; ids come from hashing a label.
 
 import "core:hash"
+import "core:math"
 import "core:strings"
 import "core:unicode/utf8"
 
@@ -300,4 +301,28 @@ tabs :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, options: []string, selected: int
 		cx += w + 36 * s
 	}
 	return result
+}
+
+// Horizontal slider snapping to `step`; drag anywhere on it. Returns the new value.
+slider :: proc(g: ^Gfx, t: ^Theme, key: string, value, lo, hi, step: int, r: Rect) -> int {
+	c := &t.colors
+	s := ui.scale
+	_, hovered, pressed := interact(id(concat({"slider:", key})), r)
+	v := clamp(value, lo, hi)
+	if pressed && hi > lo {
+		frac := clamp((ui.mouse.x - r.x) / r.w, 0, 1)
+		v = clamp(lo + int(math.round(frac * f32(hi - lo) / f32(step))) * step, lo, hi)
+		ui.clicked = true
+	}
+	frac := f32(v - lo) / f32(max(hi - lo, 1))
+	mid := r.y + r.h / 2
+	fill(g, {r.x, mid - 2 * s, r.w, 4 * s}, c.track, 2 * s)
+	if t.decor.brush {
+		brush_stroke(g, {r.x - 2 * s, mid - 5 * s, max(frac * r.w + 8 * s, 12 * s), 10 * s}, c.accent, seed_of(key))
+	} else {
+		fill(g, {r.x, mid - 2 * s, frac * r.w, 4 * s}, c.accent, 2 * s)
+	}
+	knob := (11 if hovered || pressed else 9) * s
+	fill(g, {r.x + frac * r.w - knob, mid - knob, knob * 2, knob * 2}, c.accent, knob)
+	return v
 }

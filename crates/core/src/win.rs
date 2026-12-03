@@ -20,6 +20,17 @@ pub fn stop_inheriting_std_handles() {
     }
 }
 
+/// Physical memory installed, in MiB.
+pub fn total_memory_mb() -> u32 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return 8192;
+    }
+    (status.ullTotalPhys / (1024 * 1024)) as u32
+}
+
 /// Number of hard links to a file.
 pub fn link_count(path: &std::path::Path) -> std::io::Result<u32> {
     use std::os::windows::io::AsRawHandle;

@@ -64,6 +64,7 @@ App :: struct {
 	icons:           Icons,
 	dialog:          Dialog,
 	clean_result:    string,
+	form:            Instance_Form,
 	// game mode
 	game_mode:       bool,
 }
@@ -145,20 +146,20 @@ current_theme_index :: proc() -> int {
 // ---------------------------------------------------------------------------------------------------------------
 // File dialogs
 
-file_dialog :: proc(save: bool, default_name := "") -> (path: string, ok: bool) {
+file_dialog :: proc(save: bool, default_name := "", filter := "Modrinth modpack (*.mrpack)\x00*.mrpack\x00", ext := "mrpack") -> (path: string, ok: bool) {
 	buf: [1024]u16
 	if save {
 		name := win.utf8_to_utf16(default_name, context.temp_allocator)
 		copy(buf[:len(buf) - 1], name)
 	}
-	filter := win.utf8_to_wstring("Modrinth modpack (*.mrpack)\x00*.mrpack\x00", context.temp_allocator)
+	filter_w := win.utf8_to_wstring(filter, context.temp_allocator)
 	ofn := win.OPENFILENAMEW {
 		lStructSize = size_of(win.OPENFILENAMEW),
 		hwndOwner   = app.hwnd,
-		lpstrFilter = filter,
+		lpstrFilter = filter_w,
 		lpstrFile   = &buf[0],
 		nMaxFile    = len(buf),
-		lpstrDefExt = win.utf8_to_wstring("mrpack", context.temp_allocator),
+		lpstrDefExt = win.utf8_to_wstring(ext, context.temp_allocator),
 		Flags       = win.OFN_NOCHANGEDIR | (win.OFN_OVERWRITEPROMPT | win.OFN_PATHMUSTEXIST if save else win.OFN_FILEMUSTEXIST | win.OFN_PATHMUSTEXIST),
 	}
 	picked := win.GetSaveFileNameW(&ofn) if save else win.GetOpenFileNameW(&ofn)
