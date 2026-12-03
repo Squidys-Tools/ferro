@@ -1,6 +1,6 @@
 # ferro
 
-Hosted only on GitCafe (git.cafe), not GitHub or GitLab. Use the `cafe` CLI for repos, pull requests and issues; never `gh`.
+Hosted only on GitCafe: https://git.cafe/squidllee/ferro (public). Never mirror it to GitHub or GitLab. Use the `cafe` CLI for repos, pull requests and issues; never `gh`.
 
 Minecraft launcher: Rust core + Odin UI, Windows-only for now. Scope: vanilla, Fabric, Quilt, Modrinth (content + `.mrpack`). CurseForge, Forge/NeoForge not yet.
 
