@@ -21,7 +21,7 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "squidllee"
-            VALUE "FileDescription", "ferro Minecraft launcher"
+            VALUE "FileDescription", "@DESCRIPTION@"
             VALUE "FileVersion", "@VERSION@"
             VALUE "InternalName", "@INTERNAL_NAME@"
             VALUE "LegalCopyright", "Copyright (c) squidllee"
