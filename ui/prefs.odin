@@ -172,16 +172,7 @@ page_settings :: proc(r: Rect) {
 		}
 		next(&ry, row_h)
 	case .Skins:
-		a, signed_in := default_account()
-		card := Rect{body.x, ry, w, 180 * s}
-		draw_slot(g, .Panel, card)
-		avatar({card.x + 24 * s, card.y + 24 * s, 132 * s, 132 * s}, a.name)
-		tx := card.x + 180 * s
-		draw_text(g, &fonts.title, a.name if signed_in else "No account", tx, card.y + 32 * s, c.text)
-		for line, i in wrap_text(&fonts.body, "Skins and capes come from your Microsoft account. They'll show up here, ready to change, once Microsoft sign-in is available.", card.w - 210 * s, 3) {
-			muted(line, tx, card.y + 44 * s + fonts.title.height + f32(i) * (fonts.body.height + 4 * s))
-		}
-		ry += card.h + 10 * s
+		ry = settings_skins(body, ry, w)
 	}
 	scroll_end(g, t, "settings", area, ry - offset - area.y)
 }

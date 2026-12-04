@@ -40,5 +40,6 @@ Each feature file has an H1, one paragraph on the user-visible behaviour, then f
 - [Window resizing](./resize.md): live layout while resizing from every edge, correct small/large/maximized layouts, minimize/restore and game-mode GPU restart. **Edge timings and window states proven on demo data, 2026-12-04.**
 - [Worlds and screenshots](./worlds-screenshots.md): the Screenshots and Worlds tabs: thumbnails, copying/opening/deleting screenshots, backup listing, copy/replace restores, deleting backups. Uses demo data. **Proven on demo data on 2026-12-04.**
 - [Logs and crash help](./logs.md): the Logs tab: log picker, problems with fixes (install a missing mod), filters and search, copy, clear, live follow, the crash toast. Uses demo data (`ferro demo`). **Proven on demo data on 2026-12-04.**
+- [Skin library](./skins.md): Settings > Skins local PNG library, previews, classic/slim override, per-account selection, rename, delete and drag/drop import. **Proven on demo data, 2026-12-04.**
 
-Not mapped yet: modpack install/export, content updates, Accounts and Skins settings, Appearance and the theme editor, Storage cleanup, the account avatar menu's quick settings.
+Not mapped yet: modpack install/export, content updates, Accounts settings, Appearance and the theme editor, Storage cleanup, the account avatar menu's quick settings.

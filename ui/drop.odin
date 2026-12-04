@@ -51,6 +51,14 @@ handle_drop_paths :: proc(paths: []string) {
 			new_instance_next()
 			continue
 		}
+		if ext == "png" {
+			if app.page == .Settings && app.section == .Skins {
+				import_skin_file(path)
+			} else {
+				set_status(concat({"Open Settings > Skins before dropping ", file_name(path)}))
+			}
+			continue
+		}
 		if ext != "jar" && ext != "zip" {
 			set_status(concat({"Can't install ", file_name(path), ": drop a .mrpack, .jar or .zip"}))
 			continue

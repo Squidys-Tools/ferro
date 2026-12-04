@@ -33,6 +33,7 @@ Gfx :: struct {
 	blend:        ^d3d.IBlendState,
 	raster:       ^d3d.IRasterizerState,
 	sampler:      ^d3d.ISamplerState,
+	point_sampler: ^d3d.ISamplerState,
 	atlas_srv:    ^d3d.IShaderResourceView,
 	icon_tex:     ^d3d.ITexture2D,
 	icon_srv:     ^d3d.IShaderResourceView,
@@ -40,6 +41,8 @@ Gfx :: struct {
 	image_srv:    ^d3d.IShaderResourceView,
 	thumb_tex:    ^d3d.ITexture2D,
 	thumb_srv:    ^d3d.IShaderResourceView,
+	skin_tex:     ^d3d.ITexture2D,
+	skin_srv:     ^d3d.IShaderResourceView,
 	alpha:        f32, // multiplies every quad's opacity (page transitions)
 	offset_y:     f32, // shifts every quad (page transitions)
 	width:        u32,
@@ -153,6 +156,8 @@ gfx_init :: proc(g: ^Gfx, hwnd: win.HWND) -> (ok: bool) {
 		AddressW = .CLAMP,
 	}
 	g.device->CreateSamplerState(&sampler_desc, &g.sampler)
+	sampler_desc.Filter = .MIN_MAG_MIP_POINT
+	g.device->CreateSamplerState(&sampler_desc, &g.point_sampler)
 
 	// Icons live in one RGBA atlas, filled a cell at a time as they arrive from the core.
 	icon_desc := d3d.TEXTURE2D_DESC {
@@ -175,6 +180,10 @@ gfx_init :: proc(g: ^Gfx, hwnd: win.HWND) -> (ok: bool) {
 	icon_desc.Width, icon_desc.Height = THUMB_ATLAS, THUMB_ATLAS
 	g.device->CreateTexture2D(&icon_desc, nil, &g.thumb_tex)
 	g.device->CreateShaderResourceView(g.thumb_tex, nil, &g.thumb_srv)
+	// Skin previews: small pixel-art cells, sampled with the point sampler.
+	icon_desc.Width, icon_desc.Height = SKIN_ATLAS, SKIN_ATLAS
+	g.device->CreateTexture2D(&icon_desc, nil, &g.skin_tex)
+	g.device->CreateShaderResourceView(g.skin_tex, nil, &g.skin_srv)
 	g.alpha = 1
 	g.clip = NO_CLIP
 	return true
@@ -197,6 +206,20 @@ gfx_image_upload :: proc(g: ^Gfx, slot, width, height: int, rgba: []u8) {
 THUMB_ATLAS :: 2048
 THUMB_W :: 256
 THUMB_H :: 144
+
+SKIN_ATLAS :: 1024
+SKIN_CELL :: 64
+
+// Copies a skin preview (at most SKIN_CELL x SKIN_CELL) into cell `slot` of the skin atlas.
+gfx_skin_upload :: proc(g: ^Gfx, slot, width, height: int, rgba: []u8) {
+	if g.skin_tex == nil || width > SKIN_CELL || height > SKIN_CELL {
+		return
+	}
+	per_row := SKIN_ATLAS / SKIN_CELL
+	x, y := u32((slot % per_row) * SKIN_CELL), u32((slot / per_row) * SKIN_CELL)
+	box := d3d.BOX{x, y, 0, x + u32(width), y + u32(height), 1}
+	g.ctx->UpdateSubresource((^d3d.IResource)(g.skin_tex), 0, &box, raw_data(rgba), u32(width * 4), 0)
+}
 
 // Copies a thumbnail (at most THUMB_W x THUMB_H) into cell `slot` of the thumbnail atlas.
 gfx_thumb_upload :: proc(g: ^Gfx, slot, width, height: int, rgba: []u8) {
@@ -239,6 +262,9 @@ gfx_shutdown :: proc(g: ^Gfx) {
 	release(&g.image_tex)
 	release(&g.thumb_srv)
 	release(&g.thumb_tex)
+	release(&g.skin_srv)
+	release(&g.skin_tex)
+	release(&g.point_sampler)
 	release(&g.sampler)
 	release(&g.raster)
 	release(&g.blend)
@@ -338,9 +364,10 @@ gfx_frame :: proc(g: ^Gfx, clear_color: Color, sync_interval: u32) {
 	g.ctx->VSSetShader(g.vs, nil, 0)
 	g.ctx->VSSetConstantBuffers(0, 1, &g.globals)
 	g.ctx->PSSetShader(g.ps, nil, 0)
-	views := [4]^d3d.IShaderResourceView{g.atlas_srv, g.icon_srv, g.image_srv, g.thumb_srv}
-	g.ctx->PSSetShaderResources(0, 4, &views[0])
-	g.ctx->PSSetSamplers(0, 1, &g.sampler)
+	views := [5]^d3d.IShaderResourceView{g.atlas_srv, g.icon_srv, g.image_srv, g.thumb_srv, g.skin_srv}
+	g.ctx->PSSetShaderResources(0, 5, &views[0])
+	samplers := [2]^d3d.ISamplerState{g.sampler, g.point_sampler}
+	g.ctx->PSSetSamplers(0, 2, &samplers[0])
 	g.ctx->OMSetBlendState(g.blend, nil, 0xffffffff)
 	if count > 0 {
 		g.ctx->DrawInstanced(4, u32(count), 0, 0)
