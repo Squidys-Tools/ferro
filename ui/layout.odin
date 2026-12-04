@@ -129,7 +129,10 @@ frame :: proc(sync_interval: u32 = 1) {
 	ui.clicked = false
 	ui.modal = app.dialog.kind != .None || app.menu != .None
 	ui.in_modal = false
+	ui.layer = 0
 	clear(&app.chrome_hot)
+	clear(&ui.focus_items)
+	keyboard_begin_frame()
 
 	draw_slot(g, .Window, {0, 0, W, H})
 	if app.page == .Home {
@@ -169,18 +172,23 @@ frame :: proc(sync_interval: u32 = 1) {
 
 	if app.menu != .None {
 		ui.in_modal = true
+		ui.layer = 1
 		draw_menu(W, H)
+		ui.layer = 0
 		ui.in_modal = false
 	}
 	dialog_t := dialog_transition()
 	if app.dialog.kind != .None {
 		ui.in_modal = true
+		ui.layer = 2
 		g.alpha, g.offset_y = dialog_t, (1 - dialog_t) * 14 * s
 		draw_dialog(W, H)
 		g.alpha, g.offset_y = 1, 0
+		ui.layer = 0
 		ui.in_modal = false
 	}
 	editor_pick_end_frame()
+	draw_focus_rings()
 
 	icons_flush()
 	thumbs_flush()
@@ -674,7 +682,7 @@ draw_dialog :: proc(W, H: f32) {
 		row_h := 56 * s
 		for v in app.dialog.rows {
 			row := Rect{list.x, y, list.w - 12 * s, row_h}
-			_, hovered, _ := interact(id(concat({"version:", v.id})), row)
+			_, hovered, _ := interact(id(concat({"version:", v.id})), row, focusable = false)
 			if hovered {draw_slot(g, .Row_Hover, row)}
 			label := v.number if v.kind == "release" else concat({v.number, "  (", v.kind, ")"})
 			draw_text(g, &fonts.body, fit_text(&fonts.body, label, row.w - 160 * s), row.x + 10 * s, row.y + 8 * s, c.text)

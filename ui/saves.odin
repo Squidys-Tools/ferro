@@ -194,6 +194,20 @@ saves_header :: proc(r: Rect, text: string) {
 	muted(text, r.x + 2 * ui.scale, r.y + (40 * ui.scale - app.fonts.body.height) / 2)
 }
 
+Shot_Action :: enum {
+	None,
+	Copy,
+	Delete,
+	Open,
+}
+
+shot_action :: proc(copy_clicked, delete_clicked, card_clicked: bool) -> Shot_Action {
+	if copy_clicked {return .Copy}
+	if delete_clicked {return .Delete}
+	if card_clicked {return .Open}
+	return .None
+}
+
 tab_screenshots :: proc(r: Rect, inst: Instance) {
 	g, t, fonts, s := &app.gfx, &app.theme, &app.fonts, ui.scale
 	v := &app.saves
@@ -219,27 +233,38 @@ tab_screenshots :: proc(r: Rect, inst: Instance) {
 	offset := scroll_begin(g, "screenshots", grid)
 	for shot, i in v.shots {
 		card := Rect{grid.x + f32(i % cols) * (card_w + gap), grid.y + offset + f32(i / cols) * (card_h + gap), card_w, card_h}
-		if card.y > grid.y + grid.h || card.y + card.h < grid.y {continue} // off screen: don't load it either
-		clicked, hovered, _ := interact(id(concat({"shot:", shot.name})), card)
-		draw_slot(g, .Card_Hover if hovered else .Card, card)
+		visible := card.y <= grid.y + grid.h && card.y + card.h >= grid.y
+		card_wid := id(concat({"shot:", shot.name}))
+		clicked, hovered, _ := interact(card_wid, card)
 		radius := style(.Card).radius * s
 		image := Rect{card.x + 6 * s, card.y + 6 * s, card.w - 12 * s, thumb_h - 6 * s}
-		draw_thumb(g, 0, inst.id, shot.name, image, max(radius - 4 * s, 0))
-		muted(fit_text(&fonts.body, concat({format_last_played(shot.taken), "  ·  ", format_bytes(shot.size)}), card.w - 24 * s), card.x + 12 * s, image.y + image.h + 9 * s)
+		if visible {
+			draw_slot(g, .Card_Hover if hovered else .Card, card)
+			draw_thumb(g, 0, inst.id, shot.name, image, max(radius - 4 * s, 0))
+			muted(fit_text(&fonts.body, concat({format_last_played(shot.taken), "  ·  ", format_bytes(shot.size)}), card.w - 24 * s), card.x + 12 * s, image.y + image.h + 9 * s)
+		}
 		path := filepath.join({dir, shot.name}, context.temp_allocator) or_else dir
-		if hovered {
-			// Over the picture: copy and delete. A click anywhere else on the card opens it.
-			if icon_button(.Copy, {image.x + image.w - 80 * s, image.y + 8 * s, 32 * s, 32 * s}, concat({"shot-copy:", shot.name})) {
-				if copy_image_to_clipboard(path) {
-					set_status("Copied image")
-				} else {
-					replace(&app.error, "Couldn't copy the image to the clipboard")
-				}
-			} else if icon_button(.Delete, {image.x + image.w - 40 * s, image.y + 8 * s, 32 * s, 32 * s}, concat({"shot-del:", shot.name})) {
-				open_dialog(.Delete_Save, shot.name, inst.id, "screenshot")
-			} else if clicked {
-				open_path(path)
+		copy_key := concat({"shot-copy:", shot.name})
+		delete_key := concat({"shot-del:", shot.name})
+		copy_wid := id(concat({"icon:", copy_key}))
+		delete_wid := id(concat({"icon:", delete_key}))
+		show_actions := hovered || ui.focus == card_wid || ui.focus == copy_wid || ui.focus == delete_wid
+		copy_rect := Rect{image.x + image.w - 80 * s, image.y + 8 * s, 32 * s, 32 * s}
+		delete_rect := Rect{image.x + image.w - 40 * s, image.y + 8 * s, 32 * s, 32 * s}
+		copy_clicked := icon_button(.Copy, copy_rect, copy_key, draw = visible && show_actions)
+		delete_clicked := icon_button(.Delete, delete_rect, delete_key, draw = visible && show_actions)
+		switch shot_action(copy_clicked, delete_clicked, clicked) {
+		case .Copy:
+			if copy_image_to_clipboard(path) {
+				set_status("Copied image")
+			} else {
+				replace(&app.error, "Couldn't copy the image to the clipboard")
 			}
+		case .Delete:
+			open_dialog(.Delete_Save, shot.name, inst.id, "screenshot")
+		case .Open:
+			open_path(path)
+		case .None:
 		}
 	}
 	rows := (len(v.shots) + cols - 1) / cols
@@ -283,12 +308,13 @@ tab_worlds :: proc(r: Rect, inst: Instance) {
 		extra: f32 = 0
 		if expanded {extra = f32(w.backup_count) * (backup_h + 4 * s) + 4 * s}
 		y += row_h + extra + 8 * s
-		if row.y <= list.y + list.h && row.y + row.h >= list.y {
-			clicked, hovered, _ := interact(id(concat({"world:", w.name})), row)
-			if clicked && w.backup_count > 0 {
-				replace(&v.expanded, "" if expanded else w.name)
-				expanded = !expanded
-			}
+		visible := row.y <= list.y + list.h && row.y + row.h >= list.y
+		clicked, hovered, _ := interact(id(concat({"world:", w.name})), row)
+		if clicked && w.backup_count > 0 {
+			replace(&v.expanded, "" if expanded else w.name)
+			expanded = !expanded
+		}
+		if visible {
 			draw_slot(g, .Card_Hover if hovered else .Card, row)
 			icon := Rect{row.x + 12 * s, row.y + 12 * s, row_h - 24 * s, row_h - 24 * s}
 			if w.has_icon {
@@ -309,23 +335,23 @@ tab_worlds :: proc(r: Rect, inst: Instance) {
 			if w.backup_count > 0 {
 				glyph(g, .Chevron_Down if expanded else .Chevron_Right, row.x + row.w - 322 * s, row.y + row_h / 2, c.text_muted, small = true)
 			}
+		}
 
-			by := row.y + (row_h - 38 * s) / 2
-			bx := row.x + row.w - 14 * s - 38 * s
-			if icon_button(.Delete, {bx, by, 38 * s, 38 * s}, concat({"world-del:", w.name}), framed = false) {
-				open_dialog(.Delete_Save, w.name, inst.id, "world")
-			}
-			bx -= 46 * s
-			if icon_button(.Folder, {bx, by, 38 * s, 38 * s}, concat({"world-dir:", w.name}), framed = false) {
-				open_path(filepath.join({saves_dir, w.name}, context.temp_allocator) or_else saves_dir)
-			}
-			bx -= 128 * s
-			if v.backing == w.name {
-				muted("Backing up...", bx + 12 * s, by + (38 * s - fonts.body.height) / 2)
-			} else if button(g, fonts, t, "Back up", {bx, by, 120 * s, 38 * s}, .Secondary, w.name, Icon.Copy) && v.backup == 0 {
-				replace(&v.backing, w.name)
-				v.backup = send(struct {op, instance, world: string} {"backup_world", inst.id, w.name})
-			}
+		by := row.y + (row_h - 38 * s) / 2
+		bx := row.x + row.w - 14 * s - 38 * s
+		if icon_button(.Delete, {bx, by, 38 * s, 38 * s}, concat({"world-del:", w.name}), framed = false, draw = visible) {
+			open_dialog(.Delete_Save, w.name, inst.id, "world")
+		}
+		bx -= 46 * s
+		if icon_button(.Folder, {bx, by, 38 * s, 38 * s}, concat({"world-dir:", w.name}), framed = false, draw = visible) {
+			open_path(filepath.join({saves_dir, w.name}, context.temp_allocator) or_else saves_dir)
+		}
+		bx -= 128 * s
+		if v.backing == w.name {
+			if visible {muted("Backing up...", bx + 12 * s, by + (38 * s - fonts.body.height) / 2)}
+		} else if button(g, fonts, t, "Back up", {bx, by, 120 * s, 38 * s}, .Secondary, w.name, icon = Icon.Copy, draw = visible) && v.backup == 0 {
+			replace(&v.backing, w.name)
+			v.backup = send(struct {op, instance, world: string} {"backup_world", inst.id, w.name})
 		}
 		if expanded {
 			index := 0
@@ -333,21 +359,23 @@ tab_worlds :: proc(r: Rect, inst: Instance) {
 				if b.world != w.name {continue}
 				brow := Rect{row.x + 68 * s, row.y + row_h + 4 * s + f32(index) * (backup_h + 4 * s), row.w - 80 * s, backup_h}
 				index += 1
-				if brow.y > list.y + list.h || brow.y + brow.h < list.y {continue}
+				bvisible := brow.y <= list.y + list.h && brow.y + brow.h >= list.y
 				bhovered := contains(brow, ui.mouse) && contains(ui.clip, ui.mouse)
-				draw_slot(g, .Card_Hover if bhovered else .Panel, brow)
-				glyph(g, .Storage, brow.x + 22 * s, brow.y + brow.h / 2, c.text_muted)
-				label := concat({backup_label(w.name, b.name), "  ·  ", format_bytes(b.size)})
-				draw_text(g, &fonts.body, fit_text(&fonts.body, label, brow.w - 300 * s), brow.x + 42 * s, brow.y + (brow.h - fonts.body.height) / 2, c.text)
+				if bvisible {
+					draw_slot(g, .Card_Hover if bhovered else .Panel, brow)
+					glyph(g, .Storage, brow.x + 22 * s, brow.y + brow.h / 2, c.text_muted)
+					label := concat({backup_label(w.name, b.name), "  ·  ", format_bytes(b.size)})
+					draw_text(g, &fonts.body, fit_text(&fonts.body, label, brow.w - 300 * s), brow.x + 42 * s, brow.y + (brow.h - fonts.body.height) / 2, c.text)
+				}
 				by := brow.y + (brow.h - 32 * s) / 2
 				bx := brow.x + brow.w - 10 * s - 32 * s
-				if icon_button(.Delete, {bx, by, 32 * s, 32 * s}, concat({"backup-del:", b.name}), framed = false) {
+				if icon_button(.Delete, {bx, by, 32 * s, 32 * s}, concat({"backup-del:", b.name}), framed = false, draw = bvisible) {
 					open_dialog(.Delete_Backup, b.name, inst.id, w.name)
 				}
 				bx -= 116 * s
 				if v.restoring == b.name {
-					muted("Restoring...", bx + 8 * s, brow.y + (brow.h - fonts.body.height) / 2)
-				} else if button(g, fonts, t, "Restore", {bx, by, 108 * s, 32 * s}, .Secondary, b.name, Icon.Restore) && v.restore == 0 {
+					if bvisible {muted("Restoring...", bx + 8 * s, brow.y + (brow.h - fonts.body.height) / 2)}
+				} else if button(g, fonts, t, "Restore", {bx, by, 108 * s, 32 * s}, .Secondary, b.name, icon = Icon.Restore, draw = bvisible) && v.restore == 0 {
 					open_dialog(.Restore_Backup, b.name, inst.id, w.name)
 				}
 			}

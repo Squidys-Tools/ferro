@@ -55,7 +55,8 @@ It checks that the PID is alive and is the same process (start ticks match, so a
 & $v act -Run <id> -Click 120,474                  # move + left click (logical x,y)
 & $v act -Run <id> -DoubleClick 155,375            # real WM_LBUTTONDBLCLK (cards open on double-click)
 & $v act -Run <id> -Click 755,249 -Type "My name"  # click a text field to focus it, then type (WM_CHAR)
-& $v act -Run <id> -Key Enter                      # also Escape (closes menus/dialogs), Backspace
+& $v act -Run <id> -Key Enter                      # Enter Escape Backspace Tab Shift+Tab arrows Space F5
+& $v act -Run <id> -Key Ctrl+F                     # modifiers: Ctrl+<key>; combine as Ctrl+Shift+Tab
 & $v act -Run <id> -Wheel -3                       # scroll down 3 notches over the last mouse position; -Move x,y first to pick the area
 & $v act -Run <id> -Key Backspace -Repeat 20       # repeat the whole action
 & $v act -Run <id> -Shot 03-form                   # screenshot only -> evidence/03-form.png

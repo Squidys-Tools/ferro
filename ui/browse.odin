@@ -87,7 +87,7 @@ page_browse :: proc(r: Rect) {
 	for h, i in app.hits {
 		col, row := i % cols, i / cols
 		card := Rect{grid.x + f32(col) * (card_w + gap), grid.y + offset + f32(row) * (card_h + gap), card_w, card_h}
-		_, hovered, _ := interact(id(concat({"hit:", h.project_id})), card)
+		_, hovered, _ := interact(id(concat({"hit:", h.project_id})), card, focusable = false)
 		draw_slot(g, .Card_Hover if hovered else .Card, card)
 		icon := f32(app.icons.cell)
 		draw_icon(g, h.icon_url, card.x + 14 * s, card.y + 14 * s)
