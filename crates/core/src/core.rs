@@ -196,7 +196,7 @@ impl Core {
         if self.demo.is_some() {
             return Ok(None);
         }
-        launcher_update::latest_release(&self.http).await
+        launcher_update::latest_release(self.http()).await
     }
 
     pub async fn versions(&self, snapshots: bool) -> Result<Vec<VersionSummary>> {
