@@ -402,6 +402,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferro-installer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "embed-resource",
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "ferro-shaderc"
 version = "0.1.0"
 
