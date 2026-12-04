@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" shape-rendering="crispEdges">
+  <title>Ferro - Ferrofluid (16 px)</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#86a3ff"/>
+      <stop offset="1" stop-color="#3355c4"/>
+    </linearGradient>
+  </defs>
+  <rect width="16" height="16" rx="3" fill="url(#tile)" shape-rendering="geometricPrecision"/>
+  <path d="M7 2h1v1h-1zM7 3h1v1h-1zM3 4h1v1h-1zM7 4h1v1h-1zM12 4h1v1h-1zM4 5h1v1h-1zM7 5h2v1h-2zM11 5h1v1h-1zM4 6h7v1h-7zM4 7h8v1h-8zM3 8h10v1h-10zM2 9h12v1h-12zM1 10h14v1h-14zM1 11h1v1h-1zM14 11h1v1h-1zM2 12h12v1h-12z" fill="#07090e"/>
+  <path d="M8 1h1v1h-1zM8 2h1v1h-1zM3 3h1v1h-1zM8 3h1v1h-1zM12 3h1v1h-1zM4 4h1v1h-1zM8 4h1v1h-1zM11 4h1v1h-1zM5 5h1v1h-1zM10 5h1v1h-1zM11 6h1v1h-1zM1 7h1v1h-1zM14 7h1v1h-1zM2 8h1v1h-1zM13 8h1v1h-1z" fill="#07090e" fill-opacity=".45"/>
+  <path d="M7 1h1v1h-1z" fill="#dbe5ff" fill-opacity=".8"/>
+  <path d="M2 11h12v1h-12z" fill="#6f8be0"/>
+</svg>

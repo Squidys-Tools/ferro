@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Ferro - Ferrofluid</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#86a3ff"/>
+      <stop offset=".6" stop-color="#4f77f2"/>
+      <stop offset="1" stop-color="#2c49b4"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#d6e1ff"/>
+      <stop offset="1" stop-color="#2c49b4"/>
+    </linearGradient>
+    <linearGradient id="ink" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#232a3a"/>
+      <stop offset=".6" stop-color="#0b0e15"/>
+      <stop offset="1" stop-color="#05070b"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#tile)"/>
+  <rect x="13" y="13" width="230" height="230" rx="51" fill="none" stroke="url(#rim)" stroke-opacity=".7" stroke-width="2"/>
+  <ellipse cx="128" cy="176" rx="100" ry="22" fill="#1b2b6b" fill-opacity=".5"/>
+  <path d="M72 164A56 56 0 0 1 74.2 148.6Q70 135.1 44.9 116Q74 128.2 87.7 125.1A56 56 0 0 1 89.1 123.7Q89.6 105.9 69 61.8Q96.9 101.7 112.6 110.2A56 56 0 0 1 114.5 109.7Q123.5 91 128 30Q132.5 91 141.5 109.7A56 56 0 0 1 143.4 110.2Q159.1 101.7 187 61.8Q166.4 105.9 166.9 123.7A56 56 0 0 1 168.3 125.1Q182 128.2 211.1 116Q186 135.1 181.8 148.6A56 56 0 0 1 184 164Z" fill="url(#ink)"/>
+  <ellipse cx="128" cy="166" rx="92" ry="18" fill="#090b11"/>
+  <path d="M46 164c22 9 52 12 82 12s60-3 82-12" fill="none" stroke="#a9bfff" stroke-opacity=".6" stroke-width="3" stroke-linecap="round"/>
+  <path d="M74 140.3Q67.5 132.9 50.7 120.4" fill="none" stroke="#dbe5ff" stroke-opacity=".5" stroke-width="3" stroke-linecap="round"/>
+  <path d="M93.1 116.5Q87.6 101.3 73.7 72" fill="none" stroke="#dbe5ff" stroke-opacity=".75" stroke-width="3" stroke-linecap="round"/>
+  <path d="M121.5 105.4Q124.1 84.7 126.8 44" fill="none" stroke="#dbe5ff" stroke-opacity=".95" stroke-width="3" stroke-linecap="round"/>
+  <path d="M151.7 110Q162.1 97.6 180.5 71" fill="none" stroke="#dbe5ff" stroke-opacity=".55" stroke-width="3" stroke-linecap="round"/>
+  <path d="M175.5 129.1Q185.2 127.2 204.5 118.9" fill="none" stroke="#dbe5ff" stroke-opacity=".35" stroke-width="3" stroke-linecap="round"/>
+  <path d="M92 140c8-12 22-18 36-19" fill="none" stroke="#c9d7ff" stroke-opacity=".35" stroke-width="4" stroke-linecap="round"/>
+</svg>

@@ -1,16 +1,24 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
-  <title>Ferro Ingot Prime</title>
+  <title>Ferro - Ingot Prime (32 px)</title>
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#181e2b"/>
-      <stop offset="1" stop-color="#0d0f15"/>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1e2535"/>
+      <stop offset="1" stop-color="#0d1016"/>
+    </linearGradient>
+    <linearGradient id="front" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#98a4b8"/>
+      <stop offset="1" stop-color="#56637a"/>
+    </linearGradient>
+    <linearGradient id="top" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#c3ccda"/>
+      <stop offset="1" stop-color="#f3f6fa"/>
     </linearGradient>
   </defs>
-  <rect width="32" height="32" rx="6.5" fill="url(#bg)"/>
-  <path d="M3.6 14.6l4.9 3.6 2.2 5.4-4.5-4z" fill="#3f4c60"/>
-  <path d="M28.4 14.6l-4.9 3.6-2.2 5.4 4.5-4z" fill="#8e9bad"/>
-  <path d="M8.5 18.2h15l-2.2 5.4H10.7z" fill="#68778c"/>
-  <path d="M3.6 14.6l4.5-4.6h15.8l4.5 4.6-4.9 3.6H8.5z" fill="#d9e1ec"/>
-  <path d="M10.8 17.7h10.4" stroke="#f4f7fb" stroke-opacity=".35" stroke-width="1" stroke-linecap="round"/>
-  <path d="M11 22.1h10" stroke="#5580ff" stroke-width="1.5" stroke-linecap="round"/>
+  <rect width="32" height="32" rx="7" fill="url(#tile)"/>
+  <rect x=".5" y=".5" width="31" height="31" rx="6.5" fill="none" stroke="#3a4560" stroke-opacity=".7"/>
+  <ellipse cx="16" cy="23" rx="14" ry="1.5" fill="#000" fill-opacity=".45"/>
+  <path d="M5 17h22l2 5H3z" fill="url(#front)"/>
+  <path d="M8 8h16l3 9H5z" fill="url(#top)"/>
+  <path d="M5 17.5h22" stroke="#fff" stroke-opacity=".6"/>
+  <path d="M14 9h5v2h-3v1h2v2h-2v2h-2z" fill="#5f87ff"/>
 </svg>

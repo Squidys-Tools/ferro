@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Ferro - Fe 26</title>
+  <defs>
+    <linearGradient id="card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f4f6fa"/>
+      <stop offset="1" stop-color="#c9d0dc"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#8b96a8"/>
+    </linearGradient>
+  </defs>
+  <rect x="20" y="24" width="220" height="220" rx="30" fill="#000" fill-opacity=".35"/>
+  <rect x="16" y="16" width="224" height="224" rx="30" fill="url(#card)"/>
+  <rect x="17" y="17" width="222" height="222" rx="29" fill="none" stroke="url(#edge)" stroke-width="2"/>
+  <path d="M16 202h224v8c0 16.6-13.4 30-30 30H46c-16.6 0-30-13.4-30-30z" fill="#5580ff"/>
+  <g fill="none" stroke="#3f68e8" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M44 52c0-7 5-12 12-12s12 5 12 12c0 9-24 22-24 30h24"/>
+    <path d="M98 40c-10 2-16 11-16 24 0 10 5 18 12 18s12-6 12-13-5-12-12-12c-5 0-9 3-11 7"/>
+  </g>
+  <g fill="none" stroke="#141923" stroke-width="22" stroke-linecap="square" stroke-linejoin="miter">
+    <path d="M70 182V106h50M70 142h40"/>
+  </g>
+  <path d="M141 149h58c0-18-12-31-29-31s-30 14-30 33 13 33 31 33c10 0 18-4 24-11" fill="none" stroke="#141923" stroke-width="20" stroke-linecap="butt" stroke-linejoin="round"/>
+</svg>

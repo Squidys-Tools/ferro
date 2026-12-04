@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Ferro - Doorway (32 px)</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1e2535"/>
+      <stop offset="1" stop-color="#0d1016"/>
+    </linearGradient>
+    <linearGradient id="light" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#8eacff"/></linearGradient>
+    <linearGradient id="spill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8eacff" stop-opacity=".8"/><stop offset="1" stop-color="#5580ff" stop-opacity="0"/></linearGradient>
+  </defs>
+  <rect width="32" height="32" rx="7" fill="url(#tile)" shape-rendering="geometricPrecision"/>
+  <rect x=".5" y=".5" width="31" height="31" rx="6.5" fill="none" stroke="#3a4560" stroke-opacity=".7"/>
+  <path d="M9.5 5.5h13v19h-13z" fill="none" stroke="#3a4560"/>
+  <path d="M10 6h12v18H10z" fill="url(#light)"/>
+  <path d="M10 24l-5 7h22l-5-7z" fill="url(#spill)"/>
+  <path d="M10 6l5 1.5v17.5l-5-1z" fill="#56627a"/>
+  <path d="M13 15h1v1h-1z" fill="#c9d2df"/>
+</svg>

@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
-  <title>Ferro Strata</title>
+  <title>Ferro - Strata (32 px)</title>
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#181e2b"/>
-      <stop offset="1" stop-color="#0d0f15"/>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1e2535"/>
+      <stop offset="1" stop-color="#0d1016"/>
     </linearGradient>
     <linearGradient id="blueVertical" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#a9c0ff"/>
@@ -11,8 +11,11 @@
       <stop offset="1" stop-color="#2f55c4"/>
     </linearGradient>
   </defs>
-  <rect width="32" height="32" rx="6.5" fill="url(#bg)"/>
-  <path d="M5.6 7.5h16.8l3.6 5.6H9.2z" fill="#c9d4e2"/>
-  <path d="M4.4 14h17.4l3.6 5.6H8z" fill="url(#blueVertical)"/>
-  <path d="M8 21h14.8l3.6 5.6H11.6z" fill="#68778c"/>
+  <rect width="32" height="32" rx="7" fill="url(#tile)"/>
+  <rect x=".5" y=".5" width="31" height="31" rx="6.5" fill="none" stroke="#3a4560" stroke-opacity=".7"/>
+  <path d="M7 7h15l4 5H11z" fill="#d4dde9"/>
+  <path d="M7 7h15l.8 1H7z" fill="#fff" fill-opacity=".5"/>
+  <path d="M5 14h16l4 5H9z" fill="url(#blueVertical)"/>
+  <path d="M5 14h16l.8 1H5z" fill="#dce7ff" fill-opacity=".5"/>
+  <path d="M9 21h13l4 5H13z" fill="#6b788e"/>
 </svg>

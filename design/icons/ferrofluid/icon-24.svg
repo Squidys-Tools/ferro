@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <title>Ferro - Ferrofluid (24 px)</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#86a3ff"/>
+      <stop offset="1" stop-color="#3355c4"/>
+    </linearGradient>
+  </defs>
+  <rect width="24" height="24" rx="5" fill="url(#tile)"/>
+  <path d="M12 2.5L14.2 14H9.8z" fill="#07090e"/>
+  <path d="M5.5 5.5L11 14l-3 2z" fill="#07090e"/>
+  <path d="M18.5 5.5L13 14l3 2z" fill="#07090e"/>
+  <path d="M2.5 11L8 15.5l-2 2z" fill="#07090e"/>
+  <path d="M21.5 11L16 15.5l2 2z" fill="#07090e"/>
+  <ellipse cx="12" cy="15.5" rx="6" ry="3" fill="#07090e"/>
+  <ellipse cx="12" cy="18" rx="9.5" ry="2.5" fill="#07090e"/>
+  <path d="M11.5 6v7" stroke="#dbe5ff" stroke-opacity=".8"/>
+  <path d="M4.5 18.5c2 1 4.5 1.5 7.5 1.5s5.5-.5 7.5-1.5" fill="none" stroke="#a9bfff" stroke-opacity=".6"/>
+</svg>

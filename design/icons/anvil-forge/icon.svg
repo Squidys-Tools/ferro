@@ -1,26 +1,44 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
-  <title>Ferro Anvil Forge</title>
+  <title>Ferro - Anvil Forge</title>
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#181e2b"/>
-      <stop offset="1" stop-color="#0d0f15"/>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1c2332"/>
+      <stop offset="1" stop-color="#0c0f15"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4a5675"/>
+      <stop offset=".45" stop-color="#252d3f"/>
+      <stop offset="1" stop-color="#141821"/>
     </linearGradient>
     <linearGradient id="steel" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#d7e0ec"/>
-      <stop offset="0.52" stop-color="#8f9cb1"/>
-      <stop offset="1" stop-color="#536176"/>
+      <stop offset="0" stop-color="#aab5c6"/>
+      <stop offset=".5" stop-color="#717e94"/>
+      <stop offset="1" stop-color="#3f4a5e"/>
     </linearGradient>
+    <linearGradient id="hot" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#4d76f4"/>
+      <stop offset=".5" stop-color="#d9e4ff"/>
+      <stop offset="1" stop-color="#4d76f4"/>
+    </linearGradient>
+    <radialGradient id="glow" cx=".55" cy=".36" r=".42">
+      <stop offset="0" stop-color="#6d93ff" stop-opacity=".45"/>
+      <stop offset="1" stop-color="#5580ff" stop-opacity="0"/>
+    </radialGradient>
   </defs>
-  <rect x="10" y="10" width="236" height="236" rx="46" fill="url(#bg)"/>
-  <rect x="11" y="11" width="234" height="234" rx="45" fill="none" stroke="#34405a" stroke-width="2"/>
-  <ellipse cx="132" cy="193" rx="78" ry="16" fill="#000000" fill-opacity="0.34"/>
-  <ellipse cx="138" cy="191" rx="72" ry="11" fill="#5580ff" fill-opacity="0.13"/>
-  <path d="M91 190h94" stroke="#5580ff" stroke-width="5" stroke-linecap="round" stroke-opacity="0.62"/>
-  <path d="M28 102l70-26h108v26h-40l-9 35h30v43H79v-43h30l-8-33H67c-16 2-29 0-39-2z" fill="url(#steel)"/>
-  <path d="M28 102l70-26h108v26h-40l-9 35h30v43H79v-43h30l-8-33H67c-16 2-29 0-39-2z" fill="none" stroke="#202839" stroke-width="5" stroke-linejoin="round" stroke-opacity="0.52"/>
-  <path d="M48 97l55-17h95v10H75c-13 1-23 4-27 7z" fill="#eef3fa" fill-opacity="0.5"/>
-  <path d="M88 145h90v26H88z" fill="#2f3b4e" fill-opacity="0.18"/>
-  <path d="M101 150h63" stroke="#c7d1df" stroke-width="5" stroke-linecap="round" stroke-opacity="0.32"/>
-  <path d="M192 38l5 12 12 5-12 5-5 12-5-12-12-5 12-5z" fill="#8eacff"/>
-  <path d="M192 46l2.2 5.3 5.3 2.2-5.3 2.2-2.2 5.3-2.2-5.3-5.3-2.2 5.3-2.2z" fill="#ffffff" fill-opacity="0.85"/>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#tile)"/>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#glow)"/>
+  <rect x="13" y="13" width="230" height="230" rx="51" fill="none" stroke="url(#rim)" stroke-width="2"/>
+  <ellipse cx="132" cy="200" rx="88" ry="9" fill="#000" fill-opacity=".45"/>
+  <path d="M30 104c26 0 52 4 66 10v-14h132v26c-14 4-28 10-34 22h-80c-6-10-20-16-36-16-20 0-34-10-48-28z" fill="#04060a" fill-opacity=".45" transform="translate(0 6)"/>
+  <path d="M30 104c26 0 52 4 66 10v-14h132v26c-14 4-28 10-34 22h-80c-6-10-20-16-36-16-20 0-34-10-48-28z" fill="url(#steel)"/>
+  <path d="M116 148h72v20H116z" fill="#3f4a5e"/>
+  <path d="M86 168h128l10 28H76z" fill="url(#steel)"/>
+  <path d="M96 100h132v6H96z" fill="#e6ecf4"/>
+  <path d="M30 104c26 0 52 4 66 10" fill="none" stroke="#e6ecf4" stroke-opacity=".8" stroke-width="3" stroke-linecap="round"/>
+  <path d="M86 168h128" stroke="#c9d2df" stroke-opacity=".6" stroke-width="2"/>
+  <rect x="112" y="86" width="96" height="14" rx="3" fill="url(#hot)"/>
+  <path d="M168 76l6-24M184 80l18-20M150 78l-6-18M196 92l22-6" stroke="#9fb7ff" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="176" cy="44" r="4" fill="#c9d7ff"/>
+  <circle cx="210" cy="54" r="3" fill="#9fb7ff"/>
+  <circle cx="140" cy="52" r="3" fill="#9fb7ff"/>
 </svg>

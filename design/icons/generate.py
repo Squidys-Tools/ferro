@@ -29,15 +29,24 @@ SIZES = (16, 24, 32, 48, 64, 128, 256, 512)
 ICO_SIZES = (16, 24, 32, 48, 64, 256)
 HAND_TUNED = (16, 24, 32)
 
-CONCEPTS = [
-    ("velocity-f", "Velocity F"),
-    ("spark-core", "Spark Core"),
-    ("ingot-prime", "Ingot Prime"),
-    ("anvil-forge", "Anvil Forge"),
-    ("strata", "Strata"),
-    ("orbit-core", "Orbit Core"),
-    ("crucible", "Crucible"),
+# (slug, display name, set). "refined" = the first round, reworked; "new" = the second, less literal set.
+SETS = {
+    "new": "New set: less literal, more specific",
+    "refined": "Refined first round",
+}
+CONCEPT_SETS = [
+    ("ferrofluid", "Ferrofluid", "new"),
+    ("lucky-iron", "Lucky Iron", "new"),
+    ("fe-26", "Fe 26", "new"),
+    ("doorway", "Doorway", "new"),
+    ("velocity-f", "Velocity F", "refined"),
+    ("spark-core", "Spark Core", "refined"),
+    ("ingot-prime", "Ingot Prime", "refined"),
+    ("anvil-forge", "Anvil Forge", "refined"),
+    ("strata", "Strata", "refined"),
+    ("crucible", "Crucible", "refined"),
 ]
+CONCEPTS = [(slug, name) for slug, name, _ in CONCEPT_SETS]
 
 FONT_REGULAR = r"C:\Windows\Fonts\segoeui.ttf"
 FONT_SEMIBOLD = r"C:\Windows\Fonts\seguisb.ttf"
@@ -508,7 +517,8 @@ def mockup(slug: str, name: str) -> None:
     base = Image.new("RGBA", (W, H), (24, 26, 31, 255))
     d = ImageDraw.Draw(base)
     text(d, (48, 28), name, 30, (238, 241, 247), "semibold")
-    text(d, (48, 64), f"Ferro app icon concept · {slug}", 15, (154, 162, 176))
+    group = next(g for sl, _, g in CONCEPT_SETS if sl == slug)
+    text(d, (48, 64), f"Ferro app icon concept · {slug} · {SETS[group].lower()}", 15, (154, 162, 176))
 
     text(d, (48, 104), "Windows taskbar", 15, (194, 199, 210), "semibold")
     draw_taskbar(base, (48, 132, 868, 194), True, slug)
@@ -552,8 +562,10 @@ def draw_cell(
 def overview() -> None:
     W = 1800
     row_h = 292
+    section_h = 56
     top = 116
-    H = top + row_h * len(CONCEPTS) + 34
+    groups = list(dict.fromkeys(group for _, _, group in CONCEPT_SETS))
+    H = top + row_h * len(CONCEPT_SETS) + section_h * len(groups) + 34
     base = Image.new("RGBA", (W, H), (24, 26, 31, 255))
     d = ImageDraw.Draw(base)
     text(d, (48, 28), "Ferro app icon concepts", 32, (238, 241, 247), "semibold")
@@ -566,13 +578,19 @@ def overview() -> None:
         (1048, "48 · light"),
         (1186, "16 · dark"),
         (1300, "16 · light"),
-        (1438, "16 px ×4"),
+        (1438, "16 px ×8"),
     ]
     for x, label in headers:
         text(d, (x, 78), label, 12, (154, 162, 176), "semibold")
 
-    for row, (slug, name) in enumerate(CONCEPTS):
-        y = top + row * row_h
+    y = top
+    current = None
+    for row, (slug, name, group) in enumerate(CONCEPT_SETS):
+        if group != current:
+            current = group
+            text(d, (48, y + 10), SETS[group], 18, (143, 172, 255), "semibold")
+            d.line((48, y + 42, W - 48, y + 42), fill=(48, 53, 65), width=1)
+            y += section_h
         if row % 2 == 0:
             d.rectangle((28, y - 8, W - 28, y + row_h - 18), fill=(28, 30, 36))
         text(d, (48, y + 94), name, 21, (235, 238, 245), "semibold")
@@ -584,11 +602,11 @@ def overview() -> None:
         draw_cell(base, (1038, y + 80, 1156, y + 198), (238, 240, 244), slug, 48)
         draw_cell(base, (1180, y + 92, 1260, y + 172), (16, 17, 19), slug, 16)
         draw_cell(base, (1288, y + 92, 1368, y + 172), (238, 240, 244), slug, 16)
-        zoom_bg = (16, 17, 19)
-        d.rounded_rectangle((1430, y + 60, 1566, y + 196), radius=12, fill=zoom_bg)
+        d.rounded_rectangle((1430, y + 60, 1566, y + 196), radius=12, fill=(16, 17, 19))
         z = icon(slug, 16).resize((128, 128), Image.Resampling.NEAREST)
         paste(base, z, (1434, y + 64))
         text(d, (1498, y + 204), "nearest-neighbour magnification", 10, (111, 118, 132), anchor="ma")
+        y += row_h
 
     out = ROOT / "overview.png"
     base.convert("RGB").save(out, optimize=True)

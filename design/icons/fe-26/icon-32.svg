@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" shape-rendering="crispEdges">
+  <title>Ferro - Fe 26 (32 px)</title>
+  <defs>
+    <linearGradient id="card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f4f6fa"/>
+      <stop offset="1" stop-color="#c9d0dc"/>
+    </linearGradient>
+    <clipPath id="c"><rect width="32" height="32" rx="5"/></clipPath>
+  </defs>
+  <rect width="32" height="32" rx="5" fill="url(#card)" shape-rendering="geometricPrecision"/>
+  <g clip-path="url(#c)">
+  <path d="M4 9h10v1h-10zM4 10h10v1h-10zM4 11h3v1h-3zM4 12h3v1h-3zM18 12h6v1h-6zM4 13h3v1h-3zM17 13h8v1h-8zM4 14h8v1h-8zM16 14h3v1h-3zM23 14h3v1h-3zM4 15h8v1h-8zM16 15h10v1h-10zM4 16h3v1h-3zM16 16h10v1h-10zM4 17h3v1h-3zM16 17h3v1h-3zM4 18h3v1h-3zM16 18h3v1h-3zM25 18h2v1h-2zM4 19h3v1h-3zM17 19h9v1h-9zM4 20h3v1h-3zM18 20h7v1h-7z" fill="#141923"/>
+  <path d="M0 26h32v1h-32zM0 27h32v1h-32zM0 28h32v1h-32zM0 29h32v1h-32zM0 30h32v1h-32zM0 31h32v1h-32z" fill="#5580ff"/>
+  <path d="M3 2h4v1h-4zM9 2h4v1h-4zM6 3h1v1h-1zM9 3h1v1h-1zM3 4h4v1h-4zM9 4h4v1h-4zM3 5h1v1h-1zM9 5h1v1h-1zM12 5h1v1h-1zM3 6h4v1h-4zM9 6h4v1h-4z" fill="#3f68e8"/>
+  </g>
+</svg>

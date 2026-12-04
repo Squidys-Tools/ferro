@@ -1,31 +1,42 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
-  <title>Ferro Ingot Prime</title>
+  <title>Ferro - Ingot Prime</title>
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#181e2b"/>
-      <stop offset="1" stop-color="#0d0f15"/>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1c2332"/>
+      <stop offset="1" stop-color="#0c0f15"/>
     </linearGradient>
-    <linearGradient id="steelLight" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#eef3fa"/>
-      <stop offset="0.55" stop-color="#aeb9ca"/>
-      <stop offset="1" stop-color="#738197"/>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4a5675"/>
+      <stop offset=".45" stop-color="#252d3f"/>
+      <stop offset="1" stop-color="#141821"/>
     </linearGradient>
-    <linearGradient id="steelDark" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#8794a9"/>
-      <stop offset="1" stop-color="#384457"/>
+    <linearGradient id="top" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#c3ccda"/>
+      <stop offset="1" stop-color="#f3f6fa"/>
     </linearGradient>
+    <linearGradient id="front" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#98a4b8"/>
+      <stop offset="1" stop-color="#56637a"/>
+    </linearGradient>
+    <linearGradient id="stamp" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#a7bcff"/>
+      <stop offset="1" stop-color="#4d76f4"/>
+    </linearGradient>
+    <radialGradient id="glow" cx=".5" cy=".62" r=".5">
+      <stop offset="0" stop-color="#5580ff" stop-opacity=".2"/>
+      <stop offset="1" stop-color="#5580ff" stop-opacity="0"/>
+    </radialGradient>
   </defs>
-  <rect x="10" y="10" width="236" height="236" rx="46" fill="url(#bg)"/>
-  <rect x="11" y="11" width="234" height="234" rx="45" fill="none" stroke="#34405a" stroke-width="2"/>
-  <ellipse cx="128" cy="192" rx="78" ry="16" fill="#000000" fill-opacity="0.32"/>
-  <g transform="rotate(-7 128 128)">
-    <path d="M39 119l36 26 16 36-31-27z" fill="#3f4c60"/>
-    <path d="M217 119l-36 26-16 36 31-27z" fill="#6f7d92"/>
-    <path d="M75 145h106l-16 36H91z" fill="url(#steelDark)"/>
-    <path d="M39 119l31-32h116l31 32-36 26H75z" fill="url(#steelLight)"/>
-    <path d="M66 116l20-19h84l20 19-23 17H89z" fill="#ffffff" fill-opacity="0.16"/>
-    <path d="M39 119l31-32h116l31 32-36 26H75z" fill="none" stroke="#f4f7fb" stroke-opacity="0.28" stroke-width="4" stroke-linejoin="round"/>
-    <path d="M91 181l16-36h74" fill="none" stroke="#202839" stroke-opacity="0.36" stroke-width="4" stroke-linejoin="round"/>
-    <path d="M96 173h64" stroke="#5580ff" stroke-opacity="0.72" stroke-width="5" stroke-linecap="round"/>
-  </g>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#tile)"/>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#glow)"/>
+  <rect x="13" y="13" width="230" height="230" rx="51" fill="none" stroke="url(#rim)" stroke-width="2"/>
+  <ellipse cx="128" cy="176" rx="100" ry="10" fill="#000" fill-opacity=".45"/>
+  <path d="M70 92h116l16 48 18 30H36l18-30z" fill="#04060a" fill-opacity=".4" transform="translate(0 5)"/>
+  <path d="M54 140h148l18 30H36z" fill="url(#front)"/>
+  <path d="M70 92h116l16 48H54z" fill="url(#top)"/>
+  <path d="M54 140h148" stroke="#ffffff" stroke-opacity=".75" stroke-width="2.5" stroke-linecap="round"/>
+  <path d="M72.5 95h111" stroke="#ffffff" stroke-opacity=".6" stroke-width="2" stroke-linecap="round"/>
+  <path d="M69 102l-10 32M187 102l10 32" stroke="#8f9bb0" stroke-opacity=".35" stroke-width="2" stroke-linecap="round"/>
+  <path d="M116 101h30l-1.5 7h-21l-1 5h17l-1.5 7h-17l-2 11h-9z" fill="#ffffff" fill-opacity=".85" transform="translate(1 1.5)"/>
+  <path d="M116 101h30l-1.5 7h-21l-1 5h17l-1.5 7h-17l-2 11h-9z" fill="url(#stamp)"/>
 </svg>
