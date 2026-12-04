@@ -13,6 +13,7 @@ use crate::meta::{LoaderVersion, Manifest, Meta};
 use crate::gc::{self, CleanReport};
 use crate::icons;
 use crate::logs;
+use crate::saves;
 use crate::modrinth::{Modrinth, SearchFilter, SearchResults, Version};
 use crate::mrpack;
 use crate::paths::Paths;
@@ -460,6 +461,23 @@ impl Core {
 
     pub fn clear_log(&self, id: &str, source: &str) -> Result<()> {
         logs::clear(&self.instance(id)?, source)
+    }
+
+    pub fn saves(&self, id: &str) -> Result<(Vec<saves::World>, Vec<saves::Screenshot>)> {
+        let instance = self.instance(id)?;
+        Ok((saves::worlds(&instance), saves::screenshots_list(&instance)))
+    }
+
+    pub fn thumbnail(&self, id: &str, kind: saves::Kind, name: &str, width: u32, height: u32) -> Result<Vec<u8>> {
+        saves::thumbnail(&self.instance(id)?, kind, name, width, height)
+    }
+
+    pub fn backup_world(&self, id: &str, world: &str) -> Result<PathBuf> {
+        saves::backup_world(&self.instance(id)?, world)
+    }
+
+    pub fn delete_save(&self, id: &str, kind: saves::Kind, name: &str) -> Result<()> {
+        saves::delete(&self.instance(id)?, kind, name)
     }
 
     pub fn instance_config(&self, id: &str) -> Result<InstanceConfig> {

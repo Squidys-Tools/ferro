@@ -6,16 +6,19 @@ package ferro_ui
 import "core:fmt"
 import "core:strings"
 
+// Same order as OneClient. Mods / Resource packs / Shaders must stay together (tab_content indexes from Mods).
 Tab :: enum {
 	Overview,
 	Logs,
+	Screenshots,
 	Mods,
 	Resource_Packs,
 	Shaders,
+	Worlds,
 	Settings,
 }
 
-TABS := [?]string{"Overview", "Logs", "Mods", "Resource packs", "Shaders", "Settings"}
+TABS := [?]string{"Overview", "Logs", "Screenshots", "Mods", "Resource packs", "Shaders", "Worlds", "Settings"}
 INSTANCE_FILTERS := [?]string{"All", "Modded", "Vanilla", "Modpacks"}
 LOADERS := [?]string{"Vanilla", "Fabric", "Quilt"}
 LOADER_IDS := [?]Maybe(string){nil, "fabric", "quilt"}
@@ -293,6 +296,8 @@ page_instance :: proc(r: Rect) {
 	switch app.tab {
 	case .Overview: tab_overview(body, inst)
 	case .Logs: tab_logs(body, inst)
+	case .Screenshots: tab_screenshots(body, inst)
+	case .Worlds: tab_worlds(body, inst)
 	case .Mods, .Resource_Packs, .Shaders: tab_content(body, inst, int(app.tab) - int(Tab.Mods))
 	case .Settings: tab_settings(body, inst)
 	}

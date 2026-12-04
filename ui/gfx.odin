@@ -38,6 +38,8 @@ Gfx :: struct {
 	icon_srv:     ^d3d.IShaderResourceView,
 	image_tex:    ^d3d.ITexture2D,
 	image_srv:    ^d3d.IShaderResourceView,
+	thumb_tex:    ^d3d.ITexture2D,
+	thumb_srv:    ^d3d.IShaderResourceView,
 	alpha:        f32, // multiplies every quad's opacity (page transitions)
 	offset_y:     f32, // shifts every quad (page transitions)
 	width:        u32,
@@ -167,6 +169,10 @@ gfx_init :: proc(g: ^Gfx, hwnd: win.HWND) -> (ok: bool) {
 	icon_desc.Width, icon_desc.Height = IMAGE_ATLAS, IMAGE_ATLAS
 	g.device->CreateTexture2D(&icon_desc, nil, &g.image_tex)
 	g.device->CreateShaderResourceView(g.image_tex, nil, &g.image_srv)
+	// Screenshot and world thumbnails: fixed THUMB_W x THUMB_H cells.
+	icon_desc.Width, icon_desc.Height = THUMB_ATLAS, THUMB_ATLAS
+	g.device->CreateTexture2D(&icon_desc, nil, &g.thumb_tex)
+	g.device->CreateShaderResourceView(g.thumb_tex, nil, &g.thumb_srv)
 	g.alpha = 1
 	g.clip = NO_CLIP
 	return true
@@ -184,6 +190,21 @@ gfx_image_upload :: proc(g: ^Gfx, slot, width, height: int, rgba: []u8) {
 	x, y := u32((slot % 2) * IMAGE_CELL), u32((slot / 2) * IMAGE_CELL)
 	box := d3d.BOX{x, y, 0, x + u32(width), y + u32(height), 1}
 	g.ctx->UpdateSubresource((^d3d.IResource)(g.image_tex), 0, &box, raw_data(rgba), u32(width * 4), 0)
+}
+
+THUMB_ATLAS :: 2048
+THUMB_W :: 256
+THUMB_H :: 144
+
+// Copies a thumbnail (at most THUMB_W x THUMB_H) into cell `slot` of the thumbnail atlas.
+gfx_thumb_upload :: proc(g: ^Gfx, slot, width, height: int, rgba: []u8) {
+	if g.thumb_tex == nil || width > THUMB_W || height > THUMB_H {
+		return
+	}
+	per_row := THUMB_ATLAS / THUMB_W
+	x, y := u32((slot % per_row) * THUMB_W), u32((slot / per_row) * THUMB_H)
+	box := d3d.BOX{x, y, 0, x + u32(width), y + u32(height), 1}
+	g.ctx->UpdateSubresource((^d3d.IResource)(g.thumb_tex), 0, &box, raw_data(rgba), u32(width * 4), 0)
 }
 
 // Copies a `cell` x `cell` RGBA image into the icon atlas at grid position `slot`.
@@ -214,6 +235,8 @@ gfx_shutdown :: proc(g: ^Gfx) {
 	release(&g.icon_tex)
 	release(&g.image_srv)
 	release(&g.image_tex)
+	release(&g.thumb_srv)
+	release(&g.thumb_tex)
 	release(&g.sampler)
 	release(&g.raster)
 	release(&g.blend)
@@ -313,8 +336,8 @@ gfx_frame :: proc(g: ^Gfx, clear_color: Color) {
 	g.ctx->VSSetShader(g.vs, nil, 0)
 	g.ctx->VSSetConstantBuffers(0, 1, &g.globals)
 	g.ctx->PSSetShader(g.ps, nil, 0)
-	views := [3]^d3d.IShaderResourceView{g.atlas_srv, g.icon_srv, g.image_srv}
-	g.ctx->PSSetShaderResources(0, 3, &views[0])
+	views := [4]^d3d.IShaderResourceView{g.atlas_srv, g.icon_srv, g.image_srv, g.thumb_srv}
+	g.ctx->PSSetShaderResources(0, 4, &views[0])
 	g.ctx->PSSetSamplers(0, 1, &g.sampler)
 	g.ctx->OMSetBlendState(g.blend, nil, 0xffffffff)
 	if count > 0 {

@@ -22,6 +22,7 @@ use crate::download::{ProgressFn, Verify};
 use crate::instance::{Instance, LoaderKind, PlayStats};
 use crate::launch::Timings;
 use crate::logs::{LogChunk, LogSource};
+use crate::saves::{Kind as SaveKind, Screenshot, World};
 use crate::meta::LoaderVersion;
 use crate::modrinth::SearchHit;
 
@@ -146,6 +147,28 @@ pub enum Command {
     ClearLog {
         instance: String,
         source: String,
+    },
+    /// Worlds and screenshots of an instance.
+    ListSaves {
+        instance: String,
+    },
+    /// Cropped-to-fill thumbnails; each arrives as its own `thumbnail` event.
+    GetThumbnails {
+        instance: String,
+        kind: SaveKind,
+        names: Vec<String>,
+        width: u32,
+        height: u32,
+    },
+    BackupWorld {
+        instance: String,
+        world: String,
+    },
+    /// Moves a world or screenshot to the Recycle Bin.
+    DeleteSave {
+        instance: String,
+        kind: SaveKind,
+        name: String,
     },
     UpdateInstance {
         instance: String,
@@ -277,6 +300,10 @@ pub enum Event {
     /// `rgba` is base64 of `size` x `size` RGBA8 pixels; empty when the icon couldn't be loaded.
     Icon { request: u64, url: String, size: u32, rgba: String },
     Logs { request: u64, instance: String, sources: Vec<LogSource> },
+    Saves { request: u64, instance: String, worlds: Vec<World>, screenshots: Vec<Screenshot> },
+    /// `rgba` is base64 of `width` x `height` RGBA8 pixels; empty when the image couldn't be read.
+    Thumbnail { request: u64, instance: String, kind: SaveKind, name: String, width: u32, height: u32, rgba: String },
+    WorldBackedUp { request: u64, instance: String, world: String, path: PathBuf },
     LogChunk {
         request: u64,
         instance: String,
@@ -524,6 +551,31 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
             let chunk = core.read_log(&instance, &source, 0)?;
             sink.emit(Event::LogChunk { request, instance, source, chunk });
         }
+        Command::ListSaves { instance } => emit_saves(sink, core, request, instance).await?,
+        Command::GetThumbnails { instance, kind, names, width, height } => {
+            use base64::Engine;
+            use futures_util::StreamExt;
+            futures_util::stream::iter(names)
+                .for_each_concurrent(4, |name| {
+                    let (core, instance) = (core.clone(), instance.clone());
+                    async move {
+                        let (c, i, n) = (core.clone(), instance.clone(), name.clone());
+                        let rgba = tokio::task::spawn_blocking(move || c.thumbnail(&i, kind, &n, width, height)).await.ok().and_then(|r| r.ok());
+                        let rgba = rgba.map(|p| base64::engine::general_purpose::STANDARD.encode(p)).unwrap_or_default();
+                        sink.emit(Event::Thumbnail { request, instance, kind, name, width: width.clamp(16, 512), height: height.clamp(16, 512), rgba });
+                    }
+                })
+                .await;
+        }
+        Command::BackupWorld { instance, world } => {
+            let (c, i, w) = (core.clone(), instance.clone(), world.clone());
+            let path = tokio::task::spawn_blocking(move || c.backup_world(&i, &w)).await??;
+            sink.emit(Event::WorldBackedUp { request, instance, world, path });
+        }
+        Command::DeleteSave { instance, kind, name } => {
+            core.delete_save(&instance, kind, &name)?;
+            emit_saves(sink, core, request, instance).await?;
+        }
         Command::GetInstance { instance } => {
             let config = core.instance_config(&instance)?;
             sink.emit(Event::InstanceSettings { request, instance, config, total_memory_mb: core.total_memory_mb() });
@@ -574,6 +626,14 @@ fn emit_config(sink: &Sink, core: &Core, request: u64, config: crate::core::Conf
     let _ = std::fs::create_dir_all(&themes_dir);
     let root = std::path::absolute(&core.paths.root).unwrap_or_else(|_| core.paths.root.clone());
     sink.emit(Event::Config { request, theme: config.theme, on_launch: config.on_launch, animation_ms: config.animation_ms, themes_dir, root, demo: core.is_demo() });
+}
+
+async fn emit_saves(sink: &Sink, core: &Arc<Core>, request: u64, instance: String) -> Result<()> {
+    let (c, i) = (core.clone(), instance.clone());
+    // Sizing worlds walks every file, so keep it off the async threads.
+    let (worlds, screenshots) = tokio::task::spawn_blocking(move || c.saves(&i)).await??;
+    sink.emit(Event::Saves { request, instance, worlds, screenshots });
+    Ok(())
 }
 
 fn emit_content(sink: &Sink, request: u64, instance: String, manifest: &ContentManifest) {

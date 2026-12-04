@@ -20,6 +20,24 @@ pub fn stop_inheriting_std_handles() {
     }
 }
 
+/// Moves a file or folder to the Recycle Bin, so deleting a world or screenshot can be undone.
+pub fn recycle(path: &std::path::Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW, SHFileOperationW};
+    // The API takes a list of paths, each NUL-terminated, ending with an empty one.
+    let mut from: Vec<u16> = std::path::absolute(path)?.as_os_str().encode_wide().collect();
+    from.extend([0, 0]);
+    let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.as_ptr();
+    op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as u16;
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code != 0 || op.fAnyOperationsAborted != 0 {
+        bail!("couldn't move {} to the Recycle Bin (error {code}); is it open in another program?", path.display());
+    }
+    Ok(())
+}
+
 /// Physical memory installed, in MiB.
 pub fn total_memory_mb() -> u32 {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};

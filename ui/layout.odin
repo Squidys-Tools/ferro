@@ -165,6 +165,7 @@ frame :: proc() {
 	editor_pick_end_frame()
 
 	icons_flush()
+	thumbs_flush()
 	gfx_frame(g, c.canvas)
 	ui_end_frame()
 	if ui.clicked {app.dirty = true}
@@ -486,7 +487,7 @@ draw_dialog :: proc(W, H: f32) {
 	switch app.dialog.kind {
 	case .None:
 	case .Versions: w, h = min(W - 80 * s, 640 * s), min(H - 80 * s, 520 * s)
-	case .Delete: w, h = min(W - 80 * s, 560 * s), 220 * s
+	case .Delete, .Delete_Save: w, h = min(W - 80 * s, 560 * s), 220 * s
 	case .New_Instance: w, h = min(W - 80 * s, 860 * s), min(H - 80 * s, 540 * s)
 	}
 	panel := Rect{(W - w) / 2, (H - h) / 2, w, h}
@@ -501,6 +502,20 @@ draw_dialog :: proc(W, H: f32) {
 	case .None:
 	case .New_Instance:
 		dialog_new_instance(panel)
+	case .Delete_Save:
+		world := app.dialog.project_id == "world"
+		page_title(fit_text(&fonts.title, concat({"Delete ", app.dialog.title, "?"}), inner.w), inner)
+		y := inner.y + fonts.title.height + 28 * s
+		muted("It goes to the Recycle Bin, so you can still restore it from there." if !world else "The world goes to the Recycle Bin, so you can still restore it from there.", inner.x, y)
+		if world {muted("Tip: \"Back up\" first if you want a copy that stays with this instance.", inner.x, y + fonts.body.height + 6 * s)}
+		by := inner.y + inner.h - 42 * s
+		if button(g, fonts, t, "Delete", {inner.x + inner.w - 120 * s, by, 120 * s, 42 * s}, .Primary) {
+			app.saves.request = send(struct {op, instance, kind, name: string} {"delete_save", app.dialog.instance, app.dialog.project_id, app.dialog.title})
+			close_dialog()
+		}
+		if button(g, fonts, t, "Cancel", {inner.x + inner.w - 232 * s, by, 100 * s, 42 * s}, .Ghost) {
+			close_dialog()
+		}
 	case .Delete:
 		page_title(concat({"Delete ", app.dialog.title, "?"}), inner)
 		y := inner.y + fonts.title.height + 28 * s

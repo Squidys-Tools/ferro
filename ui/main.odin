@@ -29,6 +29,8 @@ App :: struct {
 	error:           string,
 	error_log:       string, // instance whose crash the error toast is about ("View log")
 	logs:            Log_View,
+	saves:           Saves_View,
+	thumbs:          Thumbs,
 	root_dir:        string,
 	demo:            bool, // the core runs on generated demo data (`ferro demo`)
 	// window chrome: the top bar doubles as the title bar, except over these rects
@@ -255,6 +257,7 @@ enter_game_mode :: proc() {
 	win.ShowWindow(app.hwnd, win.SW_HIDE)
 	gfx_shutdown(&app.gfx)
 	icons_reset()
+	thumbs_reset()
 	images_reset()
 	tray_icon(true)
 	free_all(context.temp_allocator)
@@ -382,6 +385,7 @@ wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lp
 		win.SetWindowPos(hwnd, nil, suggested.left, suggested.top, suggested.right - suggested.left, suggested.bottom - suggested.top, win.SWP_NOZORDER | win.SWP_NOACTIVATE)
 		rebake_fonts()
 		icons_reset()
+		thumbs_reset()
 		app.dirty = true
 		return 0
 	case win.WM_SYSKEYDOWN:
@@ -445,6 +449,7 @@ main :: proc() {
 	replace(&app.theme_file, DEFAULT_THEME_ID)
 	rebake_fonts()
 	icons_reset()
+	thumbs_reset()
 	apply_title_bar()
 
 	if err, ok := core_open(&app.core); ok {

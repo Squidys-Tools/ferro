@@ -27,7 +27,7 @@ Preconditions:
 - **Search.** `-Click 995,171 -Type "silent particles" -Key Enter -Wait 1500 -Shot 03-search`. "1 results" and a single Silent Particles card.
 - **Install.** `-Click 97,416 -Wait 200 -Shot 04-installing`, then about 3 s later `-Shot 05-installed`. The card shows a green check with "Installed" in place of the Install button. (Other cards: columns step about 283 px, rows about 182 px from 97,416.)
 - **Second view.** `& $v cli -Run $r content verify-fabric *> $ev/05-cli-content.txt` lists `Silent Particles 3.10.4+26.3` and `Loom API 2.14.3+26.3 [dependency]`. `data/instances/verify-fabric/minecraft/mods/` holds both jars (tiny fake files on demo), and `content.json` names both.
-- **Instance tab.** `-Click 85,80` ("Back to Instance"), then the Mods tab (177,205). The installed list shows both; shoot it.
+- **Instance tab.** `-Click 85,80` ("Back to Instance"), then the Mods tab (268,205). The installed list shows both; shoot it.
 - **Live variant (real root).** The same steps work with real projects: search "sodium" for a plain install, or "iris" to pull Sodium in as a dependency. Cards are ordered by live popularity.
 
 ## Gotchas

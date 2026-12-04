@@ -15,6 +15,7 @@ pub mod modrinth;
 pub mod mrpack;
 pub mod paths;
 pub mod rules;
+pub mod saves;
 pub mod settings;
 mod win;
 

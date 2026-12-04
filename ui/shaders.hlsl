@@ -8,6 +8,7 @@
 //   7 theme background image (cover-fit uv computed on the CPU), rounded corners
 //   6 image from the icon atlas, with rounded corners; params.w is the colour saturation (0 = greyscale)
 //   8 vertical gradient from color (top) to bcolor (bottom), rounded corners
+//   9 screenshot/world thumbnail from the thumbnail atlas, rounded corners
 // Procedural modes take a seed in uv.x so every stroke looks different but stays stable between frames.
 
 cbuffer Globals : register(b0) {
@@ -55,6 +56,7 @@ VSOut vs_main(Quad q, uint vid : SV_VertexID) {
 Texture2D atlas : register(t0);
 Texture2D icons : register(t1);
 Texture2D images : register(t2);
+Texture2D thumbs : register(t3);
 SamplerState samp : register(s0);
 
 float hash21(float2 p) {
@@ -183,6 +185,13 @@ float4 image(VSOut i) {
     return float4(lerp(grey.xxx, c.rgb, i.params.w), c.a * mask * i.color.a);
 }
 
+float4 thumb(VSOut i) {
+    float4 c = thumbs.Sample(samp, i.uv);
+    float r = min(i.params.x, min(i.size.x, i.size.y) * 0.5);
+    float mask = saturate(0.5 - rounded_box(i.local, i.size * 0.5, r));
+    return float4(c.rgb, c.a * mask * i.color.a);
+}
+
 float4 gradient(VSOut i) {
     float r = min(i.params.x, min(i.size.x, i.size.y) * 0.5);
     float mask = saturate(0.5 - rounded_box(i.local, i.size * 0.5, r));
@@ -202,6 +211,7 @@ float4 ps_main(VSOut i) : SV_Target {
     case 6:  return image(i);
     case 7:  return photo(i);
     case 8:  return gradient(i);
+    case 9:  return thumb(i);
     default: return shape(i);
     }
 }

@@ -59,6 +59,7 @@ Dialog_Kind :: enum {
 	Versions, // pick a version of `project_id` to install
 	Delete, // confirm deleting `instance`
 	New_Instance,
+	Delete_Save, // confirm moving world/screenshot `title` of `instance` to the Recycle Bin; `project_id` is the kind
 }
 
 Dialog :: struct {
@@ -286,6 +287,12 @@ handle_event :: proc(e: json.Object) {
 		on_logs(e)
 	case "log_chunk":
 		on_log_chunk(e, request)
+	case "saves":
+		on_saves(e, request)
+	case "thumbnail":
+		on_thumbnail(e)
+	case "world_backed_up":
+		on_world_backed_up(e, request)
 	case "loader_versions":
 		on_loader_versions(e, request)
 	case "image":
@@ -422,6 +429,8 @@ handle_event :: proc(e: json.Object) {
 		replace(&app.error, jstr(e, "message"))
 		replace(&app.error_log, "")
 		if request == app.logs.request {app.logs.request = 0; app.logs.loaded = true}
+		if request == app.saves.request {app.saves.request = 0; app.saves.loaded = true}
+		if request == app.saves.backup {app.saves.backup = 0; replace(&app.saves.backing, "")}
 		if request == app.launch.request {app.launch.request = 0}
 		if request == app.op.request {app.op.request = 0}
 		if request == app.search_req {app.search_loading = false}
