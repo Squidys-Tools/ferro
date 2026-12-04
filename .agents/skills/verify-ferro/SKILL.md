@@ -1,0 +1,103 @@
+---
+name: verify-ferro
+description: Launch and drive the ferro Minecraft launcher's desktop UI (ferro-ui.exe, Odin/Win32/D3D11) on an isolated data dir, click and type into it with synthetic input, screenshot it, and confirm side effects through the ferro CLI and files on disk. Use whenever you need to prove a ferro UI or core change works the way a user would see it (creating instances, settings, Browse/Modrinth installs, launching, deleting), or to reproduce a UI bug.
+---
+
+# Verify ferro
+
+The primary surface is the desktop UI `target\release\ferro-ui.exe`; it loads `ferro.dll` (the Rust core) from the same folder. The secondary surface is the CLI `target\release\ferro.exe`, which reads the same data root, so use it as the second view for proving side effects. Everything below runs in PowerShell from the repo root. Windows only.
+
+The UI draws every control itself, so there is no accessibility tree, ARIA or automation id. To drive it you send window messages at **logical client coordinates** (96-DPI pixels, top-left of the client area, no frame) and read back screenshots saved at the same logical size. A pixel you read off a screenshot is the coordinate you click. The helper does the DPI scaling and frame cropping.
+
+Helper: `.agents/skills/verify-ferro/verify.ps1` (below, `$v`). Every run lives in `.verify/<run>/` (gitignored):
+
+```
+.verify/<run>/run.json      pid + process start ticks, exe, data, evidence paths
+.verify/<run>/data/         FERRO_HOME for this run (the UI and `verify.ps1 cli` both use it)
+.verify/<run>/evidence/     screenshots and text proofs; survives cleanup
+.verify/<run>/ui-*.log      UI stdout/stderr
+```
+
+## Launch
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1      # once, and after every source change (2-5 min cold)
+$v = ".agents/skills/verify-ferro/verify.ps1"
+& $v launch -Run <run-id>            # e.g. -Run create-1; omit for a timestamp id
+& $v launch -Run <run-id> -Seed      # also creates offline account "Verifier" + vanilla instance "Seeded" via the CLI first
+```
+
+`launch` refuses to start if `target\release\ferro-ui.exe` or `ferro.exe` is missing, sets `FERRO_HOME` to the run's `data/` for the child only, starts the UI and waits until (1) it has a main window and (2) the core has created `data/` (proof the DLL loaded and took our root). It prints `run`, `pid`, `scale`, `data`, `evidence`. Ready means usable: the Home page shows "Welcome to ferro" (empty root) or the selected instance (seeded). Take a `-Shot` right away to confirm it. The first screen fetches the Mojang version manifest into `data/meta`, so it needs network.
+
+To seed more (a Fabric instance, a second account), run `launch` once to create the run, `stop -Run <id>`, run `& $v cli -Run <id> ...`, then `launch -Run <id>` again. The UI only reads instances at startup. An empty root needs no migrations. `-Seed` needs network (version metadata) and takes about 5 s.
+
+Runs are isolated: each one has its own PID and data dir, so several can run side by side. Never drive a ferro window you didn't launch with this helper (the user's own launcher uses `%APPDATA%\ferro`, which holds real accounts and worlds). The helper always targets the PID recorded in `run.json`.
+
+## Doctor
+
+Run this first, and again whenever a click seems to do nothing:
+
+```powershell
+& $v doctor -Run <run-id>
+```
+
+It checks that the PID is alive and is the same process (start ticks match, so a reused PID is caught), that the exe is this worktree's `target\release\ferro-ui.exe`, that the build is newer than every `.odin`/`.rs`/`.hlsl` source (a WARN here means you're testing old code: stop, rebuild, launch), that the window isn't hung, and the client size and DPI scale. Then it lists instances through the CLI on the same root. Exit code 1 means don't drive it. "no main window" usually means game mode: launching a game with "When the game starts = Hide" (the default) hides the window.
+
+## Drive
+
+```powershell
+& $v act -Run <id> -Click 120,474                  # move + left click (logical x,y)
+& $v act -Run <id> -DoubleClick 155,276            # real WM_LBUTTONDBLCLK (cards open on double-click)
+& $v act -Run <id> -Click 755,249 -Type "My name"  # click a text field to focus it, then type (WM_CHAR)
+& $v act -Run <id> -Key Enter                      # also Escape (closes menus/dialogs), Backspace
+& $v act -Run <id> -Wheel -3                       # scroll down 3 notches over the last mouse position; -Move x,y first to pick the area
+& $v act -Run <id> -Key Backspace -Repeat 20       # repeat the whole action
+& $v act -Run <id> -Shot 03-form                   # screenshot only -> evidence/03-form.png
+& $v act -Run <id> -Click 938,620 -Wait 3000 -Shot 04-after   # act, wait 3 s (default 400 ms), then shoot
+& $v cli -Run <id> list                            # ferro.exe --root <run data> ...
+```
+
+Input goes through `SendMessage` to the window, so it works without focus and never moves the real mouse. Look at the screenshot after every step that changes the page; coordinates are not stable across window sizes.
+
+Stable landmarks at the default window (client 1184x792 logical at any DPI; `doctor` prints the size). The top bar is the same on every page:
+
+| Control | x,y |
+|---|---|
+| Home / Instances / Browse / Settings (top bar, centred) | 469,32 / 547,32 / 627,32 / 705,32 |
+| Account avatar menu | 1016,32 |
+| "Back to ..." link (sub-pages) | 85,80 |
+| Home, empty root: New instance / Browse modpacks | 120,474 / 301,474 |
+| Instances: New instance / Search instances / first card | 752,96 / 702,159 / 155,276 |
+| Instance page tabs: Overview / Mods / Resource packs / Shaders / Settings | 53,205 / 122,205 / 206,205 / 296,205 / 367,205 |
+| Instance page: Open folder / Export / Launch | 924,135 / 976,135 / 1081,135 |
+| Dialog footer (New instance): primary (Next/Create) / secondary (Cancel/Back) | 938,620 / 824,620 |
+
+The centred nav shifts if the window width changes. Feature-specific coordinates are in `features/`.
+
+Two things beyond the labels: text is plain ASCII only (the font atlas has no other glyphs), and controls react on mouse-up for the frame after the click, so `-Wait` before shooting (the default of 400 ms is enough for local UI; network results need 2-10 s).
+
+## Evidence
+
+Put everything for a proof in `evidence/` with an ordered prefix (`00-home.png`, `01-dialog.png`, ...). A proof contains:
+
+- **The action and the result**: a shot before the action (or of the filled-in form) and a shot of the resulting state, not only the end screen. Toasts (bottom-right) disappear after a few seconds, so shoot within about 2 s to catch them.
+- **A second, non-UI view of the side effect**: `& $v cli -Run <id> <cmd> *> $ev/NN-cli.txt` (add `"exit=$LASTEXITCODE"`), plus copies of the files the feature writes. The ones that matter are `data/instances/<id>/instance.toml`, `content.json`, `stats.json`, `logs/game-output.log`, `data/config.toml`, `data/themes/*.json` and `data/accounts.dat` (existence only, it is encrypted).
+- **The real user path**: click the UI. Don't create the state under test with the CLI and then screenshot it. The CLI is for preconditions and for the second view only.
+- **No mocks.** Modrinth, Mojang and Fabric/Quilt meta are live services; when they are down, report the failure instead of faking data. Microsoft sign-in can't be automated (it needs a browser and a Mojang-approved app id), so use offline accounts.
+
+`$ev = (Get-Content .verify/<id>/run.json | ConvertFrom-Json).evidence`
+
+## Cleanup
+
+```powershell
+& $v stop -Run <id>          # closes this run's UI (WM_CLOSE, then kill after 5 s) and any java/javaw whose command line contains this run's data path
+& $v stop -Run <id> -Purge   # ...and deletes .verify/<id>/data (runtimes, libraries, instances: can be GBs after a launch)
+```
+
+`stop` only touches the PID in `run.json` (checked against its start time) and games started from this run's data dir. It never kills by process name. Evidence stays in `.verify/<id>/evidence/` and is never removed by the helper; delete old runs by hand when the user is done with them. Run `stop` after every failed attempt too, so no hidden window keeps running.
+
+`cargo clean` (run when a T3 thread settles) wipes `target/` but not `.verify/`.
+
+## Feature map
+
+`features/README.md` indexes the user-facing features and how to prove each one. Use the matching file as the recipe, and add or fix entries when a run shows the map is wrong.

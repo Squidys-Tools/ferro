@@ -1,0 +1,39 @@
+# ferro verification map
+
+This folder is the maintained source for verifying what a ferro user can do. Read this index before driving the app, then use the matching feature file as the recipe.
+
+## Baseline preconditions
+
+- Fresh build: `powershell -File build.ps1`, then `verify.ps1 launch -Run <id>` (add `-Seed` when a feature needs an instance and an account).
+- `verify.ps1 doctor -Run <id>` passes with no WARN, at the default window size (client 1184x792 logical).
+- Network access to Mojang, Fabric/Quilt meta and Modrinth.
+- Only drive windows started by this helper; never the user's `%APPDATA%\ferro` launcher.
+
+## Driving conventions
+
+- `$v = ".agents/skills/verify-ferro/verify.ps1"`. All coordinates are logical client pixels and match screenshot pixels.
+- Screenshot before trusting a coordinate. Layouts reflow with the window size, and grids and lists move as content loads.
+- Start each recipe from the Home page of a fresh run unless its preconditions say otherwise.
+- Use `verify.ps1 cli` for preconditions and for the second view of a result, never to perform the action under test.
+- Do CLI setup **before** `launch`. The UI reads instances at startup and doesn't watch the folder, so an instance created with `cli` while the UI runs stays invisible until a relaunch (`stop`, then `launch` with the same `-Run`; data is kept unless you `-Purge`). Seen 2026-12-03.
+
+## Proof and skip reporting
+
+- Screenshots of the action (or the filled-in form) and of the resulting state, in `.verify/<id>/evidence/`, numbered in order.
+- A CLI or file view of every side effect, saved as text in the same folder with its exit code.
+- Name the feature file and the entry point you used. An entry point you didn't drive is unverified, even if another path to the same feature passed.
+- If a precondition can't be met (network down, no Java download, Modrinth result missing), report the failing step and the reason. Never weaken the journey.
+
+## Feature entry contract
+
+Each feature file has an H1, one paragraph on the user-visible behaviour, then four H2s in this order: `Sub-features`, `How to get to it (user POV)`, `Driving it with verify.ps1` (starting with `Preconditions:`), `Gotchas`.
+
+## Features
+
+- [Create an instance](./create-instance.md): New instance dialog from Home and Instances, scratch path with name/version/loader, the result on the Instances page and on disk. **Proven end to end on 2026-12-03.**
+- [Instance settings](./instance-settings.md): the instance Settings tab: rename, version/loader, memory, save/revert, persisted to `instance.toml`.
+- [Browse and install content](./browse-install.md): Browse page, target instance, kind tabs, Modrinth search, Install, and the Mods tab of the instance.
+- [Launch a game](./launch.md): Launch from Home/Instances/instance page, download progress, game mode (hide/tray), play stats.
+- [Delete an instance](./delete-instance.md): Overview danger zone, confirmation dialog, folder removed.
+
+Not mapped yet: modpack install/import/export, content updates, Accounts and Skins settings, Appearance and the theme editor, Storage cleanup, the account avatar menu's quick settings.

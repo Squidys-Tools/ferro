@@ -2,3 +2,4 @@
 /ui/build
 *.pdb
 /.dev-data
+/.verify
