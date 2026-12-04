@@ -20,6 +20,12 @@ pub struct InstanceConfig {
     /// Set when the instance was created from a modpack.
     #[serde(default)]
     pub modpack: Option<ModpackInfo>,
+    /// Optional user-chosen group on the Instances page.
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Unix seconds when the instance was created; 0 for instances from before this was recorded.
+    #[serde(default)]
+    pub created: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -183,7 +189,14 @@ pub fn find(paths: &Paths, id_or_name: &str) -> Result<Instance> {
         .with_context(|| format!("no instance named `{id_or_name}`"))
 }
 
-pub fn create(paths: &Paths, config: InstanceConfig) -> Result<Instance> {
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+pub fn create(paths: &Paths, mut config: InstanceConfig) -> Result<Instance> {
+    if config.created == 0 {
+        config.created = unix_now();
+    }
     let base = slug(&config.name);
     if base.is_empty() {
         bail!("instance name must contain a letter or digit");
@@ -224,6 +237,8 @@ mod tests {
             java: JavaSettings::default(),
             window: None,
             modpack: None,
+            group: None,
+            created: 0,
         };
         let text = toml::to_string_pretty(&config).unwrap();
         assert!(text.contains("kind = \"fabric\""), "{text}");
@@ -235,7 +250,7 @@ mod tests {
     fn play_stats_accumulate_and_default_when_missing() {
         let dir = std::env::temp_dir().join(format!("ferro-stats-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
-        let config = InstanceConfig { name: "a".into(), minecraft: "1".into(), loader: Loader::Vanilla, java: JavaSettings::default(), window: None, modpack: None };
+        let config = InstanceConfig { name: "a".into(), minecraft: "1".into(), loader: Loader::Vanilla, java: JavaSettings::default(), window: None, modpack: None, group: None, created: 0 };
         let instance = Instance { id: "a".into(), dir: dir.clone(), config };
         assert_eq!(instance.stats(), PlayStats::default());
         instance.update_stats(|s| { s.sessions += 1; s.last_played = 10 }).unwrap();

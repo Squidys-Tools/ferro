@@ -39,8 +39,50 @@ instance_matches :: proc(inst: Instance) -> bool {
 	case 2: if inst.loader != "vanilla" {return false}
 	case 3: if inst.modpack == "" {return false}
 	}
+	if app.instances_group != "" && inst.group != app.instances_group {return false}
 	query := strings.trim_space(strings.to_string(app.instances_search.text))
 	return query == "" || strings.contains(strings.to_lower(inst.name, context.temp_allocator), strings.to_lower(query, context.temp_allocator))
+}
+
+Filtered_Instance :: struct {
+	inst:  Instance,
+	index: int,
+}
+
+instance_group_label :: proc(inst: Instance) -> string {
+	return inst.group if inst.group != "" else "Ungrouped"
+}
+
+instance_before :: proc(a, b: Filtered_Instance) -> bool {
+	ag, bg := instance_group_label(a.inst), instance_group_label(b.inst)
+	if ag != bg {return ag < bg}
+	switch app.instances_sort {
+	case .Name:
+		if strings.to_lower(a.inst.name, context.temp_allocator) != strings.to_lower(b.inst.name, context.temp_allocator) {
+			return strings.to_lower(a.inst.name, context.temp_allocator) < strings.to_lower(b.inst.name, context.temp_allocator)
+		}
+	case .Last_Played:
+		if a.inst.last_played != b.inst.last_played {return a.inst.last_played > b.inst.last_played}
+	case .Date_Created:
+		if a.inst.created != b.inst.created {return a.inst.created > b.inst.created}
+	case .Play_Time:
+		if a.inst.play_seconds != b.inst.play_seconds {return a.inst.play_seconds > b.inst.play_seconds}
+	}
+	return strings.to_lower(a.inst.name, context.temp_allocator) < strings.to_lower(b.inst.name, context.temp_allocator)
+}
+
+filtered_instances :: proc() -> [dynamic]Filtered_Instance {
+	items := make([dynamic]Filtered_Instance, context.temp_allocator)
+	for inst, i in app.instances {
+		if instance_matches(inst) {append(&items, Filtered_Instance{inst, i})}
+	}
+	// Demo and real libraries are small; a simple stable insertion sort avoids a dependency on ordering closures.
+	for i in 1..<len(items) {
+		for j := i; j > 0 && instance_before(items[j], items[j - 1]); j -= 1 {
+			items[j], items[j - 1] = items[j - 1], items[j]
+		}
+	}
+	return items
 }
 
 page_instances :: proc(r: Rect) {
@@ -60,35 +102,86 @@ page_instances :: proc(r: Rect) {
 	app.instances_filter = tabs(g, fonts, t, INSTANCE_FILTERS[:], app.instances_filter, left.x, fy + 10 * s)
 	search_w := min(260 * s, left.w * 0.4)
 	text_field(g, fonts, t, &app.instances_search, "Search instances", {left.x + left.w - search_w, fy, search_w, 38 * s})
-	fill(g, {left.x, fy + 48 * s, left.w, s}, c.border)
 
-	grid := Rect{left.x, fy + 60 * s, left.w, left.y + left.h - fy - 60 * s}
+	sort_labels := [?]string{"Name", "Last played", "Date created", "Play time"}
+	sort_x := left.x
+	muted("Sort", sort_x, fy + 52 * s)
+	new_sort := segmented(g, fonts, t, sort_labels[:], int(app.instances_sort), {sort_x + 42 * s, fy + 42 * s, 430 * s, 34 * s})
+	if new_sort != int(app.instances_sort) {
+		app.instances_sort = Instance_Sort(new_sort)
+		send(struct {op, instances_sort: string} {"set_config", INSTANCE_SORT_IDS[app.instances_sort]})
+	}
+
+	// Group chips. Groups themselves come from instance.toml; "All" is the empty selection.
+	groups := make([dynamic]string, context.temp_allocator)
+	for inst in app.instances {
+		if inst.group == "" {continue}
+		found := false
+		for group in groups {if group == inst.group {found = true; break}}
+		if !found {append(&groups, inst.group)}
+	}
+	for i in 1..<len(groups) {
+		for j := i; j > 0 && groups[j] < groups[j - 1]; j -= 1 {groups[j], groups[j - 1] = groups[j - 1], groups[j]}
+	}
+	gx := left.x
+	gy := fy + 82 * s
+	aw := text_width(&fonts.body, "All") + 30 * s
+	if button(g, fonts, t, "All", {gx, gy, aw, 32 * s}, .Primary if app.instances_group == "" else .Ghost) {replace(&app.instances_group, "")}
+	gx += aw + 8 * s
+	for group in groups {
+		gw := text_width(&fonts.body, group) + 30 * s
+		if gx + gw > left.x + left.w {break}
+		if button(g, fonts, t, fit_text(&fonts.body, group, 140 * s), {gx, gy, gw, 32 * s}, .Primary if app.instances_group == group else .Ghost) {
+			replace(&app.instances_group, group)
+		}
+		gx += gw + 8 * s
+	}
+	fill(g, {left.x, fy + 122 * s, left.w, s}, c.border)
+
+	grid := Rect{left.x, fy + 134 * s, left.w, left.y + left.h - fy - 134 * s}
 	gap := 14 * s
 	cols := max(1, int((grid.w + gap) / (230 * s + gap)))
 	card_w := (grid.w - 10 * s - gap * f32(cols - 1)) / f32(cols)
 	card_h := card_w * 0.6
 	offset := scroll_begin(g, "instances", grid)
+	items := filtered_instances()
 	shown := 0
-	for it, i in app.instances {
-		if !instance_matches(it) {continue}
-		col, row := shown % cols, shown / cols
-		card := Rect{grid.x + f32(col) * (card_w + gap), grid.y + offset + f32(row) * (card_h + gap), card_w, card_h}
+	col := 0
+	y := grid.y + offset
+	last_group := ""
+	for item in items {
+		group := instance_group_label(item.inst)
+		if group != last_group {
+			if shown > 0 && col != 0 {
+				y += card_h + gap
+				col = 0
+			}
+			draw_text(g, &fonts.strong, group, grid.x, y + 3 * s, c.text_muted)
+			y += fonts.strong.height + 10 * s
+			last_group = group
+		}
+		card := Rect{grid.x + f32(col) * (card_w + gap), y, card_w, card_h}
 		shown += 1
-		clicked, hovered, _ := interact(id(concat({"inst:", it.id})), card)
-		slot: Slot = .Card_Selected if i == app.selected else (.Card_Hover if hovered else .Card)
-		instance_cover(it, card, slot)
-		draw_text(g, &fonts.title, fit_text(&fonts.title, it.name, card.w - 28 * s), card.x + 14 * s, card.y + card.h - 14 * s - fonts.body.height - fonts.title.height - 2 * s, c.text)
-		muted(fit_text(&fonts.body, instance_detail(it), card.w - 28 * s), card.x + 14 * s, card.y + card.h - 12 * s - fonts.body.height)
+		clicked, hovered, _ := interact(id(concat({"inst:", item.inst.id})), card)
+		slot: Slot = .Card_Selected if item.index == app.selected else (.Card_Hover if hovered else .Card)
+		instance_cover(item.inst, card, slot)
+		draw_text(g, &fonts.title, fit_text(&fonts.title, item.inst.name, card.w - 28 * s), card.x + 14 * s, card.y + card.h - 14 * s - fonts.body.height - fonts.title.height - 2 * s, c.text)
+		muted(fit_text(&fonts.body, instance_detail(item.inst), card.w - 28 * s), card.x + 14 * s, card.y + card.h - 12 * s - fonts.body.height)
 		if clicked {
-			app.selected = i
-			if ui.double {open_instance(i)}
+			app.selected = item.index
+			if ui.double {open_instance(item.index)}
+		}
+		col += 1
+		if col == cols {
+			col = 0
+			y += card_h + gap
 		}
 	}
-	rows := (shown + cols - 1) / cols
+	content_h := y - grid.y - offset + (card_h if col != 0 else 0)
 	if shown == 0 {
 		muted("No instances yet. Create one, or install a modpack from Browse." if len(app.instances) == 0 else "Nothing matches.", grid.x, grid.y + 8 * s)
 	}
-	scroll_end(g, t, "instances", grid, f32(rows) * (card_h + gap))
+	scroll_end(g, t, "instances", grid, content_h)
 
 	if panel_w > 0 {
 		instance_panel(inst, {r.x + r.w - panel_w, r.y, panel_w, r.h})
@@ -135,9 +228,10 @@ instance_panel :: proc(inst: Instance, r: Rect) {
 
 	by := r.y + r.h - 20 * s - 42 * s
 	label := launch_label(inst)
-	if button(g, fonts, t, label, {x, by, w - 104 * s, 42 * s}, .Primary, "panel", Icon.Play if label == "Launch" else nil) && label == "Launch" {
+	if button(g, fonts, t, label, {x, by, w - 156 * s, 42 * s}, .Primary, "panel", Icon.Play if label == "Launch" else nil) && label == "Launch" {
 		launch_instance(inst)
 	}
+	if icon_button(.Copy, {x + w - 146 * s, by, 42 * s, 42 * s}, "panel-copy") {open_dialog(.Duplicate, inst.name, inst.id)}
 	if icon_button(.Settings, {x + w - 94 * s, by, 42 * s, 42 * s}, "panel-open") {open_instance(app.selected)}
 	if icon_button(.Folder, {x + w - 42 * s, by, 42 * s, 42 * s}, "panel-folder") {open_path(inst.dir)}
 }
@@ -254,7 +348,14 @@ new_instance_next :: proc() {
 		open_browse(3)
 	case .Import:
 		close_dialog()
-		if path, picked := file_dialog(save = false); picked {
+		path := strings.clone(app.import_path, context.temp_allocator)
+		picked := path != ""
+		if !picked {
+			path, picked = file_dialog(save = false)
+		} else {
+			replace(&app.import_path, "")
+		}
+		if picked {
 			op_start(send(struct {op, path: string} {"import_modpack", path}), "Importing modpack")
 		}
 	}
@@ -343,6 +444,9 @@ tab_overview :: proc(r: Rect, inst: Instance) {
 	}
 	ctl := setting_row({r.x, y, w, row_h}, "Game folder", inst.dir, 120 * s, Icon.Folder)
 	if button(g, fonts, t, "Open", ctl) {open_path(inst.dir)}
+	y += row_h + 8 * s
+	ctl = setting_row({r.x, y, w, row_h}, "Duplicate instance", "Copy it as a separate instance; worlds are optional.", 120 * s, Icon.Copy)
+	if button(g, fonts, t, "Duplicate", ctl) && app.op.request == 0 {open_dialog(.Duplicate, inst.name, inst.id)}
 	y += row_h + 8 * s
 	ctl = setting_row({r.x, y, w, row_h}, "Export as modpack", "Save a Modrinth .mrpack others can import.", 120 * s, Icon.Share)
 	if button(g, fonts, t, "Export...", ctl) && app.op.request == 0 {

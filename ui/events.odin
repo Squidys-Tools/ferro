@@ -10,8 +10,8 @@ import "core:strings"
 import win "core:sys/windows"
 
 Instance :: struct {
-	id, name, minecraft, loader, loader_version, dir, modpack, icon_url: string,
-	last_played, play_seconds:                                           i64, // unix seconds; seconds
+	id, name, minecraft, loader, loader_version, dir, modpack, icon_url, group: string,
+	last_played, play_seconds, created:                                  i64, // unix seconds; seconds; unix seconds
 	sessions:                                                            int,
 }
 
@@ -58,6 +58,7 @@ Dialog_Kind :: enum {
 	None,
 	Versions, // pick a version of `project_id` to install
 	Delete, // confirm deleting `instance`
+	Duplicate, // copy `instance`, optionally including worlds
 	New_Instance,
 	Delete_Save, // confirm moving world/screenshot `title` of `instance` to the Recycle Bin; `project_id` is the kind
 	Server, // add/edit a multiplayer server
@@ -85,6 +86,7 @@ open_dialog :: proc(kind: Dialog_Kind, title: string, instance := "", project_id
 	app.dialog.server_index = -1
 	app.dialog.loading = kind == .Versions
 	clear(&app.dialog.rows)
+	if kind == .Duplicate {app.duplicate_worlds = true}
 	ui.focus = 0
 	scroll_reset("versions")
 	if kind == .Versions {
@@ -114,6 +116,27 @@ On_Launch :: enum {
 	Keep_Open,
 	Hide,
 	Exit,
+}
+
+Instance_Sort :: enum {
+	Name,
+	Last_Played,
+	Date_Created,
+	Play_Time,
+}
+
+INSTANCE_SORT_LABELS := [Instance_Sort]string {
+	.Name         = "Name",
+	.Last_Played  = "Last played",
+	.Date_Created = "Date created",
+	.Play_Time    = "Play time",
+}
+
+INSTANCE_SORT_IDS := [Instance_Sort]string {
+	.Name         = "name",
+	.Last_Played  = "last_played",
+	.Date_Created = "date_created",
+	.Play_Time    = "play_time",
 }
 
 ON_LAUNCH_IDS := [On_Launch]string {
@@ -148,7 +171,8 @@ send :: proc(command: any) -> u64 {
 }
 
 op_start :: proc(request: u64, label: string, project := "") {
-	app.op = {request = request, label = label}
+	replace(&app.op_label, label)
+	app.op = {request = request, label = app.op_label}
 	replace(&app.op_project, project)
 	replace(&app.op_stage, "")
 	replace(&app.error, "")
@@ -202,6 +226,8 @@ handle_event :: proc(e: json.Object) {
 				dir = strings.clone(jstr(o, "dir"), a),
 				modpack = strings.clone(jstr(o, "modpack"), a),
 				icon_url = strings.clone(jstr(o, "icon_url"), a),
+				group = strings.clone(jstr(o, "group"), a),
+				created = i64(jnum(o, "created")),
 				last_played = i64(jnum(o, "last_played")),
 				play_seconds = i64(jnum(o, "play_seconds")),
 				sessions = int(jnum(o, "sessions")),
@@ -221,8 +247,9 @@ handle_event :: proc(e: json.Object) {
 		strings.builder_reset(&app.new_name.text)
 		send(struct {op: string} {"list_instances"})
 		if request == app.op.request {
+			duplicating := app.op.label == "Duplicating instance"
 			app.op.request = 0
-			set_status(concat({"Created ", jstr(o, "name")}))
+			set_status(concat({"Duplicated as " if duplicating else "Created ", jstr(o, "name")}))
 		}
 	case "content":
 		if request == app.op.request {
@@ -247,6 +274,8 @@ handle_event :: proc(e: json.Object) {
 				dependency = jbool(o, "dependency"),
 			})
 		}
+	case "local_content_installed":
+		queue_status(concat({"Installed ", jstr(e, "title"), " as ", jstr(e, "kind")}))
 	case "updates":
 		if request == app.op.request {app.op.request = 0}
 		if jstr(e, "instance") != app.content_for {
@@ -349,6 +378,9 @@ handle_event :: proc(e: json.Object) {
 		replace(&app.root_dir, jstr(e, "root"))
 		app.demo = jbool(e, "demo")
 		app.animation_ms = int(jnum(e, "animation_ms"))
+		for id, mode in INSTANCE_SORT_IDS {
+			if id == jstr(e, "instances_sort") {app.instances_sort = mode}
+		}
 		// The saved theme only applies at startup; later config events come from our own changes.
 		if theme := jstr(e, "theme"); theme != "" && !app.config_loaded && theme != app.theme_file {
 			apply_theme(strings.clone(theme, context.temp_allocator))

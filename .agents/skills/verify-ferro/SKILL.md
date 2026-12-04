@@ -53,7 +53,7 @@ It checks that the PID is alive and is the same process (start ticks match, so a
 
 ```powershell
 & $v act -Run <id> -Click 120,474                  # move + left click (logical x,y)
-& $v act -Run <id> -DoubleClick 155,276            # real WM_LBUTTONDBLCLK (cards open on double-click)
+& $v act -Run <id> -DoubleClick 155,375            # real WM_LBUTTONDBLCLK (cards open on double-click)
 & $v act -Run <id> -Click 755,249 -Type "My name"  # click a text field to focus it, then type (WM_CHAR)
 & $v act -Run <id> -Key Enter                      # also Escape (closes menus/dialogs), Backspace
 & $v act -Run <id> -Wheel -3                       # scroll down 3 notches over the last mouse position; -Move x,y first to pick the area
@@ -73,7 +73,7 @@ Stable landmarks at the default window (client 1184x792 logical at any DPI; `doc
 | Account avatar menu | 1016,32 |
 | "Back to ..." link (sub-pages) | 85,80 |
 | Home, empty root: New instance / Browse modpacks | 120,474 / 301,474 |
-| Instances: New instance / Search instances / first card | 752,96 / 702,159 / 155,276 |
+| Instances: New instance / Search instances / first card | 752,96 / 702,159 / 155,375 |
 | Instance page tabs: Overview / Logs / Screenshots / Mods / Resource packs / Shaders / Worlds / Servers / Settings | 53,205 / 119,205 / 193,205 / 268,205 / 353,205 / 443,205 / 512,205 / 580,205 / 648,205 |
 | Instance page: Open folder / Export / Launch | 924,135 / 976,135 / 1081,135 |
 | Dialog footer (New instance): primary (Next/Create) / secondary (Cancel/Back) | 938,620 / 824,620 |
@@ -81,6 +81,9 @@ Stable landmarks at the default window (client 1184x792 logical at any DPI; `doc
 The centred nav shifts if the window width changes. Feature-specific coordinates are in `features/`.
 
 Two things beyond the labels: text is plain ASCII only (the font atlas has no other glyphs), and controls react on mouse-up for the frame after the click, so `-Wait` before shooting (the default of 400 ms is enough for local UI; network results need 2-10 s).
+
+
+Drag/drop verification: `act -DropFiles a.jar,b.zip` uses the UI's `FERRO_TEST_DROP_FILE` hook because a real cross-process `WM_DROPFILES` cannot be forged; the hook and the real `WM_DROPFILES` handler both call the same `handle_drop_paths` function.
 
 ## Evidence
 

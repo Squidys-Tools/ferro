@@ -19,7 +19,7 @@ Preconditions:
 
 - `launch -Run $r -Demo` (15 instances; "Mod Hoarder" makes the freed-size toast meaningful, "Empty Instance" is the minimal case).
 
-- **Open.** Instances (547,32), double-click the card (155,276); the Overview tab is the default. `-Shot 50-overview`, then `-Click 1067,677 -Shot 51-confirm`. A modal dialog asks for confirmation; find its confirm and cancel buttons in the shot.
+- **Open.** Instances (547,32), double-click the card (155,375); the Overview tab is the default. `-Shot 50-overview`, then `-Click 1067,677 -Shot 51-confirm`. A modal dialog asks for confirmation; find its confirm and cancel buttons in the shot.
 - **Cancel.** Click the dialog's cancel button (or `-Key Escape`). `& $v cli -Run $r list` still shows the instance.
 - **Confirm.** Reopen, click the confirm button, then `-Wait 1500 -Shot 52-deleted`. The toast reads "Deleted instance, freed ..." and the card is gone.
 - **Second view.** `& $v cli -Run $r list *> $ev/52-cli-list.txt` no longer has the id, and `Test-Path data/instances/<id>` is False. `data/instances/.trash` may exist but must not hold the instance once deletion finishes.

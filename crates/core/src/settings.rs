@@ -13,6 +13,8 @@ use crate::instance::{InstanceConfig, LoaderKind, Resolution};
 #[serde(default)]
 pub struct InstanceChanges {
     pub name: Option<String>,
+    /// Group on the Instances page; an empty string clears it.
+    pub group: Option<String>,
     /// A Minecraft version id, `latest` or `snapshot`.
     pub minecraft: Option<String>,
     pub loader: Option<LoaderChoice>,
@@ -46,6 +48,10 @@ pub fn apply_local(mut config: InstanceConfig, changes: &InstanceChanges, total_
             bail!("the instance needs a name");
         }
         config.name = name.to_string();
+    }
+    if let Some(group) = &changes.group {
+        let group = group.trim();
+        config.group = (!group.is_empty()).then(|| group.to_string());
     }
 
     let java = &mut config.java;
@@ -114,6 +120,8 @@ mod tests {
             java: Default::default(),
             window: None,
             modpack: None,
+            group: None,
+            created: 0,
         }
     }
 
@@ -121,6 +129,7 @@ mod tests {
     fn applies_and_validates() {
         let changes = InstanceChanges {
             name: Some("  Renamed ".into()),
+            group: Some("  Playing ".into()),
             memory_max_mb: Some(6144),
             memory_min_mb: Some(1024),
             jvm_args: Some("-XX:+UseZGC   -Dfoo=bar".into()),
@@ -130,12 +139,14 @@ mod tests {
         };
         let c = apply_local(config(), &changes, 16384).unwrap();
         assert_eq!(c.name, "Renamed");
+        assert_eq!(c.group.as_deref(), Some("Playing"));
         assert_eq!((c.java.memory_min_mb, c.java.memory_max_mb), (1024, 6144));
         assert_eq!(c.java.extra_args, ["-XX:+UseZGC", "-Dfoo=bar"]);
         assert_eq!(c.window, Some(Resolution { width: 1280, height: 720 }));
 
-        let reset = apply_local(c, &InstanceChanges { window_width: Some(0), window_height: Some(0), ..Default::default() }, 16384).unwrap();
+        let reset = apply_local(c, &InstanceChanges { group: Some(String::new()), window_width: Some(0), window_height: Some(0), ..Default::default() }, 16384).unwrap();
         assert_eq!(reset.window, None);
+        assert_eq!(reset.group, None);
     }
 
     #[test]

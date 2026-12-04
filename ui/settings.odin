@@ -28,10 +28,12 @@ Instance_Form :: struct {
 	loaded:          bool,
 	saving:          bool,
 	name:            Text_Field,
+	group:           Text_Field,
 	jvm_args:        Text_Field,
 	cur:             Form_Values,
 	orig:            Form_Values,
 	orig_name:       string,
+	orig_group:      string,
 	orig_args:       string,
 	total_memory:    int,
 	loader_versions: [dynamic]string,
@@ -85,10 +87,12 @@ on_instance_settings :: proc(e: json.Object) {
 		window         = {int(jnum(window, "width")), int(jnum(window, "height"))},
 	}
 	f.orig_name = strings.clone(jstr(cfg, "name"), a)
+	f.orig_group = strings.clone(jstr(cfg, "group"), a)
 	f.orig_args = strings.join(args[:], " ", a)
 	f.cur = f.orig
 	f.total_memory = int(jnum(e, "total_memory_mb"))
 	field_set(&f.name, f.orig_name)
+	field_set(&f.group, f.orig_group)
 	field_set(&f.jvm_args, f.orig_args)
 	f.loaded = true
 }
@@ -109,7 +113,7 @@ on_loader_versions :: proc(e: json.Object, request: u64) -> bool {
 
 form_dirty :: proc() -> bool {
 	f := &app.form
-	return f.cur != f.orig || strings.to_string(f.name.text) != f.orig_name || strings.to_string(f.jvm_args.text) != f.orig_args
+	return f.cur != f.orig || strings.to_string(f.name.text) != f.orig_name || strings.to_string(f.group.text) != f.orig_group || strings.to_string(f.jvm_args.text) != f.orig_args
 }
 
 // Steps through `options` with < > buttons; index -1 shows `none_label`.
@@ -162,6 +166,25 @@ tab_settings :: proc(r: Rect, inst: Instance) {
 	muted("Name", r.x, y)
 	text_field(g, fonts, t, &f.name, "Instance name", {r.x, y + label_h, w, 42 * s})
 	y += row
+
+	muted("Group", r.x, y)
+	text_field(g, fonts, t, &f.group, "Ungrouped", {r.x, y + label_h, w, 42 * s})
+	y += label_h + 48 * s
+	gx := r.x
+	for other in app.instances {
+		if other.group == "" || other.group == strings.to_string(f.group.text) {continue}
+		seen := false
+		for earlier in app.instances {
+			if earlier.id == other.id {break}
+			if earlier.group == other.group {seen = true; break}
+		}
+		if seen {continue}
+		gw := text_width(&fonts.body, other.group) + 26 * s
+		if gx + gw > r.x + w {break}
+		if button(g, fonts, t, fit_text(&fonts.body, other.group, 120 * s), {gx, y, gw, 30 * s}, .Ghost) {field_set(&f.group, other.group)}
+		gx += gw + 8 * s
+	}
+	y += 44 * s
 
 	muted("Minecraft version", r.x, y)
 	mc_index := -1
@@ -246,6 +269,7 @@ tab_settings :: proc(r: Rect, inst: Instance) {
 	if button(g, fonts, t, "Revert", {r.x + 160 * s, y, 120 * s, 46 * s}) && dirty {
 		f.cur = f.orig
 		field_set(&f.name, f.orig_name)
+		field_set(&f.group, f.orig_group)
 		field_set(&f.jvm_args, f.orig_args)
 	}
 	muted("Unsaved changes" if dirty else "Changes apply the next time you play.", r.x + 300 * s, y + (46 * s - fonts.body.height) / 2)
@@ -261,6 +285,7 @@ save_form :: proc(instance: string) {
 	}
 	Changes :: struct {
 		name:          string,
+		group:         string,
 		minecraft:     string,
 		loader:        Loader_Choice,
 		memory_min_mb: int,
@@ -274,6 +299,7 @@ save_form :: proc(instance: string) {
 	version: Maybe(string) = f.cur.loader_version if f.cur.loader_version != "" else nil
 	changes := Changes {
 		name          = strings.to_string(f.name.text),
+		group         = strings.to_string(f.group.text),
 		minecraft     = f.cur.minecraft,
 		loader        = {kinds[f.cur.loader_index], version},
 		memory_min_mb = f.cur.memory_min,

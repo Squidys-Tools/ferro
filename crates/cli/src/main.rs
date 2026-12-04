@@ -127,6 +127,9 @@ enum Cmd {
         instance: String,
         #[arg(long)]
         name: Option<String>,
+        /// Group shown on the Instances page; "" clears it.
+        #[arg(long)]
+        group: Option<String>,
         /// Minecraft version (`latest` works too).
         #[arg(long)]
         mc: Option<String>,
@@ -402,7 +405,7 @@ async fn main() -> Result<()> {
             let freed = core.delete_instance(&instance).await?;
             println!("deleted `{instance}`; freed {} from the store", human(freed.bytes));
         }
-        Cmd::Settings { instance, name, mc, loader, loader_version, memory_max, memory_min, java, jvm_args, window } => {
+        Cmd::Settings { instance, name, group, mc, loader, loader_version, memory_max, memory_min, java, jvm_args, window } => {
             let (window_width, window_height) = match window.as_deref() {
                 None => (None, None),
                 Some("default") => (Some(0), Some(0)),
@@ -420,6 +423,7 @@ async fn main() -> Result<()> {
             };
             let changes = ferro_core::settings::InstanceChanges {
                 name,
+                group,
                 minecraft: mc,
                 loader,
                 memory_min_mb: memory_min,
