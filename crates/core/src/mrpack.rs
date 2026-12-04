@@ -384,17 +384,22 @@ fn restore_entry(base: &Path, backup_root: &Path, path: &str, existed: bool) -> 
     let backup = backup_root.join(&rel);
     if existed {
         if backup.exists() {
-            // Rename replaces an existing file in one step, so the target is never briefly missing.
-            if target.is_dir() {
-                remove_if_exists(&target)?;
+            // Rename replaces an existing file in one step, so the target is never briefly missing. Never copy over
+            // the target: that is not atomic and would write through a store hard link. On failure the backup stays.
+            match std::fs::symlink_metadata(&target) {
+                Ok(m) if m.is_dir() => remove_if_exists(&target)?,
+                Ok(m) if m.permissions().readonly() => {
+                    let mut perms = m.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    std::fs::set_permissions(&target, perms)?;
+                }
+                _ => {}
             }
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            if std::fs::rename(&backup, &target).is_err() {
-                std::fs::copy(&backup, &target)?;
-                let _ = std::fs::remove_file(&backup);
-            }
+            std::fs::rename(&backup, &target).with_context(|| format!("restoring `{path}`"))?;
         } else if !target.exists() {
             bail!("original `{path}` is missing from both the instance and the backup");
         }
@@ -1164,6 +1169,33 @@ mod tests {
             dir: root.join("instance"),
             config,
         }
+    }
+
+    #[test]
+    fn restore_replaces_a_read_only_target_without_writing_through_its_hard_link() {
+        let root = std::env::temp_dir().join(format!("ferro-mrpack-restore-{}", uuid::Uuid::new_v4().simple()));
+        let base = root.join("instance");
+        let backup = root.join("backup");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("instance.toml"), "original").unwrap();
+        let store = root.join("store-object");
+        std::fs::write(&store, "replacement").unwrap();
+        std::fs::hard_link(&store, base.join("instance.toml")).unwrap();
+        let mut perms = std::fs::metadata(&store).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&store, perms).unwrap();
+
+        restore_entry(&base, &backup, "instance.toml", true).unwrap();
+
+        assert_eq!(std::fs::read_to_string(base.join("instance.toml")).unwrap(), "original");
+        assert_eq!(std::fs::read_to_string(&store).unwrap(), "replacement");
+        assert!(!backup.join("instance.toml").exists());
+        let mut perms = std::fs::metadata(&store).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(&store, perms);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

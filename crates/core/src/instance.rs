@@ -206,9 +206,19 @@ impl Instance {
     pub fn save(&self) -> Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         // Replace by rename so a crash mid-write never leaves an unreadable `instance.toml` that hides the instance.
-        let tmp = self.dir.join("instance.toml.tmp");
-        std::fs::write(&tmp, toml::to_string_pretty(&self.config)?)?;
-        std::fs::rename(&tmp, self.dir.join(CONFIG_FILE))?;
+        // Each save gets its own temp file so two writers can't publish each other's half-written file.
+        let tmp = self.dir.join(format!("instance.toml.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let text = toml::to_string_pretty(&self.config)?;
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))
+            .and_then(|_| std::fs::rename(&tmp, self.dir.join(CONFIG_FILE)));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written?;
         Ok(())
     }
 
