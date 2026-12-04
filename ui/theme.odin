@@ -102,6 +102,7 @@ Slot :: enum {
 	Slider_Knob,
 	Scrollbar,
 	Icon,
+	Skin,
 }
 
 SLOT_NAMES := [Slot]string {
@@ -146,6 +147,7 @@ SLOT_NAMES := [Slot]string {
 	.Slider_Knob             = "slider.knob",
 	.Scrollbar               = "scrollbar",
 	.Icon                    = "icon",
+	.Skin                    = "skin",
 }
 
 EFFECT_NAMES := [Effect]string {
@@ -334,6 +336,7 @@ default_slots :: proc(c: Theme_Colors, radius: f32) -> (s: [Slot]Style) {
 	s[.Slider_Knob] = box(c.text, none, 0, 99, c.text)
 	s[.Scrollbar] = box(c.border, none, 0, 2, c.text)
 	s[.Icon] = box(none, none, 0, radius, c.text)
+	s[.Skin] = box(mix(c.canvas, WHITE, 0.08), c.border, 1, radius, c.text)
 	return
 }
 

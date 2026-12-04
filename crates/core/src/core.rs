@@ -17,6 +17,7 @@ use crate::local_content::{self, LocalInstall};
 use crate::logs;
 use crate::saves;
 use crate::servers;
+use crate::skins::{self, SkinEntry, SkinLibrary, SkinModel};
 use crate::modrinth::{Modrinth, SearchFilter, SearchResults, Version};
 use crate::mrpack;
 use crate::paths::Paths;
@@ -94,6 +95,8 @@ pub struct Core {
     content_lock: tokio::sync::Mutex<()>,
     /// Serialises edits to `servers.dat` files.
     servers_lock: tokio::sync::Mutex<()>,
+    /// Serialises edits to the skin library index.
+    skins_lock: tokio::sync::Mutex<()>,
     /// Anything that downloads into the shared store or game files holds this for reading; cleanup holds it for
     /// writing, so it never deletes a file that's downloaded but not linked or recorded in a plan yet.
     storage_lock: tokio::sync::RwLock<()>,
@@ -117,6 +120,7 @@ impl Core {
             accounts_lock: Default::default(),
             content_lock: Default::default(),
             servers_lock: Default::default(),
+            skins_lock: Default::default(),
             storage_lock: Default::default(),
             demo,
         })
@@ -251,6 +255,44 @@ impl Core {
 
     pub async fn remove_account(&self, uuid: &str) -> Result<()> {
         self.update_accounts(|s| s.remove(uuid)).await
+    }
+
+    pub fn skin_library(&self) -> Result<SkinLibrary> {
+        skins::load(&self.paths)
+    }
+
+    async fn update_skins<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _guard = self.skins_lock.lock().await;
+        f()
+    }
+
+    pub async fn import_skin(&self, path: &std::path::Path) -> Result<(SkinLibrary, SkinEntry)> {
+        self.update_skins(|| skins::import(&self.paths, path)).await
+    }
+
+    pub async fn rename_skin(&self, skin: &str, name: &str) -> Result<(SkinLibrary, SkinEntry)> {
+        self.update_skins(|| skins::rename(&self.paths, skin, name)).await
+    }
+
+    pub async fn set_skin_model(&self, skin: &str, model: SkinModel) -> Result<(SkinLibrary, SkinEntry)> {
+        self.update_skins(|| skins::set_model(&self.paths, skin, model)).await
+    }
+
+    pub async fn select_skin(&self, account: &str, skin: &str) -> Result<(SkinLibrary, SkinEntry)> {
+        let store = self.accounts()?;
+        if !store.accounts.iter().any(|a| a.uuid == account) {
+            anyhow::bail!("no account with id {account}");
+        }
+        self.update_skins(|| skins::select(&self.paths, account, skin)).await
+    }
+
+    pub async fn delete_skin(&self, skin: &str) -> Result<(SkinLibrary, SkinEntry)> {
+        self.update_skins(|| skins::delete(&self.paths, skin)).await
+    }
+
+    pub async fn skin_preview(&self, skin: &str) -> Result<(u32, u32, Vec<u8>)> {
+        let _guard = self.skins_lock.lock().await;
+        skins::preview(&self.paths, skin)
     }
 
     /// Records a session: `seconds` = None when the game starts, Some(played) when it exits.

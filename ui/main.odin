@@ -67,6 +67,10 @@ App :: struct {
 	duplicate_worlds: bool,
 	// settings page
 	offline_name:    Text_Field,
+	skins:           Skins_View,
+	skin_art:        Skin_Art,
+	skin_name:       Text_Field,
+	skin_account:    string,
 	device_code:     string,
 	device_uri:      string,
 	on_launch:       On_Launch,
@@ -268,6 +272,7 @@ enter_game_mode :: proc() {
 	gfx_shutdown(&app.gfx)
 	icons_reset()
 	thumbs_reset()
+	skin_art_reset()
 	images_reset()
 	tray_icon(true)
 	free_all(context.temp_allocator)
@@ -412,6 +417,7 @@ wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lp
 		rebake_fonts()
 		icons_reset()
 		thumbs_reset()
+		skin_art_reset()
 		app.dirty = true
 		return 0
 	case win.WM_SYSKEYDOWN:
@@ -478,6 +484,7 @@ main :: proc() {
 	rebake_fonts()
 	icons_reset()
 	thumbs_reset()
+	skin_art_reset()
 	apply_title_bar()
 
 	if err, ok := core_open(&app.core); ok {

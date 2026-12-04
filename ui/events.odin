@@ -65,6 +65,8 @@ Dialog_Kind :: enum {
 	Delete_Server, // confirm removing `title` from servers.dat
 	Restore_Backup, // choose how to restore backup `title` of world `project_id`
 	Delete_Backup, // confirm moving backup `title` of world `project_id` to the Recycle Bin
+	Rename_Skin, // rename the skin whose id is `project_id`
+	Delete_Skin, // confirm deleting the skin whose id is `project_id`
 }
 
 Dialog :: struct {
@@ -326,6 +328,10 @@ handle_event :: proc(e: json.Object) {
 		on_saves(e, request)
 	case "servers":
 		on_servers(e, request)
+	case "skins":
+		on_skins(e, request)
+	case "skin_preview":
+		on_skin_preview(e)
 	case "thumbnail":
 		on_thumbnail(e)
 	case "world_backed_up":

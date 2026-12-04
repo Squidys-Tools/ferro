@@ -21,6 +21,7 @@ pub mod rules;
 pub mod saves;
 pub mod servers;
 pub mod settings;
+pub mod skins;
 mod win;
 
 pub use crate::core::Core;

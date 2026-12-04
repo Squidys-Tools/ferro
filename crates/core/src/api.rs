@@ -24,6 +24,7 @@ use crate::launch::Timings;
 use crate::logs::{LogChunk, LogSource};
 use crate::saves::{Kind as SaveKind, RestoreMode, Screenshot, World};
 use crate::servers::ServerStatus;
+use crate::skins::{SkinEntry, SkinLibrary, SkinModel};
 use crate::meta::LoaderVersion;
 use crate::modrinth::SearchHit;
 
@@ -57,6 +58,31 @@ pub enum Command {
     },
     RemoveAccount {
         account: String,
+    },
+    /// Local skin library (`<root>/skins`).
+    ListSkins,
+    ImportSkin {
+        path: PathBuf,
+    },
+    RenameSkin {
+        skin: String,
+        name: String,
+    },
+    DeleteSkin {
+        skin: String,
+    },
+    SetSkinModel {
+        skin: String,
+        model: SkinModel,
+    },
+    /// Marks one skin as selected for one account (account uuid).
+    SelectSkin {
+        account: String,
+        skin: String,
+    },
+    /// Front+back previews; each arrives as its own `skin_preview` event.
+    GetSkinPreviews {
+        ids: Vec<String>,
     },
     Launch {
         instance: String,
@@ -335,6 +361,21 @@ impl From<&Account> for AccountSummary {
 }
 
 #[derive(Debug, Serialize)]
+pub struct SkinSummary {
+    pub id: String,
+    pub name: String,
+    pub model: SkinModel,
+    pub legacy: bool,
+    pub imported_at: u64,
+}
+
+impl From<&SkinEntry> for SkinSummary {
+    fn from(s: &SkinEntry) -> Self {
+        Self { id: s.id.clone(), name: s.name.clone(), model: s.model, legacy: s.legacy, imported_at: s.imported_at }
+    }
+}
+
+#[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     Instances { request: u64, instances: Vec<InstanceSummary> },
@@ -344,6 +385,10 @@ pub enum Event {
     Accounts { request: u64, accounts: Vec<AccountSummary>, default: Option<String> },
     DeviceCode { request: u64, user_code: String, verification_uri: String, message: String },
     AccountAdded { request: u64, account: AccountSummary },
+    /// `selected` maps account uuid to skin id. `message` is a short user-visible result for library edits.
+    Skins { request: u64, skins: Vec<SkinSummary>, selected: std::collections::HashMap<String, String>, #[serde(skip_serializing_if = "Option::is_none")] message: Option<String> },
+    /// `rgba` is base64 of `width` x `height` RGBA8 pixels; empty when the skin couldn't be read.
+    SkinPreview { request: u64, skin: String, width: u32, height: u32, rgba: String },
     Ok { request: u64 },
     Progress { request: u64, stage: String, done: u64, total: u64 },
     Launched { request: u64, pid: u32, timings: Timings },
@@ -503,6 +548,39 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
         Command::RemoveAccount { account } => {
             core.remove_account(&account).await?;
             sink.emit(Event::Ok { request });
+        }
+        Command::ListSkins => {
+            emit_skins(sink, request, core.skin_library()?, None);
+        }
+        Command::ImportSkin { path } => {
+            let (library, entry) = core.import_skin(&path).await?;
+            emit_skins(sink, request, library, Some(format!("Imported {}", entry.name)));
+        }
+        Command::RenameSkin { skin, name } => {
+            let (library, entry) = core.rename_skin(&skin, &name).await?;
+            emit_skins(sink, request, library, Some(format!("Renamed to {}", entry.name)));
+        }
+        Command::DeleteSkin { skin } => {
+            let (library, entry) = core.delete_skin(&skin).await?;
+            emit_skins(sink, request, library, Some(format!("Deleted {}", entry.name)));
+        }
+        Command::SetSkinModel { skin, model } => {
+            let (library, entry) = core.set_skin_model(&skin, model).await?;
+            emit_skins(sink, request, library, Some(format!("{} uses {} arms", entry.name, entry.model.as_str())));
+        }
+        Command::SelectSkin { account, skin } => {
+            let (library, entry) = core.select_skin(&account, &skin).await?;
+            emit_skins(sink, request, library, Some(format!("Selected {}", entry.name)));
+        }
+        Command::GetSkinPreviews { ids } => {
+            use base64::Engine;
+            for skin in ids {
+                let preview = core.skin_preview(&skin).await.ok();
+                let (width, height, rgba) = preview
+                    .map(|(w, h, p)| (w, h, base64::engine::general_purpose::STANDARD.encode(p)))
+                    .unwrap_or((32, 32, String::new()));
+                sink.emit(Event::SkinPreview { request, skin, width, height, rgba });
+            }
         }
         Command::Launch { instance, account, server, verify } => {
             let progress = throttled_progress(sink.clone(), request);
@@ -763,6 +841,11 @@ async fn emit_saves(sink: &Sink, core: &Arc<Core>, request: u64, instance: Strin
     let (worlds, screenshots) = tokio::task::spawn_blocking(move || c.saves(&i)).await??;
     sink.emit(Event::Saves { request, instance, worlds, screenshots });
     Ok(())
+}
+
+fn emit_skins(sink: &Sink, request: u64, library: SkinLibrary, message: Option<String>) {
+    let skins = library.skins.iter().map(SkinSummary::from).collect();
+    sink.emit(Event::Skins { request, skins, selected: library.selected, message });
 }
 
 fn emit_content(sink: &Sink, request: u64, instance: String, manifest: &ContentManifest) {

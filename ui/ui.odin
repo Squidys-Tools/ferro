@@ -327,13 +327,13 @@ field_box :: proc(g: ^Gfx, t: ^Theme, r: Rect, focused := false) {
 }
 
 // Row of mutually exclusive options; returns the selected index (or `selected` when nothing was clicked).
-segmented :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, options: []string, selected: int, r: Rect) -> int {
+segmented :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, options: []string, selected: int, r: Rect, key := "") -> int {
 	draw_slot(g, .Segmented, r)
 	w := r.w / f32(len(options))
 	result := selected
 	for opt, i in options {
 		cell := Rect{r.x + f32(i) * w, r.y, w, r.h}
-		clicked, hovered, _ := interact(id(concat({"segment:", opt})), cell)
+		clicked, hovered, _ := interact(id(concat({"segment:", key, opt})), cell)
 		if clicked {result = i}
 		color := slot_text(.Segmented)
 		if i == selected {

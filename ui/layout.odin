@@ -183,6 +183,7 @@ frame :: proc(sync_interval: u32 = 1) {
 
 	icons_flush()
 	thumbs_flush()
+	skin_art_flush()
 	gfx_frame(g, c.canvas, sync_interval)
 	ui_end_frame()
 	if ui.clicked {app.dirty = true}
@@ -504,7 +505,8 @@ draw_dialog :: proc(W, H: f32) {
 	switch app.dialog.kind {
 	case .None:
 	case .Versions: w, h = min(W - 80 * s, 640 * s), min(H - 80 * s, 520 * s)
-	case .Delete, .Delete_Save, .Delete_Server, .Delete_Backup: w, h = min(W - 80 * s, 560 * s), 220 * s
+	case .Delete, .Delete_Save, .Delete_Server, .Delete_Backup, .Delete_Skin: w, h = min(W - 80 * s, 560 * s), 220 * s
+	case .Rename_Skin: w, h = min(W - 80 * s, 560 * s), 240 * s
 	case .Server: w, h = min(W - 80 * s, 560 * s), 390 * s
 	case .Duplicate: w, h = min(W - 80 * s, 560 * s), 252 * s
 	case .Restore_Backup: w, h = min(W - 80 * s, 620 * s), 260 * s
@@ -522,6 +524,10 @@ draw_dialog :: proc(W, H: f32) {
 	case .None:
 	case .New_Instance:
 		dialog_new_instance(panel)
+	case .Rename_Skin:
+		dialog_rename_skin(inner)
+	case .Delete_Skin:
+		dialog_delete_skin(inner)
 	case .Server:
 		dialog_server(inner)
 	case .Delete_Server:

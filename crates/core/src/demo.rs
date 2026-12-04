@@ -28,6 +28,7 @@ use crate::meta::{Latest, LoaderVersion, Manifest, ManifestEntry, read_json, wri
 use crate::modrinth::{Dependency, DependencyType, Hashes, SearchHit, SearchResults, Version, VersionFile};
 use crate::paths::Paths;
 use crate::servers::{self, Server, ServerAddress};
+use crate::skins::{self, SkinModel};
 
 /// Present in every generated root; `generate` refuses to replace a folder without it.
 pub const MARKER: &str = ".ferro-demo";
@@ -392,6 +393,7 @@ pub fn generate(root: &Path, force: bool) -> Result<Summary> {
     store.save(&paths)?;
 
     let instances = generate_instances(&paths, &cat)?;
+    generate_skins(&paths, &store.accounts)?;
     generate_themes(&paths)?;
     Ok(Summary { root, instances, projects: cat.projects.len(), accounts: names.len() })
 }
@@ -1044,6 +1046,124 @@ fn crash_report(instance: &Instance, kind: &str) -> Vec<String> {
         format!("\tMemory: 512 MB / {} MB up to {} MB", instance.config.java.memory_max_mb / 2, instance.config.java.memory_max_mb),
     ]);
     out
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------
+// Skin library demo data
+
+fn rgba(c: [u8; 3], a: u8) -> image::Rgba<u8> {
+    image::Rgba([c[0], c[1], c[2], a])
+}
+
+fn shade(c: [u8; 3], k: f32) -> [u8; 3] {
+    std::array::from_fn(|i| (c[i] as f32 * k).clamp(0.0, 255.0) as u8)
+}
+
+fn fill_rect(img: &mut image::RgbaImage, x: u32, y: u32, w: u32, h: u32, color: [u8; 3]) {
+    for yy in y..(y + h).min(img.height()) {
+        for xx in x..(x + w).min(img.width()) {
+            img.put_pixel(xx, yy, rgba(color, 255));
+        }
+    }
+}
+
+/// Paints every face of one unwrapped skin box; the UV layout matches the game's head/body/limb boxes.
+fn paint_box(img: &mut image::RgbaImage, x: u32, y: u32, w: u32, d: u32, h: u32, color: [u8; 3]) {
+    fill_rect(img, x + d, y, w, d, shade(color, 1.08));
+    fill_rect(img, x + d + w, y, w, d, shade(color, 0.72));
+    fill_rect(img, x, y + d, d, h, shade(color, 0.86));
+    fill_rect(img, x + d, y + d, w, h, color);
+    fill_rect(img, x + d + w, y + d, d, h, shade(color, 0.78));
+    fill_rect(img, x + 2 * d + w, y + d, w, h, shade(color, 0.66));
+}
+
+fn stripes(img: &mut image::RgbaImage, x: u32, y: u32, w: u32, h: u32, color: [u8; 3], pattern: u64) {
+    for yy in 0..h {
+        for xx in 0..w {
+            let on = match pattern {
+                0 => (yy / 2) % 3 == 1,
+                1 => (xx + yy) % 6 < 2,
+                _ => (xx / 2 + yy / 2) % 2 == 0,
+            };
+            if on {
+                img.put_pixel(x + xx, y + yy, rgba(color, 255));
+            }
+        }
+    }
+}
+
+/// A small but valid skin sheet with distinct colours, face details and second-layer accents.
+fn demo_skin_png(seed: u64, model: SkinModel, legacy: bool) -> image::RgbaImage {
+    let mut img = image::RgbaImage::new(64, if legacy { 32 } else { 64 });
+    let hue = (seed % 360) as f32;
+    let skin = hsv((hue + 25.0) % 360.0, 0.36, 0.88);
+    let shirt = hsv(hue, 0.62, 0.68);
+    let accent = hsv((hue + 150.0) % 360.0, 0.70, 0.92);
+    let pants = hsv((hue + 215.0) % 360.0, 0.55, 0.36);
+    let dark = shade(pants, 0.42);
+    let arms = if model == SkinModel::Slim { 3 } else { 4 };
+
+    paint_box(&mut img, 0, 0, 8, 8, 8, skin);
+    paint_box(&mut img, 16, 16, 8, 4, 12, shirt);
+    paint_box(&mut img, 40, 16, arms, 4, 12, shirt);
+    paint_box(&mut img, 0, 16, 4, 4, 12, pants);
+    stripes(&mut img, 20, 20, 8, 12, accent, (seed >> 5) % 3);
+    stripes(&mut img, 32, 20, 8, 12, accent, (seed >> 5) % 3);
+
+    // Face, buttons and shoes make the flat front/back previews easy to tell apart.
+    for x in [10, 13] {
+        fill_rect(&mut img, x, 12, 1, 1, [24, 32, 42]);
+    }
+    fill_rect(&mut img, 11, 14, 2, 1, shade(skin, 0.65));
+    for y in [22, 26, 30] {
+        fill_rect(&mut img, 23, y, 2, 1, dark);
+    }
+    fill_rect(&mut img, 4, 29, 4, 3, dark);
+    fill_rect(&mut img, 44, 29, arms, 3, skin);
+
+    if !legacy {
+        paint_box(&mut img, 32, 48, arms, 4, 12, shirt);
+        paint_box(&mut img, 16, 48, 4, 4, 12, pants);
+        fill_rect(&mut img, 20, 61, 4, 3, dark);
+        fill_rect(&mut img, 36, 61, arms, 3, skin);
+    }
+
+    // Second-layer accents: a hat band, collar/hem, cuffs and trouser cuffs. Everything else in those layers
+    // stays transparent, so the preview exercises alpha compositing rather than a flat repaint.
+    fill_rect(&mut img, 40, 8, 8, 2, accent);
+    fill_rect(&mut img, 56, 8, 8, 2, accent);
+    fill_rect(&mut img, 20, 36, 8, 2, accent);
+    fill_rect(&mut img, 32, 36, 8, 2, accent);
+    fill_rect(&mut img, 20, 46, 8, 2, shade(accent, 0.72));
+    fill_rect(&mut img, 32, 46, 8, 2, shade(accent, 0.72));
+    if !legacy {
+        fill_rect(&mut img, 44, 45, arms, 2, accent);
+        fill_rect(&mut img, 52, 61, arms, 2, accent);
+        fill_rect(&mut img, 4, 45, 4, 2, shade(accent, 0.8));
+        fill_rect(&mut img, 4, 61, 4, 2, shade(accent, 0.8));
+    }
+    img
+}
+
+fn generate_skins(paths: &Paths, accounts: &[auth::Account]) -> Result<()> {
+    let specs = [
+        ("demo-citrus", "Citrus Explorer", SkinModel::Classic, false, 24),
+        ("demo-nebula", "Nebula Slim", SkinModel::Slim, false, 205),
+        ("demo-legacy", "Legacy Miner", SkinModel::Classic, true, 318),
+        ("demo-forest", "Forest Builder", SkinModel::Classic, false, 128),
+    ];
+    for (id, name, model, legacy, hue) in specs {
+        let img = demo_skin_png(hue, model, legacy);
+        skins::add_image(paths, name, &img, Some(model), Some(id.to_string()))?;
+    }
+    if let Some(account) = accounts.first() {
+        skins::select(paths, &account.uuid, "demo-citrus")?;
+    }
+    if let Some(account) = accounts.get(1) {
+        skins::select(paths, &account.uuid, "demo-nebula")?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------------------------
