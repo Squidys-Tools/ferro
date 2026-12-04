@@ -320,6 +320,12 @@ handle_event :: proc(e: json.Object) {
 		app.search_loading = false
 	case "instance_settings":
 		on_instance_settings(e)
+	case "java_info":
+		on_java_info(e, request)
+	case "java_install_info":
+		on_java_install(e)
+	case "java_requirement":
+		on_java_requirement(e, request)
 	case "logs":
 		on_logs(e)
 	case "log_chunk":
@@ -483,6 +489,8 @@ handle_event :: proc(e: json.Object) {
 		if request == app.saves.restore {app.saves.restore = 0; replace(&app.saves.restoring, "")}
 		if request == app.launch.request {app.launch.request = 0}
 		if request == app.op.request {app.op.request = 0}
+		if request == app.java_request {app.java_request = 0}
+		if request == app.form.java_req {app.form.java_req = 0}
 		if request == app.search_req {app.search_loading = false}
 		if request == app.dialog.request {app.dialog.loading = false}
 		if request == app.form.request {app.form.saving = false}

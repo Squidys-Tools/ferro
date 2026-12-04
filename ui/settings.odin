@@ -39,6 +39,8 @@ Instance_Form :: struct {
 	loader_versions: [dynamic]string,
 	versions_key:    string, // "<minecraft>|<loader>" the list above belongs to
 	versions_req:    u64,
+	java_req:        u64,
+	java_required_major: int, // major version Minecraft asks for; 0 while unknown
 	store:           Store, // strings in cur/orig and loader_versions
 }
 
@@ -49,6 +51,12 @@ form_request :: proc(instance: string) {
 	f.saving = false
 	scroll_reset("instance-settings")
 	f.request = send(struct {op, instance: string} {"get_instance", instance})
+}
+
+request_java_requirement :: proc() {
+	f := &app.form
+	f.java_required_major = 0
+	f.java_req = send(struct {op, minecraft: string} {"get_java_requirement", f.cur.minecraft})
 }
 
 field_set :: proc(field: ^Text_Field, text: string) {
@@ -64,6 +72,7 @@ on_instance_settings :: proc(e: json.Object) {
 	if f.saving {
 		set_status("Settings saved. They apply the next time you play.")
 		send(struct {op: string} {"list_instances"})
+		request_java_info(force = true)
 	}
 	f.saving = false
 	a := store_reset(&f.store)
@@ -90,6 +99,7 @@ on_instance_settings :: proc(e: json.Object) {
 	f.orig_group = strings.clone(jstr(cfg, "group"), a)
 	f.orig_args = strings.join(args[:], " ", a)
 	f.cur = f.orig
+	request_java_requirement()
 	f.total_memory = int(jnum(e, "total_memory_mb"))
 	field_set(&f.name, f.orig_name)
 	field_set(&f.group, f.orig_group)
@@ -147,6 +157,8 @@ tab_settings :: proc(r: Rect, inst: Instance) {
 	label_h := 26 * s
 	row := 92 * s
 
+	request_java_info()
+
 	// Loader versions follow the chosen Minecraft version and loader.
 	loader_ids := [?]string{"", "fabric", "quilt"}
 	if f.cur.loader_index != 0 {
@@ -194,8 +206,9 @@ tab_settings :: proc(r: Rect, inst: Instance) {
 	next := stepper("minecraft", f.cur.minecraft, mc_index, len(app.versions), {r.x, y + label_h, w, 42 * s})
 	if next != mc_index && next >= 0 && next < len(app.versions) {
 		f.cur.minecraft = strings.clone(app.versions[next], a)
-		// The loader version is picked again for the new Minecraft version.
+		// The loader version and Java requirement are picked again for the new Minecraft version.
 		f.cur.loader_version = ""
+		request_java_requirement()
 	}
 	y += row
 
@@ -233,19 +246,33 @@ tab_settings :: proc(r: Rect, inst: Instance) {
 	y += 30 * s
 
 	muted("Java", r.x, y)
-	java := f.cur.java_path if f.cur.java_path != "" else "Bundled Mojang runtime (recommended)"
-	jr := Rect{r.x, y + label_h, w - 260 * s, 42 * s}
+	java := java_choice_label(f.cur.java_path)
+	jr := Rect{r.x, y + label_h, w, 42 * s}
 	field_box(g, t, jr)
-	draw_text(g, &fonts.body, fit_text(&fonts.body, java, jr.w - 24 * s), jr.x + t.spacing * s, jr.y + (jr.h - fonts.body.height) / 2, c.text)
-	if button(g, fonts, t, "Choose...", {jr.x + jr.w + 12 * s, jr.y, 120 * s, 42 * s}) {
-		if path, picked := file_dialog(save = false, filter = "Java (javaw.exe, java.exe)\x00javaw.exe;java.exe\x00", ext = "exe"); picked {
-			f.cur.java_path = strings.clone(path, a)
+	draw_text(g, &fonts.body, fit_text(&fonts.body, java, jr.w - 58 * s), jr.x + t.spacing * s, jr.y + (jr.h - fonts.body.height) / 2, c.text)
+	glyph(g, .Chevron_Down, jr.x + jr.w - 28 * s, jr.y + jr.h / 2, c.text_muted)
+	clicked, hovered, _ := interact(id("java-picker"), jr)
+	if hovered {outline(g, inset(jr, -s), {}, c.border, 8 * s, s)}
+	if clicked {
+		app.menu = .Java
+		app.menu_anchor = jr
+	}
+	y += 52 * s
+	if f.cur.java_path != "" {
+		major := java_major_for(f.cur.java_path)
+		warning := ""
+		if major == 0 {
+			warning = "Ferro couldn't read this Java's version; check that the path is a working javaw.exe or java.exe."
+		} else if f.java_required_major != 0 && major != f.java_required_major {
+			warning = fmt.tprintf("Minecraft %s asks for Java %d, but this is Java %d. It may not start.", f.cur.minecraft, f.java_required_major, major)
+		}
+		if warning != "" {
+			glyph(g, .Warning, r.x + 8 * s, y + fonts.body.height / 2, c.warning)
+			draw_text(g, &fonts.body, fit_text(&fonts.body, warning, w - 24 * s), r.x + 22 * s, y, c.warning)
+			y += fonts.body.height + 10 * s
 		}
 	}
-	if button(g, fonts, t, "Bundled", {jr.x + jr.w + 140 * s, jr.y, 120 * s, 42 * s}) {
-		f.cur.java_path = ""
-	}
-	y += row
+	y += 40 * s
 
 	muted("Extra JVM arguments", r.x, y)
 	text_field(g, fonts, t, &f.jvm_args, "e.g. -XX:+UseZGC", {r.x, y + label_h, w, 42 * s})
@@ -268,6 +295,7 @@ tab_settings :: proc(r: Rect, inst: Instance) {
 	}
 	if button(g, fonts, t, "Revert", {r.x + 160 * s, y, 120 * s, 46 * s}) && dirty {
 		f.cur = f.orig
+		request_java_requirement()
 		field_set(&f.name, f.orig_name)
 		field_set(&f.group, f.orig_group)
 		field_set(&f.jvm_args, f.orig_args)

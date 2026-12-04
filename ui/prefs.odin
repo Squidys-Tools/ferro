@@ -9,6 +9,7 @@ Section :: enum {
 	General,
 	Appearance,
 	Storage,
+	Java,
 	Accounts,
 	Skins,
 }
@@ -17,6 +18,7 @@ SECTION_NAMES := [Section]string {
 	.General    = "General",
 	.Appearance = "Appearance",
 	.Storage    = "Storage",
+	.Java       = "Java",
 	.Accounts   = "Accounts",
 	.Skins      = "Skins",
 }
@@ -25,6 +27,7 @@ SECTION_ICONS := [Section]Icon {
 	.General    = .Settings,
 	.Appearance = .Palette,
 	.Storage    = .Storage,
+	.Java       = .Java,
 	.Accounts   = .People,
 	.Skins      = .Person,
 }
@@ -57,7 +60,7 @@ page_settings :: proc(r: Rect) {
 		}
 		y^ += 16 * s
 	}
-	group("LAUNCHER", {.General, .Appearance, .Storage}, r.x, &y, list_w - 24 * s)
+	group("LAUNCHER", {.General, .Appearance, .Storage, .Java}, r.x, &y, list_w - 24 * s)
 	group("ACCOUNT", {.Accounts, .Skins}, r.x, &y, list_w - 24 * s)
 	info_y := r.y + r.h - 2 * (fonts.body.height + 4 * s)
 	muted(concat({"ferro ", FERRO_VERSION}), r.x + 12 * s, info_y)
@@ -137,6 +140,8 @@ page_settings :: proc(r: Rect) {
 		ctl = setting_row({body.x, ry, w, row_h}, "Launcher folder", app.root_dir, 160 * s, Icon.Folder)
 		if button(g, fonts, t, "Open folder", ctl) {open_path(app.root_dir)}
 		next(&ry, row_h)
+	case .Java:
+		ry = settings_java(body, ry, w)
 	case .Accounts:
 		for a in app.accounts {
 			is_default := a.uuid == app.default_account

@@ -23,8 +23,9 @@ use crate::content::{self, ContentEntry, ContentKind, ContentManifest, Update, l
 use crate::core::{Config, OnLaunch};
 use crate::download::ProgressFn;
 use crate::instance::{self, Instance, InstanceConfig, JavaSettings, Loader, LoaderKind, ModpackInfo, Resolution};
-use crate::launch::{Launched, Timings};
-use crate::meta::{Latest, LoaderVersion, Manifest, ManifestEntry, read_json, write_json};
+use crate::java_manage::DetectionInput;
+use crate::launch::{FileCheck, LaunchPlan, Launched, Timings};
+use crate::meta::{JavaVersion, Latest, LoaderVersion, Manifest, ManifestEntry, read_json, write_json};
 use crate::modrinth::{Dependency, DependencyType, Hashes, SearchHit, SearchResults, Version, VersionFile};
 use crate::paths::Paths;
 use crate::servers::{self, Server, ServerAddress};
@@ -350,6 +351,159 @@ pub async fn launch(cat: &Catalog, instance: &Instance, server: Option<&ServerAd
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Demo Java runtimes and system installations
+
+fn runtime_spec(component: &str) -> Option<(&'static str, u32, &'static str)> {
+    match component {
+        "java-runtime-epsilon" => Some(("25.0.1", 25, "Microsoft")),
+        "java-runtime-delta" => Some(("21.0.8", 21, "Microsoft")),
+        "java-runtime-gamma" => Some(("17.0.16", 17, "Microsoft")),
+        "java-runtime-beta" => Some(("17.0.3", 17, "Microsoft")),
+        "java-runtime-alpha" => Some(("16.0.2", 16, "Microsoft")),
+        "jre-legacy" => Some(("1.8.0_202", 8, "Oracle Corporation")),
+        _ => None,
+    }
+}
+
+fn release_parts(id: &str) -> Option<(u32, u32, u32)> {
+    let base = id.split('-').next()?;
+    let mut parts = base.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().map_or(Ok(0), str::parse).ok()?;
+    let patch = parts.next().map_or(Ok(0), str::parse).ok()?;
+    Some((major, minor, patch))
+}
+
+fn component_for_minecraft(minecraft: &str) -> (&'static str, u32) {
+    let Some((major, minor, patch)) = release_parts(minecraft) else { return ("jre-legacy", 8) };
+    match (major, minor, patch) {
+        (26.., _, _) => ("java-runtime-epsilon", 25),
+        (1, m, p) if m > 20 || (m == 20 && p >= 5) => ("java-runtime-delta", 21),
+        (1, m, _) if m >= 19 => ("java-runtime-gamma", 17),
+        (1, 18, _) => ("java-runtime-beta", 17),
+        (1, 17, _) => ("java-runtime-alpha", 16),
+        _ => ("jre-legacy", 8),
+    }
+}
+
+/// The javaVersion metadata the demo catalog would carry if it had full version JSONs.
+pub fn java_requirement(minecraft: &str) -> Result<JavaVersion> {
+    let (component, major) = component_for_minecraft(minecraft);
+    Ok(JavaVersion { component: component.into(), major_version: major })
+}
+
+fn java_bytes(seed: u64, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        out.push((seed.wrapping_add(i as u64).wrapping_mul(31) % 251) as u8);
+    }
+    out
+}
+
+fn write_release(home: &Path, version: &str, vendor: &str, arch: &str) -> Result<()> {
+    std::fs::create_dir_all(home)?;
+    std::fs::write(home.join("release"), format!("JAVA_VERSION=\"{version}\"\nIMPLEMENTOR=\"{vendor}\"\nOS_ARCH=\"{arch}\"\nOS_NAME=\"Windows\"\n"))?;
+    Ok(())
+}
+
+fn write_demo_runtime(paths: &Paths, component: &str) -> Result<()> {
+    let Some((version, _major, vendor)) = runtime_spec(component) else { bail!("no demo runtime `{component}`") };
+    let dir = paths.runtimes().join(component);
+    write_release(&dir, version, vendor, "x86_64")?;
+    std::fs::create_dir_all(dir.join("bin").join("server"))?;
+    std::fs::create_dir_all(dir.join("lib"))?;
+    std::fs::write(dir.join("bin").join("java.exe"), b"ferro demo java\r\n")?;
+    std::fs::write(dir.join("bin").join("javaw.exe"), b"ferro demo javaw\r\n")?;
+    let h = seed(component);
+    let modules = 1_100_000 + (h % 1_400_000) as usize;
+    std::fs::write(dir.join("lib").join("modules"), java_bytes(h, modules))?;
+    std::fs::write(dir.join("bin").join("server").join("jvm.dll"), java_bytes(h + 7, 500_000 + (h % 500_000) as usize))?;
+    std::fs::write(dir.join("lib").join("jvm.cfg"), "-server KNOWN\n")?;
+    std::fs::write(dir.join(".ferro-manifest"), format!("demo-{component}\n"))?;
+    Ok(())
+}
+
+fn write_demo_install(home: &Path, version: &str, vendor: &str) -> Result<()> {
+    write_release(home, version, vendor, "x86_64")?;
+    std::fs::create_dir_all(home.join("bin"))?;
+    std::fs::write(home.join("bin").join("java.exe"), b"ferro demo system java\r\n")?;
+    std::fs::write(home.join("bin").join("javaw.exe"), b"ferro demo system javaw\r\n")?;
+    Ok(())
+}
+
+fn generate_java(paths: &Paths) -> Result<()> {
+    for component in ["java-runtime-epsilon", "java-runtime-delta", "java-runtime-gamma", "java-runtime-beta", "java-runtime-alpha", "jre-legacy"] {
+        write_demo_runtime(paths, component)?;
+    }
+
+    let input = java_detection_input(paths);
+    if let Some(home) = input.java_home {
+        write_demo_install(&home, "25.0.1", "Microsoft")?;
+    }
+    for entry in input.path_entries {
+        if let Some(home) = entry.parent() {
+            write_demo_install(home, "21.0.9", "Azul Systems, Inc.")?;
+        }
+    }
+    for (home, vendor) in input.registry_homes {
+        let version = if vendor.contains("Oracle") { "11.0.29" } else { "17.0.13" };
+        write_demo_install(&home, version, &vendor)?;
+    }
+    let liberica = paths.root.join("demo").join("system-java").join("program-files").join("BellSoft").join("LibericaJDK-8");
+    write_demo_install(&liberica, "1.8.0_482", "BellSoft")?;
+    Ok(())
+}
+
+/// Candidates inside the demo root, arranged exactly like the machine sources detection reads on a real root.
+pub fn java_detection_input(paths: &Paths) -> DetectionInput {
+    let base = paths.root.join("demo").join("system-java");
+    DetectionInput {
+        java_home: Some(base.join("java-home").join("microsoft-jdk-25")),
+        path_entries: vec![base.join("path").join("azul-zulu-21").join("bin")],
+        registry_homes: vec![
+            (base.join("registry").join("eclipse-adoptium").join("jdk-17"), "Eclipse Adoptium".into()),
+            (base.join("registry").join("oracle").join("jdk-11"), "Oracle JavaSoft".into()),
+        ],
+        common_roots: vec![base.join("program-files").join("BellSoft")],
+        explicit: vec![],
+    }
+}
+
+fn microsoft_demo_java(paths: &Paths) -> PathBuf {
+    paths.root.join("demo").join("system-java").join("java-home").join("microsoft-jdk-25").join("bin").join("javaw.exe")
+}
+
+/// Demo repair is deterministic regeneration: missing files return and changed bytes are overwritten.
+pub fn repair_runtime(paths: &Paths, component: &str, progress: &ProgressFn) -> Result<()> {
+    progress("java", 0, 1);
+    write_demo_runtime(paths, component)?;
+    progress("java", 1, 1);
+    Ok(())
+}
+
+fn write_launch_plan(paths: &Paths, instance: &Instance) -> Result<()> {
+    let requirement = java_requirement(&instance.config.minecraft)?;
+    let java = instance
+        .config
+        .java
+        .path
+        .clone()
+        .unwrap_or_else(|| paths.runtimes().join(&requirement.component).join("bin").join("javaw.exe"));
+    let plan = LaunchPlan {
+        key: "demo".into(),
+        java: java.clone(),
+        java_major: requirement.major_version,
+        main_class: "ferro.demo.Game".into(),
+        jvm_args: vec![],
+        game_args: vec![],
+        quick_play_multiplayer: true,
+        natives: vec![],
+        check: vec![FileCheck { path: java, size: None }],
+    };
+    write_json(&instance.plan_path(), &plan)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Generation
 
 pub struct Summary {
@@ -375,6 +529,7 @@ pub fn generate(root: &Path, force: bool) -> Result<Summary> {
     std::fs::create_dir_all(&root)?;
     std::fs::write(root.join(MARKER), "Generated by `ferro demo`. Safe to delete or regenerate.\n")?;
     let paths = Paths { root: root.clone() };
+    generate_java(&paths)?;
 
     let cat = build_catalog();
     write_json(&catalog_path(&paths), &cat)?;
@@ -803,20 +958,20 @@ fn generate_instances(paths: &Paths, cat: &Catalog) -> Result<usize> {
                 s.sessions = sessions;
             })?;
         }
-        extras(cat, &instance, plan.played.is_some())?;
+        extras(paths, cat, &instance, plan.played.is_some())?;
     }
     Ok(count)
 }
 
 /// Per-instance details: settings, logs, crash reports, worlds and screenshots.
-fn extras(cat: &Catalog, instance: &Instance, played: bool) -> Result<()> {
+fn extras(paths: &Paths, cat: &Catalog, instance: &Instance, played: bool) -> Result<()> {
     let mut instance = instance.clone();
     let game = instance.game_dir();
     let name = instance.config.name.clone();
     match name.as_str() {
         "Custom Java" => {
             instance.config.java = JavaSettings {
-                path: Some(PathBuf::from(r"C:\Program Files\Java\jdk-25\bin\javaw.exe")),
+                path: Some(microsoft_demo_java(paths)),
                 memory_min_mb: 2048,
                 memory_max_mb: 8192,
                 extra_args: vec!["-XX:+UseZGC".into(), "-XX:+ZGenerational".into()],
@@ -840,6 +995,7 @@ fn extras(cat: &Catalog, instance: &Instance, played: bool) -> Result<()> {
         _ => {}
     }
     if played {
+        write_launch_plan(paths, &instance)?;
         let manifest = content::list(&instance);
         let missing = missing_requirements(cat, &manifest);
         let log = if missing.is_empty() { game_log(&instance, &manifest, now() - 3600) } else { crash_log(&instance, &missing, now() - 2 * DAY) };
@@ -1334,6 +1490,17 @@ mod tests {
         assert!(crate::logs::list(crash).iter().any(|s| s.kind == "crash"));
         install(&cat, &paths, crash, "loom-api", None).unwrap();
         assert!(missing_requirements(&cat, &content::list(crash)).is_empty(), "installing the library fixes the crash");
+
+        // Java management is fully exercised offline: every Mojang runtime and five system-style installs.
+        for component in ["java-runtime-epsilon", "java-runtime-delta", "java-runtime-gamma", "java-runtime-beta", "java-runtime-alpha", "jre-legacy"] {
+            assert!(root.join("runtimes").join(component).join("release").exists(), "{component}");
+        }
+        let detected = crate::java_manage::detect(java_detection_input(&paths));
+        assert!(detected.len() >= 5, "{detected:?}");
+        assert!(detected.iter().any(|j| j.major == 25 && j.source == "JAVA_HOME"));
+        assert!(detected.iter().any(|j| j.major == 8));
+        assert_eq!(java_requirement("1.8.9").unwrap().major_version, 8);
+        assert_eq!(java_requirement("26.4-snapshot-2").unwrap().component, "java-runtime-epsilon");
 
         assert!(generate(&root, false).is_err(), "existing demo data needs --force");
         generate(&root, true).unwrap();

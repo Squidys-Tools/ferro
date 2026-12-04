@@ -17,6 +17,7 @@ from fontTools.ttLib import TTFont
 ICONS = [
     ("Home", "home-01"),
     ("Settings", "settings-01"),
+    ("Java", "java"),
     ("Folder", "folder-01"),
     ("Share", "share-08"),
     ("Minimize", "minus-sign"),
