@@ -448,6 +448,7 @@ impl Core {
 
     pub async fn icon(&self, url: &str, size: u32) -> Result<icons::Icon> {
         if let Some(rest) = url.strip_prefix("server-icon://") {
+            let rest = rest.split_once('#').map_or(rest, |(key, _)| key);
             let (id, index) = rest.rsplit_once('/').context("bad server icon key")?;
             let index: usize = index.parse().context("bad server icon index")?;
             let instance = self.instance(id)?;

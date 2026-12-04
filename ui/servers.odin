@@ -25,9 +25,11 @@ Servers_View :: struct {
 	loaded:   bool,
 	entries:  [dynamic]Server_Info,
 	store:    Store,
+	generation: int,
 }
 
 servers_request :: proc(instance: string) {
+	if app.servers.instance != instance {clear(&app.servers.entries)}
 	replace(&app.servers.instance, instance)
 	app.servers.loaded = false
 	app.servers.request = send(struct {op, instance: string} {"list_servers", instance})
@@ -35,7 +37,8 @@ servers_request :: proc(instance: string) {
 
 on_servers :: proc(e: json.Object, request: u64) {
 	v := &app.servers
-	if jstr(e, "instance") != v.instance {return}
+	if request != v.request || jstr(e, "instance") != v.instance {return}
+	v.generation += 1
 	a := store_reset(&v.store)
 	clear(&v.entries)
 	for x in jarr(e, "servers") {
@@ -55,11 +58,11 @@ on_servers :: proc(e: json.Object, request: u64) {
 		})
 	}
 	v.loaded = true
-	if request == v.request {v.request = 0}
+	v.request = 0
 }
 
 server_icon_key :: proc(instance: string, index: int) -> string {
-	return fmt.tprintf("server-icon://%s/%d", instance, index)
+	return fmt.tprintf("server-icon://%s/%d#%d", instance, index, app.servers.generation)
 }
 
 open_server_dialog :: proc(inst: Instance, index: int) {
@@ -139,14 +142,15 @@ tab_servers :: proc(r: Rect, inst: Instance) {
 		motd_w := row.w - (tx - row.x) - right_w
 		draw_text(g, &fonts.body, fit_text(&fonts.body, status, motd_w), tx, row.y + row_h - 10 * s - fonts.body.height, color)
 
+		busy := v.request != 0
 		by := row.y + (row_h - 38 * s) / 2
 		bx := row.x + row.w - 12 * s - 38 * s
-		if icon_button(.Delete, {bx, by, 38 * s, 38 * s}, fmt.tprintf("server-del-%d", server.index), framed = false) {
+		if icon_button(.Delete, {bx, by, 38 * s, 38 * s}, fmt.tprintf("server-del-%d", server.index), framed = false) && !busy {
 			open_dialog(.Delete_Server, server.name, inst.id)
 			app.dialog.server_index = server.index
 		}
 		bx -= 42 * s
-		if icon_button(.Edit, {bx, by, 38 * s, 38 * s}, fmt.tprintf("server-edit-%d", server.index), framed = false) {
+		if icon_button(.Edit, {bx, by, 38 * s, 38 * s}, fmt.tprintf("server-edit-%d", server.index), framed = false) && !busy {
 			open_server_dialog(inst, server.index)
 		}
 		bx -= 100 * s
