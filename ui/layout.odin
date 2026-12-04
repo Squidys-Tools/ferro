@@ -34,6 +34,7 @@ Menu :: enum {
 	None,
 	Account,
 	Target, // instance picker on the Browse page
+	Log_Source, // log picker on the Logs tab
 }
 
 STATUS_SECONDS :: 6
@@ -138,6 +139,7 @@ frame :: proc() {
 	case .Theme_Editor: page_theme_editor(content)
 	}
 	g.alpha, g.offset_y = 1, 0
+	if app.page != .Instance || app.tab != .Logs {logs_stop_polling()}
 
 	if app.editor.picking {
 		banner := Rect{(W - 520 * s) / 2, H - pad - 44 * s, 520 * s, 40 * s}
@@ -300,6 +302,9 @@ draw_menu :: proc(W, H: f32) {
 	case .Target:
 		rows := max(len(app.instances), 1)
 		panel = {anchor.x, anchor.y + anchor.h + 6 * s, max(anchor.w, 300 * s), min(f32(rows) * 44 * s + 12 * s, H - anchor.y - anchor.h - 40 * s)}
+	case .Log_Source:
+		rows := max(len(app.logs.sources), 1)
+		panel = {anchor.x, anchor.y + anchor.h + 6 * s, max(anchor.w, 380 * s), min(f32(rows) * 44 * s + 12 * s, H - anchor.y - anchor.h - 40 * s)}
 	}
 	// Everything under the menu ignores input this frame (`ui.modal`), so a click outside only closes it.
 	if ui.escape || (ui.mouse_pressed && !contains(panel, ui.mouse)) {
@@ -311,6 +316,8 @@ draw_menu :: proc(W, H: f32) {
 
 	switch app.menu {
 	case .None:
+	case .Log_Source:
+		logs_menu(inner)
 	case .Account:
 		a, signed_in := default_account()
 		avatar({inner.x, inner.y, 40 * s, 40 * s}, a.name)
@@ -422,13 +429,25 @@ toasts :: proc(W, H, pad: f32) {
 	if app.core_error != "" || app.error != "" {
 		msg := app.core_error if app.core_error != "" else app.error
 		lines := wrap_text(&fonts.body, msg, w - 72 * s, 3)
-		r := toast(x, &y, w, len(lines))
+		r := toast(x, &y, w, len(lines) + (1 if app.error_log != "" else 0))
 		glyph(g, .Warning, r.x + 22 * s, r.y + 14 * s + fonts.body.height / 2, c.danger)
 		for line, i in lines {
 			draw_text(g, &fonts.body, line, r.x + 42 * s, r.y + 14 * s + f32(i) * fonts.body.height, c.text)
 		}
 		if app.error != "" && icon_button(.Close, {r.x + r.w - 32 * s, r.y + 8 * s, 24 * s, 24 * s}, "dismiss-error", framed = false) {
 			replace(&app.error, "")
+			replace(&app.error_log, "")
+		}
+		// A game that crashed: straight to its log.
+		if app.error_log != "" && link("View log", r.x + r.w - 100 * s, r.y + r.h - fonts.body.height - 10 * s, Icon.Logs) {
+			for inst, i in app.instances {
+				if inst.id == app.error_log {
+					open_instance(i)
+					app.tab = .Logs
+				}
+			}
+			replace(&app.error, "")
+			replace(&app.error_log, "")
 		}
 	}
 	if app.launch.request != 0 {

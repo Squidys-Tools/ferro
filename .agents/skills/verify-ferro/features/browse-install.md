@@ -27,7 +27,7 @@ Preconditions:
 - **Search.** `-Click 995,171 -Type "sodium" -Key Enter -Wait 3000 -Shot 21-search`. The results narrow; find the Sodium card in the shot.
 - **Install.** Click that card's "Install" button (blue, bottom left of the card; first card at 97,416, columns step about 283 px, rows about 182 px). `-Wait 500 -Shot 22-installing`, then a few seconds later `-Shot 23-installed`. The button reads "Installed".
 - **Second view.** `& $v cli -Run $r content verify-fabric *> $ev/23-content.txt` lists Sodium. `data/instances/verify-fabric/content.json` names it, and a `.jar` sits in `data/instances/verify-fabric/minecraft/mods/`.
-- **Instance tab.** `-Click 85,80` ("Back to ...") or open the instance and its Mods tab (122,205). The installed list shows the mod; shoot it.
+- **Instance tab.** `-Click 85,80` ("Back to ...") or open the instance and its Mods tab (177,205). The installed list shows the mod; shoot it.
 - **Dependency case.** Install "Iris Shaders"; Sodium is pulled in as a dependency (see AGENTS.md: `ferro install test iris`).
 
 ## Gotchas

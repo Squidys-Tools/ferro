@@ -68,7 +68,7 @@ Stable landmarks at the default window (client 1184x792 logical at any DPI; `doc
 | "Back to ..." link (sub-pages) | 85,80 |
 | Home, empty root: New instance / Browse modpacks | 120,474 / 301,474 |
 | Instances: New instance / Search instances / first card | 752,96 / 702,159 / 155,276 |
-| Instance page tabs: Overview / Mods / Resource packs / Shaders / Settings | 53,205 / 122,205 / 206,205 / 296,205 / 367,205 |
+| Instance page tabs: Overview / Logs / Mods / Resource packs / Shaders / Settings | 53,205 / 119,205 / 177,205 / 261,205 / 351,205 / 422,205 |
 | Instance page: Open folder / Export / Launch | 924,135 / 976,135 / 1081,135 |
 | Dialog footer (New instance): primary (Next/Create) / secondary (Cancel/Back) | 938,620 / 824,620 |
 

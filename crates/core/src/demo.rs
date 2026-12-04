@@ -30,8 +30,6 @@ use crate::paths::Paths;
 
 /// Present in every generated root; `generate` refuses to replace a folder without it.
 pub const MARKER: &str = ".ferro-demo";
-/// Marks an instance whose fake launch exits with an error.
-const CRASH_MARKER: &str = "demo-crash";
 /// `.invalid` never resolves, so nothing here can reach the network even if a demo URL leaks out.
 const HOST: &str = "https://demo.ferro.invalid";
 const GAME_VERSIONS: [&str; 6] = ["26.3", "26.2", "26.1.2", "1.21.11", "1.21.1", "1.20.1"];
@@ -270,9 +268,25 @@ pub fn newest_stable(versions: &[LoaderVersion]) -> Option<String> {
     versions.iter().find(|v| v.stable).or(versions.first()).map(|v| v.version.clone())
 }
 
+/// A required mod that isn't installed (and enabled): (needed by title, needed by id, missing title, missing id).
+type Missing = (String, String, String, String);
+
+/// What a real loader would refuse to start over: enabled mods whose requirements aren't installed and enabled.
+fn missing_requirements(cat: &Catalog, manifest: &ContentManifest) -> Vec<Missing> {
+    let present: HashSet<&str> = manifest.entries.iter().filter(|e| e.enabled).filter_map(|e| e.project_id.as_deref()).collect();
+    let title = |id: &str| cat.project(id).map_or(id.to_string(), |p| p.hit.title.clone());
+    let mut out = Vec::new();
+    for e in manifest.entries.iter().filter(|e| e.enabled && e.kind == ContentKind::Mod) {
+        for r in e.requires.iter().filter(|r| !present.contains(r.as_str())) {
+            out.push((e.title.clone(), e.project_id.clone().unwrap_or_default(), title(r), r.clone()));
+        }
+    }
+    out
+}
+
 /// Pretends to prepare and start the game: progress events, a game log, and a hidden process that stays up for
-/// a while (or exits with code 1 for instances marked to crash).
-pub async fn launch(instance: &Instance, progress: &ProgressFn) -> Result<Launched> {
+/// a while. Like a real loader, it exits with code 1 (and a crash log naming them) when required mods are missing.
+pub async fn launch(cat: &Catalog, instance: &Instance, progress: &ProgressFn) -> Result<Launched> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let start = Instant::now();
     for (stage, total) in [("checking files", 60u64), ("libraries", 12), ("assets", 30)] {
@@ -281,10 +295,12 @@ pub async fn launch(instance: &Instance, progress: &ProgressFn) -> Result<Launch
             tokio::time::sleep(Duration::from_millis(12)).await;
         }
     }
-    let crash = instance.dir.join(CRASH_MARKER).exists();
+    let manifest = content::list(instance);
+    let missing = missing_requirements(cat, &manifest);
+    let crash = !missing.is_empty();
     let log_path = instance.log_path();
     std::fs::create_dir_all(log_path.parent().expect("log has a parent"))?;
-    let lines = if crash { crash_log(instance) } else { game_log(instance, &content::list(instance), now()) };
+    let lines = if crash { crash_log(instance, &missing, now()) } else { game_log(instance, &manifest, now()) };
     std::fs::write(&log_path, lines.join("\n") + "\n")?;
     let script = if crash { "ping -n 4 127.0.0.1 >nul & exit /b 1" } else { "ping -n 46 127.0.0.1 >nul" };
     let spawn = Instant::now();
@@ -740,13 +756,13 @@ fn generate_instances(paths: &Paths, cat: &Catalog) -> Result<usize> {
                 s.sessions = sessions;
             })?;
         }
-        extras(&instance, plan.played.is_some())?;
+        extras(cat, &instance, plan.played.is_some())?;
     }
     Ok(count)
 }
 
 /// Per-instance details: settings, logs, crash reports, worlds and screenshots.
-fn extras(instance: &Instance, played: bool) -> Result<()> {
+fn extras(cat: &Catalog, instance: &Instance, played: bool) -> Result<()> {
     let mut instance = instance.clone();
     let game = instance.game_dir();
     let name = instance.config.name.clone();
@@ -763,14 +779,12 @@ fn extras(instance: &Instance, played: bool) -> Result<()> {
             instance.save()?;
         }
         "Crash Test" => {
-            // Its required library is missing, matching the crash in its log.
+            // Its required library is missing, so it really fails to start (until the Logs tab's fix installs it).
             let manifest = content::list(&instance);
             if let Some(lib) = manifest.entries.iter().find(|e| e.project_id.as_deref() == Some("loom-api")) {
                 content::remove(&instance, lib.kind, &lib.file_name).ok();
                 let _ = std::fs::remove_file(lib.path(&game));
             }
-            std::fs::write(instance.dir.join(CRASH_MARKER), "The demo launch of this instance exits with code 1.\n")?;
-            write_lines(&instance.log_path(), &crash_log(&instance))?;
             write_lines(&game.join("crash-reports").join("crash-2026-11-29_18.44.10-client.txt"), &crash_report(&instance, "npe"))?;
         }
         "Mod Hoarder" => {
@@ -778,9 +792,16 @@ fn extras(instance: &Instance, played: bool) -> Result<()> {
         }
         _ => {}
     }
-    if played && !instance.dir.join(CRASH_MARKER).exists() {
-        write_lines(&instance.log_path(), &game_log(&instance, &content::list(&instance), now() - 3600))?;
-        write_lines(&game.join("logs").join("latest.log"), &game_log(&instance, &content::list(&instance), now() - 3600))?;
+    if played {
+        let manifest = content::list(&instance);
+        let missing = missing_requirements(cat, &manifest);
+        let log = if missing.is_empty() { game_log(&instance, &manifest, now() - 3600) } else { crash_log(&instance, &missing, now() - 2 * DAY) };
+        write_lines(&instance.log_path(), &log)?;
+        write_lines(&game.join("logs").join("latest.log"), &log)?;
+        // Older runs, as the game keeps them.
+        for d in 1..=(seed(&name) % 3) {
+            write_lines(&game.join("logs").join(format!("2026-11-{:02}-1.log", 28 - d)), &game_log(&instance, &manifest, now() - d * DAY))?;
+        }
     }
     if played {
         let h = seed(&name);
@@ -828,9 +849,11 @@ fn game_log(instance: &Instance, manifest: &ContentManifest, start: u64) -> Vec<
         out.extend(mods.iter().map(|m| format!("\t- {} {}", m.project_id.as_deref().unwrap_or("?"), m.version_number.as_deref().unwrap_or("?"))));
     }
     out.extend([
+        format!("[{}] [main/DEBUG]: Loaded mappings in 412ms", t(1)),
         format!("[{}] [Render thread/INFO]: Environment: Environment[sessionHost=https://sessionserver.mojang.com, name=PROD]", t(2)),
         format!("[{}] [Render thread/INFO]: Setting user: DemoPlayer", t(2)),
         format!("[{}] [Render thread/INFO]: Backend library: LWJGL version 3.3.3+5", t(3)),
+        format!("[{}] [Render thread/DEBUG]: GL_VENDOR: NVIDIA Corporation, GL_RENDERER: NVIDIA GeForce RTX 4070/PCIe/SSE2", t(3)),
         format!("[{}] [Render thread/WARN]: Missing sound for event: minecraft:item.goat_horn.play", t(5)),
         format!("[{}] [Render thread/INFO]: Reloading ResourceManager: vanilla, file/Soft Vanilla.zip", t(6)),
         format!("[{}] [Render thread/WARN]: Shader rendertype_entity_translucent_emissive could not find sampler named Sampler2", t(8)),
@@ -840,29 +863,49 @@ fn game_log(instance: &Instance, manifest: &ContentManifest, start: u64) -> Vec<
         format!("[{}] [Server thread/WARN]: Can't keep up! Is the server overloaded? Running 2043ms or 40 ticks behind", t(40)),
         format!("[{}] [Render thread/INFO]: [CHAT] DemoPlayer joined the game", t(41)),
         format!("[{}] [Render thread/ERROR]: Failed to load texture: modid:textures/item/missing.png", t(97)),
-        format!("[{}] [Render thread/INFO]: Stopping!", t(3600)),
+        "java.io.FileNotFoundException: modid:textures/item/missing.png".into(),
+        "\tat net.minecraft.server.packs.resources.ResourceProvider.getResourceOrThrow(ResourceProvider.java:24)".into(),
+        "\tat net.minecraft.client.renderer.texture.SimpleTexture.load(SimpleTexture.java:41)".into(),
     ]);
+    // A long session: big modded instances produce thousands of lines, which the log view has to keep fast.
+    let noise = 40 + mods.len() * 12;
+    for i in 0..noise {
+        let s = 100 + i as u64 * 3;
+        out.push(match i % 9 {
+            0 => format!("[{}] [Server thread/WARN]: Can't keep up! Is the server overloaded? Running {}ms or {} ticks behind", t(s), 2000 + i * 7 % 900, 40 + i % 20),
+            1 | 2 => format!("[{}] [Render thread/DEBUG]: Uploaded chunk section at {} {} {}", t(s), i * 16 % 512, 64 - i as i64 % 70, i * 48 % 768),
+            3 => format!("[{}] [Render thread/INFO]: [CHAT] <Alex_Builds> message {i}", t(s)),
+            4 => format!("[{}] [Server thread/INFO]: Saving chunks for level 'ServerLevel[New World]'/minecraft:overworld", t(s)),
+            5 => format!("[{}] [Worker-Main-{}/WARN]: Ambiguous mixin target in {} for method render", t(s), i % 8, mods.get(i % mods.len().max(1)).map_or("minecraft", |m| m.title.as_str())),
+            _ => format!("[{}] [Server thread/INFO]: DemoPlayer has made the advancement [Advancement {i}]", t(s)),
+        });
+    }
+    out.push(format!("[{}] [Render thread/INFO]: Stopping!", t(3600)));
     out
 }
 
-fn crash_log(instance: &Instance) -> Vec<String> {
-    let start = now() - 2 * DAY;
+fn crash_log(instance: &Instance, missing: &[Missing], start: u64) -> Vec<String> {
     let t = |s: u64| clock(start, s);
-    vec![
+    let mut out = vec![
         format!("[{}] [main/INFO]: {}", t(0), loader_line(instance)),
         format!("[{}] [main/ERROR]: Incompatible mods found!", t(1)),
         "net.fabricmc.loader.impl.FormattedException: Some of your mods are incompatible with the game or each other!".into(),
         "A potential solution has been determined, this may resolve your problem:".into(),
-        "\t - Install loom-api, version 2.0.0 or later.".into(),
-        "More details:".into(),
-        "\t - Mod 'Calm Chunks' (calm-chunks) requires version 2.0.0 or later of mod 'Loom API' (loom-api), which is missing!".into(),
-        "\t - Mod 'Better Sprint' (better-sprint) requires any version of mod 'Loom API' (loom-api), which is missing!".into(),
+    ];
+    let mut wanted: Vec<&str> = missing.iter().map(|m| m.3.as_str()).collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    out.extend(wanted.iter().map(|id| format!("\t - Install {id}, any version.")));
+    out.push("More details:".into());
+    out.extend(missing.iter().map(|(by, by_id, name, id)| format!("\t - Mod '{by}' ({by_id}) requires any version of mod '{name}' ({id}), which is missing!")));
+    out.extend([
         "\tat net.fabricmc.loader.impl.FormattedException.ofLocalized(FormattedException.java:51)".into(),
         "\tat net.fabricmc.loader.impl.FabricLoaderImpl.load(FabricLoaderImpl.java:202)".into(),
         "\tat net.fabricmc.loader.impl.launch.knot.Knot.init(Knot.java:146)".into(),
         "\tat net.fabricmc.loader.impl.launch.knot.KnotClient.main(KnotClient.java:23)".into(),
         format!("[{}] [main/INFO]: Exiting with code 1", t(2)),
-    ]
+    ]);
+    out
 }
 
 fn crash_report(instance: &Instance, kind: &str) -> Vec<String> {
@@ -889,6 +932,8 @@ fn crash_report(instance: &Instance, kind: &str) -> Vec<String> {
     ];
     out.extend(frames.iter().map(|f| f.to_string()));
     out.extend([
+        String::new(),
+        if kind == "oom" { "Suspected Mods: None".into() } else { "Suspected Mods: Ore Glow (ore-glow)".into() },
         String::new(),
         "-- System Details --".into(),
         format!("\tMinecraft Version: {}", instance.config.minecraft),
@@ -1056,6 +1101,13 @@ mod tests {
         let cat = Catalog::load(&paths).unwrap();
         assert!(!check_updates(&cat, hoarder).unwrap().is_empty(), "some content is one version behind");
         assert!(cat.search("", "mod", Some("26.3"), &["fabric"], 0, 20).total_hits > 50);
+        // Crash Test's log explains its crash, and the fix (installing the library) is offered.
+        let crash = instances.iter().find(|i| i.config.name == "Crash Test").unwrap();
+        let problems = crate::logs::read(crash, "logs/game-output.log", 0).unwrap().problems;
+        assert!(problems.iter().any(|p| p.action == Some(crate::logs::Action::InstallProject { project_id: "loom-api".into(), name: "Loom API".into() })));
+        assert!(crate::logs::list(crash).iter().any(|s| s.kind == "crash"));
+        install(&cat, &paths, crash, "loom-api", None).unwrap();
+        assert!(missing_requirements(&cat, &content::list(crash)).is_empty(), "installing the library fixes the crash");
 
         assert!(generate(&root, false).is_err(), "existing demo data needs --force");
         generate(&root, true).unwrap();

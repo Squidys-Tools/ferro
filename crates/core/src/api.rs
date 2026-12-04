@@ -21,6 +21,7 @@ use crate::settings::InstanceChanges;
 use crate::download::{ProgressFn, Verify};
 use crate::instance::{Instance, LoaderKind, PlayStats};
 use crate::launch::Timings;
+use crate::logs::{LogChunk, LogSource};
 use crate::meta::LoaderVersion;
 use crate::modrinth::SearchHit;
 
@@ -131,6 +132,20 @@ pub enum Command {
     },
     GetInstance {
         instance: String,
+    },
+    ListLogs {
+        instance: String,
+    },
+    /// From `offset` to the end of the log (0 = all of it, or its tail when large).
+    ReadLog {
+        instance: String,
+        source: String,
+        #[serde(default)]
+        offset: u64,
+    },
+    ClearLog {
+        instance: String,
+        source: String,
     },
     UpdateInstance {
         instance: String,
@@ -261,6 +276,14 @@ pub enum Event {
     ProjectVersions { request: u64, project_id: String, versions: Vec<VersionInfo> },
     /// `rgba` is base64 of `size` x `size` RGBA8 pixels; empty when the icon couldn't be loaded.
     Icon { request: u64, url: String, size: u32, rgba: String },
+    Logs { request: u64, instance: String, sources: Vec<LogSource> },
+    LogChunk {
+        request: u64,
+        instance: String,
+        source: String,
+        #[serde(flatten)]
+        chunk: LogChunk,
+    },
     Error { request: u64, message: String },
 }
 
@@ -486,6 +509,20 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
                 })
                 .collect();
             sink.emit(Event::ProjectVersions { request, project_id, versions });
+        }
+        Command::ListLogs { instance } => {
+            let sources = core.logs(&instance)?;
+            sink.emit(Event::Logs { request, instance, sources });
+        }
+        Command::ReadLog { instance, source, offset } => {
+            let (core, i, s) = (core.clone(), instance.clone(), source.clone());
+            let chunk = tokio::task::spawn_blocking(move || core.read_log(&i, &s, offset)).await??;
+            sink.emit(Event::LogChunk { request, instance, source, chunk });
+        }
+        Command::ClearLog { instance, source } => {
+            core.clear_log(&instance, &source)?;
+            let chunk = core.read_log(&instance, &source, 0)?;
+            sink.emit(Event::LogChunk { request, instance, source, chunk });
         }
         Command::GetInstance { instance } => {
             let config = core.instance_config(&instance)?;

@@ -27,6 +27,8 @@ App :: struct {
 	status:          string,
 	status_at:       time.Tick,
 	error:           string,
+	error_log:       string, // instance whose crash the error toast is about ("View log")
+	logs:            Log_View,
 	root_dir:        string,
 	demo:            bool, // the core runs on generated demo data (`ferro demo`)
 	// window chrome: the top bar doubles as the title bar, except over these rects
@@ -125,7 +127,7 @@ apply_theme :: proc(name: string) {
 
 // Swaps in a built theme. Fonts are rebaked only when they changed (the editor rebuilds on every edit).
 set_theme :: proc(theme: Theme) {
-	fonts_changed := theme.font_family != app.theme.font_family || theme.title_family != app.theme.title_family || theme.font_size != app.theme.font_size || theme.title_size != app.theme.title_size || app.fonts.body.height == 0
+	fonts_changed := theme.font_family != app.theme.font_family || theme.title_family != app.theme.title_family || theme.mono_family != app.theme.mono_family || theme.font_size != app.theme.font_size || theme.title_size != app.theme.title_size || app.fonts.body.height == 0
 	images_changed := false
 	for st, slot in theme.slots {
 		if st.image != app.theme.slots[slot].image {images_changed = true}
@@ -343,7 +345,8 @@ wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lp
 		if !ui.mouse_down {ui.mouse = {-1e6, -1e6}}
 		app.dirty = true
 	case win.WM_TIMER:
-		win.KillTimer(hwnd, uintptr(wparam))
+		// The status-toast timer fires once; the log poll timer repeats until the Logs tab stops it.
+		if wparam != LOG_POLL_TIMER {win.KillTimer(hwnd, uintptr(wparam))}
 		app.dirty = true
 		return 0
 	case win.WM_LBUTTONDOWN, win.WM_LBUTTONDBLCLK:

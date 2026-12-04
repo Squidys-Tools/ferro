@@ -12,6 +12,7 @@ use crate::launch::{self, Launched};
 use crate::meta::{LoaderVersion, Manifest, Meta};
 use crate::gc::{self, CleanReport};
 use crate::icons;
+use crate::logs;
 use crate::modrinth::{Modrinth, SearchFilter, SearchResults, Version};
 use crate::mrpack;
 use crate::paths::Paths;
@@ -258,8 +259,8 @@ impl Core {
             }
             auth
         };
-        if self.demo.is_some() {
-            return demo::launch(&instance, progress).await;
+        if let Some(cat) = &self.demo {
+            return demo::launch(cat, &instance, progress).await;
         }
         let _storage = self.storage_lock.read().await;
         launch::launch(&self.http, &self.paths, &instance, &auth, verify, progress).await
@@ -447,6 +448,18 @@ impl Core {
 impl Core {
     pub fn total_memory_mb(&self) -> u32 {
         crate::win::total_memory_mb()
+    }
+
+    pub fn logs(&self, id: &str) -> Result<Vec<logs::LogSource>> {
+        Ok(logs::list(&self.instance(id)?))
+    }
+
+    pub fn read_log(&self, id: &str, source: &str, offset: u64) -> Result<logs::LogChunk> {
+        logs::read(&self.instance(id)?, source, offset)
+    }
+
+    pub fn clear_log(&self, id: &str, source: &str) -> Result<()> {
+        logs::clear(&self.instance(id)?, source)
     }
 
     pub fn instance_config(&self, id: &str) -> Result<InstanceConfig> {

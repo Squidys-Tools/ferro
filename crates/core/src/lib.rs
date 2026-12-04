@@ -9,6 +9,7 @@ pub mod icons;
 pub mod instance;
 pub mod java;
 pub mod launch;
+pub mod logs;
 pub mod meta;
 pub mod modrinth;
 pub mod mrpack;

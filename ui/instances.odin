@@ -8,13 +8,14 @@ import "core:strings"
 
 Tab :: enum {
 	Overview,
+	Logs,
 	Mods,
 	Resource_Packs,
 	Shaders,
 	Settings,
 }
 
-TABS := [?]string{"Overview", "Mods", "Resource packs", "Shaders", "Settings"}
+TABS := [?]string{"Overview", "Logs", "Mods", "Resource packs", "Shaders", "Settings"}
 INSTANCE_FILTERS := [?]string{"All", "Modded", "Vanilla", "Modpacks"}
 LOADERS := [?]string{"Vanilla", "Fabric", "Quilt"}
 LOADER_IDS := [?]Maybe(string){nil, "fabric", "quilt"}
@@ -291,7 +292,8 @@ page_instance :: proc(r: Rect) {
 	body.h = r.y + r.h - body.y
 	switch app.tab {
 	case .Overview: tab_overview(body, inst)
-	case .Mods, .Resource_Packs, .Shaders: tab_content(body, inst, int(app.tab) - 1)
+	case .Logs: tab_logs(body, inst)
+	case .Mods, .Resource_Packs, .Shaders: tab_content(body, inst, int(app.tab) - int(Tab.Mods))
 	case .Settings: tab_settings(body, inst)
 	}
 }

@@ -35,5 +35,6 @@ Each feature file has an H1, one paragraph on the user-visible behaviour, then f
 - [Browse and install content](./browse-install.md): Browse page, target instance, kind tabs, Modrinth search, Install, and the Mods tab of the instance.
 - [Launch a game](./launch.md): Launch from Home/Instances/instance page, download progress, game mode (hide/tray), play stats.
 - [Delete an instance](./delete-instance.md): Overview danger zone, confirmation dialog, folder removed.
+- [Logs and crash help](./logs.md): the Logs tab: log picker, problems with fixes (install a missing mod), filters and search, live follow, the crash toast. Uses demo data (`ferro demo`). **Proven on demo data on 2026-12-03.**
 
 Not mapped yet: modpack install/import/export, content updates, Accounts and Skins settings, Appearance and the theme editor, Storage cleanup, the account avatar menu's quick settings.

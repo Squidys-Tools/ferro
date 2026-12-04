@@ -23,6 +23,7 @@ HUGEICONS_TTF := #load("assets/hugeicons.ttf")
 Fonts :: struct {
 	body:       Font,
 	strong:     Font, // body size in the title face, for labels that need weight
+	mono:       Font, // logs
 	title:      Font,
 	hero:       Font, // twice the title size
 	icons:      [2][Icon]stbtt.packedchar, // [0] regular, [1] small (window buttons)
@@ -109,6 +110,7 @@ pack_all :: proc(fonts: ^Fonts, theme: Theme, scale: f32) -> bool {
 	pack_font(&spc, &fonts.body, theme.font_family, "segoeui.ttf", theme.font_size * scale, NUM_CHARS) or_return
 	pack_font(&spc, &fonts.strong, theme.title_family, "seguisb.ttf", theme.font_size * scale, NUM_CHARS) or_return
 	pack_font(&spc, &fonts.title, theme.title_family, "seguisb.ttf", theme.title_size * scale, NUM_CHARS) or_return
+	pack_font(&spc, &fonts.mono, theme.mono_family, "consola.ttf", (theme.font_size - 1) * scale, NUM_CHARS) or_return
 	pack_font(&spc, &fonts.hero, theme.title_family, "seguisb.ttf", theme.title_size * 2 * scale, HERO_CHARS) or_return
 	return pack_icons(&spc, fonts, scale)
 }

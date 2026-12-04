@@ -45,6 +45,9 @@ ICONS = [
     ("Warning", "alert-circle"),
     ("Upload", "file-import"),
     ("Sliders", "sliders-horizontal"),
+    ("External", "square-arrow-up-right"),
+    ("Copy", "copy-02"),
+    ("Logs", "file-02"),
 ]
 
 BASE = "https://use.hugeicons.com/font/"

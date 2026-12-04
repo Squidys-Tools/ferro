@@ -33,6 +33,7 @@ Theme_Colors :: struct {
 	accent_hover:  Color,
 	accent_text:   Color,
 	success:       Color,
+	warning:       Color,
 	danger:        Color,
 	track:         Color,
 }
@@ -74,6 +75,7 @@ Slot :: enum {
 	Panel,
 	Menu,
 	Toast,
+	Log,
 	Nav_Item,
 	Nav_Item_Hover,
 	Nav_Item_Selected,
@@ -117,6 +119,7 @@ SLOT_NAMES := [Slot]string {
 	.Panel                   = "panel",
 	.Menu                    = "menu",
 	.Toast                   = "toast",
+	.Log                     = "log",
 	.Nav_Item                = "nav.item",
 	.Nav_Item_Hover          = "nav.item:hover",
 	.Nav_Item_Selected       = "nav.item:selected",
@@ -159,6 +162,7 @@ Theme :: struct {
 	name:         string,
 	font_family:  string,
 	title_family: string,
+	mono_family:  string, // logs
 	font_size:    f32,
 	title_size:   f32,
 	spacing:      f32,
@@ -177,6 +181,7 @@ Theme_File :: struct {
 	font:    struct {
 		family:       string,
 		title_family: string,
+		mono_family:  string,
 		size:         Maybe(f32),
 		title_size:   Maybe(f32),
 	},
@@ -206,6 +211,7 @@ default_theme :: proc() -> Theme {
 		name         = "Ferro Dark",
 		font_family  = "segoeui.ttf",
 		title_family = "seguisb.ttf",
+		mono_family  = "consola.ttf",
 		font_size    = 15,
 		title_size   = 24,
 		spacing      = 12,
@@ -262,6 +268,7 @@ derive_colors :: proc(canvas, accent: Color) -> Theme_Colors {
 		accent        = accent,
 		accent_hover  = mix(accent, WHITE, 0.12),
 		success       = {0.290, 0.871, 0.502, 1},
+		warning       = {0.984, 0.749, 0.141, 1},
 		danger        = {0.973, 0.443, 0.443, 1},
 	}
 	c.accent_text = WHITE if contrast(WHITE, accent) >= contrast(BLACK, accent) else BLACK
@@ -300,6 +307,7 @@ default_slots :: proc(c: Theme_Colors, radius: f32) -> (s: [Slot]Style) {
 	s[.Panel] = box(mix(c.canvas, WHITE, 0.04), c.border, 1, radius + 2, c.text)
 	s[.Menu] = box(mix(c.canvas, WHITE, 0.06), c.border, 1, radius + 4, c.text)
 	s[.Toast] = box(mix(c.canvas, WHITE, 0.08), c.border, 1, radius + 2, c.text)
+	s[.Log] = box(mix(c.canvas, BLACK, 0.3), c.border, 1, radius + 2, c.text) // the log viewer's text area
 	s[.Nav_Item] = box(none, none, 0, radius, c.text)
 	s[.Nav_Item_Hover] = box(c.surface, none, 0, radius, c.text)
 	s[.Nav_Item_Selected] = box(c.surface_hover, none, 0, radius, c.text)
@@ -410,6 +418,7 @@ theme_build :: proc(file: ^Theme_File, fallback_name: string, allocator := conte
 	theme.name = strings.clone(file.name if file.name != "" else fallback_name, allocator)
 	theme.font_family = strings.clone(file.font.family if file.font.family != "" else theme.font_family, allocator)
 	theme.title_family = strings.clone(file.font.title_family if file.font.title_family != "" else theme.title_family, allocator)
+	theme.mono_family = strings.clone(file.font.mono_family if file.font.mono_family != "" else theme.mono_family, allocator)
 	theme.font_size = clamp(file.font.size.? or_else theme.font_size, 10, 28)
 	theme.title_size = clamp(file.font.title_size.? or_else theme.title_size, 14, 48)
 	theme.spacing = clamp(file.spacing.? or_else theme.spacing, 6, 24)
@@ -450,6 +459,7 @@ theme_destroy :: proc(t: ^Theme) {
 		delete(t.name)
 		delete(t.font_family)
 		delete(t.title_family)
+		delete(t.mono_family)
 		// Child slots may share their parent's image string; free each distinct one once.
 		seen: map[rawptr]bool
 		defer delete(seen)

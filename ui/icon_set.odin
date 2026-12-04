@@ -34,6 +34,9 @@ Icon :: enum {
 	Warning, // alert-circle
 	Upload, // file-import
 	Sliders, // sliders-horizontal
+	External, // square-arrow-up-right
+	Copy, // copy-02
+	Logs, // file-02
 }
 
 ICON_CODEPOINTS := [Icon]rune {
@@ -67,4 +70,7 @@ ICON_CODEPOINTS := [Icon]rune {
 	.Warning       = 0xF1584,
 	.Upload        = 0xF1C8F,
 	.Sliders       = 0xF261E,
+	.External      = 0xF26A7,
+	.Copy          = 0xF1A76,
+	.Logs          = 0xF1C6B,
 }

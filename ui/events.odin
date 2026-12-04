@@ -282,6 +282,10 @@ handle_event :: proc(e: json.Object) {
 		app.search_loading = false
 	case "instance_settings":
 		on_instance_settings(e)
+	case "logs":
+		on_logs(e)
+	case "log_chunk":
+		on_log_chunk(e, request)
 	case "loader_versions":
 		on_loader_versions(e, request)
 	case "image":
@@ -384,6 +388,12 @@ handle_event :: proc(e: json.Object) {
 		app.launch.request = 0
 		app.launch.running = true
 		send(struct {op: string} {"list_instances"})
+		// The game starts a fresh log; an open Logs tab follows it from the top.
+		if app.logs.instance == app.launch.instance {
+			app.logs.list_request = send(struct {op, instance: string} {"list_logs", app.logs.instance})
+			app.logs.follow = true
+			logs_read(0)
+		}
 		switch app.on_launch {
 		case .Keep_Open:
 		case .Hide:
@@ -394,15 +404,24 @@ handle_event :: proc(e: json.Object) {
 	case "game_exited":
 		code := e["code"]
 		if code != nil && jnum(e, "code") != 0 {
-			replace(&app.error, fmt.tprintf("The game exited with code %d. Its log is in the instance's logs folder.", int(jnum(e, "code"))))
+			inst, _ := instance_by_id(app.launch.instance)
+			replace(&app.error, fmt.tprintf("%s stopped with an error (exit code %d).", inst.name if inst.name != "" else "The game", int(jnum(e, "code"))))
+			replace(&app.error_log, app.launch.instance)
 		} else {
 			set_status("Game closed")
 		}
 		app.launch.running = false
 		send(struct {op: string} {"list_instances"})
+		// Pick up the last lines (and crash reports written at exit).
+		if app.logs.instance == app.launch.instance {
+			app.logs.list_request = send(struct {op, instance: string} {"list_logs", app.logs.instance})
+			if app.logs.request == 0 {logs_read(app.logs.end)}
+		}
 		leave_game_mode()
 	case "error":
 		replace(&app.error, jstr(e, "message"))
+		replace(&app.error_log, "")
+		if request == app.logs.request {app.logs.request = 0; app.logs.loaded = true}
 		if request == app.launch.request {app.launch.request = 0}
 		if request == app.op.request {app.op.request = 0}
 		if request == app.search_req {app.search_loading = false}

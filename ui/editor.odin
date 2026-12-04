@@ -315,6 +315,7 @@ page_theme_editor :: proc(r: Rect) {
 		}
 		if f, ok := font_stepper("Body font", t.font_family, px, &py, pw); ok {e.draft.font.family = strings.clone(f, a); editor_changed()}
 		if f, ok := font_stepper("Title font", t.title_family, px, &py, pw); ok {e.draft.font.title_family = strings.clone(f, a); editor_changed()}
+		if f, ok := font_stepper("Log font", t.mono_family, px, &py, pw); ok {e.draft.font.mono_family = strings.clone(f, a); editor_changed()}
 		sizes := [4]string{"Body size", "Title size", "Corner radius", "Spacing"}
 		current := [4]int{int(t.font_size), int(t.title_size), int(style(.Button).radius), int(t.spacing)}
 		lo := [4]int{10, 14, 0, 6}
