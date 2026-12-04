@@ -14,8 +14,7 @@ The Servers tab lists the multiplayer servers stored in an instance's `minecraft
 
 ## Driving it with verify.ps1
 
-Preconditions: demo data in the run's data dir before `launch` (`target
-eleaseerro.exe demo .verify/<id>/data`). Survival Plus has four demo servers: three online and one deterministic Offline entry.
+Preconditions: demo data in the run's data dir before `launch` (`target\release\ferro.exe demo .verify/<id>/data`). Survival Plus has four demo servers: three online and one deterministic Offline entry.
 
 - **Open.** Instances (547,32), search Survival Plus if needed, double-click its card, Servers tab (580,205). Take a `-Wait 1500 -Shot` so demo statuses and icons arrive.
 - **Add.** "Add server" is at the top-right of the tab. Fill Name and Address, Save, then confirm the row appears. Second view: `data/instances/survival-plus/minecraft/servers.dat` exists and `ferro.exe` output or a small NBT inspection shows the new entry.
