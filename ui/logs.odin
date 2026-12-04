@@ -183,6 +183,9 @@ on_log_chunk :: proc(e: json.Object, request: u64) {
 	}
 	l.end = u64(jnum(e, "end"))
 	l.size = u64(jnum(e, "size"))
+	for s, i in l.sources {
+		if s.id == l.source {l.sources[i].size = l.size}
+	}
 	l.truncated = l.truncated || jbool(e, "truncated")
 	l.loaded = true
 }
@@ -275,7 +278,7 @@ tab_logs :: proc(r: Rect, inst: Instance) {
 		if button(g, fonts, t, "Open log", {x, y, 124 * s, 40 * s}, icon = Icon.External) {
 			open_path(filepath.join({inst.dir, current.id}, context.temp_allocator) or_else "")
 		}
-		muted(concat({format_bytes(l.size if l.size > 0 else current.size), " on disk"}), x + 136 * s, y + (40 * s - fonts.body.height) / 2)
+		muted(concat({format_bytes(l.size if l.loaded else current.size), " on disk"}), x + 136 * s, y + (40 * s - fonts.body.height) / 2)
 	}
 	bx := r.x + r.w
 	can_clear := current.kind == "game" || current.kind == "latest"

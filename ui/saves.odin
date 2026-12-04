@@ -11,10 +11,19 @@ import "core:path/filepath"
 import "core:strings"
 
 World_Info :: struct {
-	name:        string,
-	size:        u64,
-	last_played: i64,
-	has_icon:    bool,
+	name:         string,
+	size:         u64,
+	last_played:  i64,
+	has_icon:     bool,
+	backup_count: int,
+	backup_size:  u64,
+}
+
+Backup_Info :: struct {
+	world:   string,
+	name:    string,
+	size:    u64,
+	created: i64,
 }
 
 Shot_Info :: struct {
@@ -24,14 +33,18 @@ Shot_Info :: struct {
 }
 
 Saves_View :: struct {
-	instance: string,
-	request:  u64,
-	loaded:   bool,
-	worlds:   [dynamic]World_Info,
-	shots:    [dynamic]Shot_Info,
-	store:    Store,
-	backing:  string, // world being backed up
-	backup:   u64,
+	instance:  string,
+	request:   u64,
+	loaded:    bool,
+	worlds:    [dynamic]World_Info,
+	backups:   [dynamic]Backup_Info,
+	shots:     [dynamic]Shot_Info,
+	store:     Store,
+	backing:   string, // world being backed up
+	backup:    u64,
+	expanded:  string, // world whose backups are shown
+	restoring: string, // backup being restored
+	restore:   u64,
 }
 
 Thumbs :: struct {
@@ -125,6 +138,7 @@ on_thumbnail :: proc(e: json.Object) {
 
 saves_request :: proc(instance: string) {
 	replace(&app.saves.instance, instance)
+	replace(&app.saves.expanded, "")
 	app.saves.loaded = false
 	app.saves.request = send(struct {op, instance: string} {"list_saves", instance})
 }
@@ -136,10 +150,16 @@ on_saves :: proc(e: json.Object, request: u64) {
 	}
 	a := store_reset(&v.store)
 	clear(&v.worlds)
+	clear(&v.backups)
 	clear(&v.shots)
 	for x in jarr(e, "worlds") {
 		o := x.(json.Object) or_continue
-		append(&v.worlds, World_Info{strings.clone(jstr(o, "name"), a), u64(jnum(o, "size")), i64(jnum(o, "last_played")), jbool(o, "has_icon")})
+		world := strings.clone(jstr(o, "name"), a)
+		append(&v.worlds, World_Info{world, u64(jnum(o, "size")), i64(jnum(o, "last_played")), jbool(o, "has_icon"), int(jnum(o, "backup_count")), u64(jnum(o, "backup_size"))})
+		for y in jarr(o, "backups") {
+			b := y.(json.Object) or_continue
+			append(&v.backups, Backup_Info{world, strings.clone(jstr(b, "name"), a), u64(jnum(b, "size")), i64(jnum(b, "created"))})
+		}
 	}
 	for x in jarr(e, "screenshots") {
 		o := x.(json.Object) or_continue
@@ -153,8 +173,21 @@ on_world_backed_up :: proc(e: json.Object, request: u64) {
 	if request == app.saves.backup {
 		app.saves.backup = 0
 		replace(&app.saves.backing, "")
+		app.saves.request = send(struct {op, instance: string} {"list_saves", app.saves.instance})
 	}
 	set_status(concat({"Backed up ", jstr(e, "world"), " to the backups folder"}))
+}
+
+on_world_restored :: proc(e: json.Object, request: u64) {
+	if request == app.saves.restore {
+		app.saves.restore = 0
+		replace(&app.saves.restoring, "")
+	}
+	if jstr(e, "mode") == "replace" {
+		set_status(concat({"Replaced ", jstr(e, "world"), " with its backup"}))
+	} else {
+		set_status(concat({"Restored backup as ", jstr(e, "name")}))
+	}
 }
 
 saves_header :: proc(r: Rect, text: string) {
@@ -195,8 +228,14 @@ tab_screenshots :: proc(r: Rect, inst: Instance) {
 		muted(fit_text(&fonts.body, concat({format_last_played(shot.taken), "  ·  ", format_bytes(shot.size)}), card.w - 24 * s), card.x + 12 * s, image.y + image.h + 9 * s)
 		path := filepath.join({dir, shot.name}, context.temp_allocator) or_else dir
 		if hovered {
-			// Over the picture: delete. A click anywhere else on the card opens it.
-			if icon_button(.Delete, {image.x + image.w - 40 * s, image.y + 8 * s, 32 * s, 32 * s}, concat({"shot-del:", shot.name})) {
+			// Over the picture: copy and delete. A click anywhere else on the card opens it.
+			if icon_button(.Copy, {image.x + image.w - 80 * s, image.y + 8 * s, 32 * s, 32 * s}, concat({"shot-copy:", shot.name})) {
+				if copy_image_to_clipboard(path) {
+					set_status("Copied image")
+				} else {
+					replace(&app.error, "Couldn't copy the image to the clipboard")
+				}
+			} else if icon_button(.Delete, {image.x + image.w - 40 * s, image.y + 8 * s, 32 * s, 32 * s}, concat({"shot-del:", shot.name})) {
 				open_dialog(.Delete_Save, shot.name, inst.id, "screenshot")
 			} else if clicked {
 				open_path(path)
@@ -205,6 +244,13 @@ tab_screenshots :: proc(r: Rect, inst: Instance) {
 	}
 	rows := (len(v.shots) + cols - 1) / cols
 	scroll_end(g, t, "screenshots", grid, f32(rows) * (card_h + gap))
+}
+
+backup_label :: proc(world, name: string) -> string {
+	if strings.has_prefix(name, world) && len(name) > len(world) + 5 {
+		return name[len(world) + 1:len(name) - 4]
+	}
+	return name
 }
 
 tab_worlds :: proc(r: Rect, inst: Instance) {
@@ -228,41 +274,83 @@ tab_worlds :: proc(r: Rect, inst: Instance) {
 		return
 	}
 	row_h := 80 * s
+	backup_h := 46 * s
 	offset := scroll_begin(g, "worlds", list)
 	y := list.y + offset
 	for w in v.worlds {
 		row := Rect{list.x, y, list.w - 12 * s, row_h}
-		y += row_h + 8 * s
-		if row.y > list.y + list.h || row.y + row.h < list.y {continue}
-		_, hovered, _ := interact(id(concat({"world:", w.name})), row)
-		draw_slot(g, .Card_Hover if hovered else .Card, row)
-		icon := Rect{row.x + 12 * s, row.y + 12 * s, row_h - 24 * s, row_h - 24 * s}
-		if w.has_icon {
-			draw_thumb(g, 1, inst.id, w.name, icon, 6 * s)
-		} else {
-			fill(g, icon, c.surface_hover, 6 * s)
-			glyph(g, .Grid, icon.x + icon.w / 2, icon.y + icon.h / 2, c.text_muted)
-		}
-		tx := icon.x + icon.w + 16 * s
-		tw := row.w - (tx - row.x) - 300 * s
-		draw_text(g, &fonts.strong, fit_text(&fonts.strong, w.name, tw), tx, row.y + row_h / 2 - fonts.strong.height - 1 * s, c.text)
-		muted(fit_text(&fonts.body, concat({"Played ", strings.to_lower(format_last_played(w.last_played), context.temp_allocator), "  ·  ", format_bytes(w.size)}), tw), tx, row.y + row_h / 2 + 3 * s)
+		expanded := v.expanded == w.name && w.backup_count > 0
+		extra: f32 = 0
+		if expanded {extra = f32(w.backup_count) * (backup_h + 4 * s) + 4 * s}
+		y += row_h + extra + 8 * s
+		if row.y <= list.y + list.h && row.y + row.h >= list.y {
+			clicked, hovered, _ := interact(id(concat({"world:", w.name})), row)
+			if clicked && w.backup_count > 0 {
+				replace(&v.expanded, "" if expanded else w.name)
+				expanded = !expanded
+			}
+			draw_slot(g, .Card_Hover if hovered else .Card, row)
+			icon := Rect{row.x + 12 * s, row.y + 12 * s, row_h - 24 * s, row_h - 24 * s}
+			if w.has_icon {
+				draw_thumb(g, 1, inst.id, w.name, icon, 6 * s)
+			} else {
+				fill(g, icon, c.surface_hover, 6 * s)
+				glyph(g, .Grid, icon.x + icon.w / 2, icon.y + icon.h / 2, c.text_muted)
+			}
+			tx := icon.x + icon.w + 16 * s
+			tw := row.w - (tx - row.x) - 300 * s
+			draw_text(g, &fonts.strong, fit_text(&fonts.strong, w.name, tw), tx, row.y + row_h / 2 - fonts.strong.height - 1 * s, c.text)
+			backup_word := "backup" if w.backup_count == 1 else "backups"
+			detail := concat({
+				"Played ", strings.to_lower(format_last_played(w.last_played), context.temp_allocator), "  ·  ", format_bytes(w.size),
+				fmt.tprintf("  ·  %d %s (%s)", w.backup_count, backup_word, format_bytes(w.backup_size)),
+			})
+			muted(fit_text(&fonts.body, detail, tw), tx, row.y + row_h / 2 + 3 * s)
+			if w.backup_count > 0 {
+				glyph(g, .Chevron_Down if expanded else .Chevron_Right, row.x + row.w - 322 * s, row.y + row_h / 2, c.text_muted, small = true)
+			}
 
-		by := row.y + (row_h - 38 * s) / 2
-		bx := row.x + row.w - 14 * s - 38 * s
-		if icon_button(.Delete, {bx, by, 38 * s, 38 * s}, concat({"world-del:", w.name}), framed = false) {
-			open_dialog(.Delete_Save, w.name, inst.id, "world")
+			by := row.y + (row_h - 38 * s) / 2
+			bx := row.x + row.w - 14 * s - 38 * s
+			if icon_button(.Delete, {bx, by, 38 * s, 38 * s}, concat({"world-del:", w.name}), framed = false) {
+				open_dialog(.Delete_Save, w.name, inst.id, "world")
+			}
+			bx -= 46 * s
+			if icon_button(.Folder, {bx, by, 38 * s, 38 * s}, concat({"world-dir:", w.name}), framed = false) {
+				open_path(filepath.join({saves_dir, w.name}, context.temp_allocator) or_else saves_dir)
+			}
+			bx -= 128 * s
+			if v.backing == w.name {
+				muted("Backing up...", bx + 12 * s, by + (38 * s - fonts.body.height) / 2)
+			} else if button(g, fonts, t, "Back up", {bx, by, 120 * s, 38 * s}, .Secondary, w.name, Icon.Copy) && v.backup == 0 {
+				replace(&v.backing, w.name)
+				v.backup = send(struct {op, instance, world: string} {"backup_world", inst.id, w.name})
+			}
 		}
-		bx -= 46 * s
-		if icon_button(.Folder, {bx, by, 38 * s, 38 * s}, concat({"world-dir:", w.name}), framed = false) {
-			open_path(filepath.join({saves_dir, w.name}, context.temp_allocator) or_else saves_dir)
-		}
-		bx -= 128 * s
-		if v.backing == w.name {
-			muted("Backing up...", bx + 12 * s, by + (38 * s - fonts.body.height) / 2)
-		} else if button(g, fonts, t, "Back up", {bx, by, 120 * s, 38 * s}, .Secondary, w.name, Icon.Copy) && v.backup == 0 {
-			replace(&v.backing, w.name)
-			v.backup = send(struct {op, instance, world: string} {"backup_world", inst.id, w.name})
+		if expanded {
+			index := 0
+			for b in v.backups {
+				if b.world != w.name {continue}
+				brow := Rect{row.x + 68 * s, row.y + row_h + 4 * s + f32(index) * (backup_h + 4 * s), row.w - 80 * s, backup_h}
+				index += 1
+				if brow.y > list.y + list.h || brow.y + brow.h < list.y {continue}
+				bhovered := contains(brow, ui.mouse) && contains(ui.clip, ui.mouse)
+				draw_slot(g, .Card_Hover if bhovered else .Panel, brow)
+				glyph(g, .Storage, brow.x + 22 * s, brow.y + brow.h / 2, c.text_muted)
+				label := concat({backup_label(w.name, b.name), "  ·  ", format_bytes(b.size)})
+				draw_text(g, &fonts.body, fit_text(&fonts.body, label, brow.w - 300 * s), brow.x + 42 * s, brow.y + (brow.h - fonts.body.height) / 2, c.text)
+				by := brow.y + (brow.h - 32 * s) / 2
+				bx := brow.x + brow.w - 10 * s - 32 * s
+				if icon_button(.Delete, {bx, by, 32 * s, 32 * s}, concat({"backup-del:", b.name}), framed = false) {
+					open_dialog(.Delete_Backup, b.name, inst.id, w.name)
+				}
+				bx -= 116 * s
+				if v.restoring == b.name {
+					muted("Restoring...", bx + 8 * s, brow.y + (brow.h - fonts.body.height) / 2)
+				} else if button(g, fonts, t, "Restore", {bx, by, 108 * s, 32 * s}, .Secondary, b.name, Icon.Restore) && v.restore == 0 {
+					open_dialog(.Restore_Backup, b.name, inst.id, w.name)
+				}
+			}
 		}
 	}
 	scroll_end(g, t, "worlds", list, y - offset - list.y)

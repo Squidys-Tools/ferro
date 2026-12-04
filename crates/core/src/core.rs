@@ -523,6 +523,14 @@ impl Core {
         saves::backup_world(&self.instance(id)?, world)
     }
 
+    pub fn restore_backup(&self, id: &str, world: &str, backup: &str, mode: saves::RestoreMode) -> Result<String> {
+        saves::restore_backup(&self.instance(id)?, world, backup, mode)
+    }
+
+    pub fn delete_backup(&self, id: &str, world: &str, backup: &str) -> Result<()> {
+        saves::delete_backup(&self.instance(id)?, world, backup)
+    }
+
     pub fn delete_save(&self, id: &str, kind: saves::Kind, name: &str) -> Result<()> {
         saves::delete(&self.instance(id)?, kind, name)
     }

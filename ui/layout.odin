@@ -504,9 +504,10 @@ draw_dialog :: proc(W, H: f32) {
 	switch app.dialog.kind {
 	case .None:
 	case .Versions: w, h = min(W - 80 * s, 640 * s), min(H - 80 * s, 520 * s)
-	case .Delete, .Delete_Save, .Delete_Server: w, h = min(W - 80 * s, 560 * s), 220 * s
+	case .Delete, .Delete_Save, .Delete_Server, .Delete_Backup: w, h = min(W - 80 * s, 560 * s), 220 * s
 	case .Server: w, h = min(W - 80 * s, 560 * s), 390 * s
 	case .Duplicate: w, h = min(W - 80 * s, 560 * s), 252 * s
+	case .Restore_Backup: w, h = min(W - 80 * s, 620 * s), 260 * s
 	case .New_Instance: w, h = min(W - 80 * s, 860 * s), min(H - 80 * s, 540 * s)
 	}
 	panel := Rect{(W - w) / 2, (H - h) / 2, w, h}
@@ -533,6 +534,40 @@ draw_dialog :: proc(W, H: f32) {
 				index:        int,
 			} {"remove_server", app.dialog.instance, app.dialog.server_index})
 			app.servers.loaded = false
+			close_dialog()
+		}
+		if button(g, fonts, t, "Cancel", {inner.x + inner.w - 232 * s, by, 100 * s, 42 * s}, .Ghost) {
+			close_dialog()
+		}
+	case .Restore_Backup:
+		page_title("Restore backup?", inner)
+		y := inner.y + fonts.title.height + 24 * s
+		muted(fit_text(&fonts.body, backup_label(app.dialog.project_id, app.dialog.title), inner.w), inner.x, y)
+		muted("A new copy keeps the current world as it is. Replacing moves the current world to the Recycle Bin first.", inner.x, y + fonts.body.height + 8 * s)
+		by := inner.y + inner.h - 42 * s
+		send_restore :: proc(mode: string) {
+			replace(&app.saves.restoring, app.dialog.title)
+			app.saves.restore = send(struct {op, instance, world, backup, mode: string} {"restore_backup", app.dialog.instance, app.dialog.project_id, app.dialog.title, mode})
+		}
+		if button(g, fonts, t, "Restore as new", {inner.x + inner.w - 150 * s, by, 150 * s, 42 * s}, .Primary) && app.saves.restore == 0 {
+			send_restore("copy")
+			close_dialog()
+		}
+		if button(g, fonts, t, "Replace existing", {inner.x + inner.w - 314 * s, by, 152 * s, 42 * s}, .Secondary) && app.saves.restore == 0 {
+			send_restore("replace")
+			close_dialog()
+		}
+		if button(g, fonts, t, "Cancel", {inner.x + inner.w - 404 * s, by, 78 * s, 42 * s}, .Ghost) {
+			close_dialog()
+		}
+	case .Delete_Backup:
+		page_title("Delete backup?", inner)
+		y := inner.y + fonts.title.height + 28 * s
+		muted(fit_text(&fonts.body, backup_label(app.dialog.project_id, app.dialog.title), inner.w), inner.x, y)
+		muted("The zip goes to the Recycle Bin, so you can still restore it from there.", inner.x, y + fonts.body.height + 6 * s)
+		by := inner.y + inner.h - 42 * s
+		if button(g, fonts, t, "Delete", {inner.x + inner.w - 120 * s, by, 120 * s, 42 * s}, .Primary) {
+			app.saves.request = send(struct {op, instance, world, backup: string} {"delete_backup", app.dialog.instance, app.dialog.project_id, app.dialog.title})
 			close_dialog()
 		}
 		if button(g, fonts, t, "Cancel", {inner.x + inner.w - 232 * s, by, 100 * s, 42 * s}, .Ghost) {
