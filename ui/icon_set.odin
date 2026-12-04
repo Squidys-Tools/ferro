@@ -6,6 +6,7 @@ package ferro_ui
 Icon :: enum {
 	Home, // home-01
 	Settings, // settings-01
+	Java, // java
 	Folder, // folder-01
 	Share, // share-08
 	Minimize, // minus-sign
@@ -42,6 +43,7 @@ Icon :: enum {
 ICON_CODEPOINTS := [Icon]rune {
 	.Home          = 0xF1E31,
 	.Settings      = 0xF257F,
+	.Java          = 0xF1EDC,
 	.Folder        = 0xF1D01,
 	.Share         = 0xF259D,
 	.Minimize      = 0xF2139,

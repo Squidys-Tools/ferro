@@ -9,7 +9,7 @@ The Settings tab of an instance page edits that instance's name, Minecraft versi
 - `settings-version` covers the Minecraft version arrows. An unsupported loader version falls back to the newest stable one.
 - `settings-loader` covers the Vanilla/Fabric/Quilt segments plus loader version arrows ("Newest stable").
 - `settings-memory` covers the max/min memory sliders.
-- `settings-java` covers Java "Choose..." / "Bundled", extra JVM args, and window size presets (Game default, 1280 × 720, 1600 × 900, 1920 × 1080).
+- `settings-java` covers the detected-Java picker (Automatic, system installs, custom executable), extra JVM args, and window size presets (Game default, 1280 × 720, 1600 × 900, 1920 × 1080).
 - `settings-save` / `settings-revert` cover the dirty tracking and the "Unsaved changes" hint.
 
 ## How to get to it (user POV)

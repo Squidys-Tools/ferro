@@ -9,6 +9,7 @@ pub mod gc;
 pub mod icons;
 pub mod instance;
 pub mod java;
+pub mod java_manage;
 pub mod launch;
 pub mod local_content;
 pub mod logs;

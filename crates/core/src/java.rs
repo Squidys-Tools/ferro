@@ -54,15 +54,9 @@ fn platform() -> &'static str {
     if cfg!(target_arch = "aarch64") { "windows-arm64" } else { "windows-x64" }
 }
 
-/// Returns the `javaw.exe` for `component`, downloading the runtime if it isn't installed.
-pub async fn ensure_runtime(http: &reqwest::Client, paths: &Paths, component: &str, progress: &ProgressFn) -> Result<PathBuf> {
+async fn download_plan(http: &reqwest::Client, paths: &Paths, component: &str) -> Result<(PathBuf, String, Vec<Download>)> {
+    crate::java_manage::check_component(component)?;
     let dir = paths.runtimes().join(component);
-    let javaw = dir.join("bin").join("javaw.exe");
-    let marker = dir.join(MARKER);
-    if javaw.exists() && marker.exists() {
-        return Ok(javaw);
-    }
-
     let index: HashMap<String, HashMap<String, Vec<RuntimeEntry>>> = get_json(http, RUNTIME_INDEX).await?;
     let entry = index
         .get(platform())
@@ -84,9 +78,31 @@ pub async fn ensure_runtime(http: &reqwest::Client, paths: &Paths, component: &s
             RuntimeFile::Link => {}
         }
     }
+    Ok((dir, entry.manifest.sha1.clone(), files))
+}
+
+/// Returns the `javaw.exe` for `component`, downloading the runtime if it isn't installed.
+pub async fn ensure_runtime(http: &reqwest::Client, paths: &Paths, component: &str, progress: &ProgressFn) -> Result<PathBuf> {
+    crate::java_manage::check_component(component)?;
+    let dir = paths.runtimes().join(component);
+    let javaw = dir.join("bin").join("javaw.exe");
+    let marker = dir.join(MARKER);
+    if javaw.exists() && marker.exists() {
+        return Ok(javaw);
+    }
+
+    let (dir, manifest_sha, files) = download_plan(http, paths, component).await?;
     download::ensure_all(http, "java", files, Verify::Size, 32, progress).await?;
-    std::fs::write(&marker, &entry.manifest.sha1)?;
+    std::fs::write(dir.join(MARKER), manifest_sha)?;
     Ok(javaw)
+}
+
+/// Re-verifies every file of an installed runtime and downloads replacements for missing or corrupt ones.
+pub async fn repair_runtime(http: &reqwest::Client, paths: &Paths, component: &str, progress: &ProgressFn) -> Result<()> {
+    let (dir, manifest_sha, files) = download_plan(http, paths, component).await?;
+    download::ensure_all(http, "java", files, Verify::Hash, 32, progress).await?;
+    std::fs::write(dir.join(MARKER), manifest_sha)?;
+    Ok(())
 }
 
 /// Mojang's runtimes ship without the JDK's base class-data-sharing archive, which makes the JVM start slower and

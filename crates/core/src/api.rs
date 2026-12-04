@@ -20,6 +20,7 @@ use crate::instance::InstanceConfig;
 use crate::settings::InstanceChanges;
 use crate::download::{ProgressFn, Verify};
 use crate::instance::{Instance, LoaderKind, PlayStats};
+use crate::java_manage::{JavaInstall, JavaRuntimeInfo};
 use crate::launch::Timings;
 use crate::logs::{LogChunk, LogSource};
 use crate::saves::{Kind as SaveKind, RestoreMode, Screenshot, World};
@@ -246,6 +247,22 @@ pub enum Command {
         instance: String,
         changes: InstanceChanges,
     },
+    /// Installed Mojang runtimes and Java installations found on this machine.
+    ListJava,
+    RepairJavaRuntime {
+        component: String,
+    },
+    RemoveJavaRuntime {
+        component: String,
+    },
+    /// Reads the `release` file beside one user-chosen java executable.
+    InspectJava {
+        path: PathBuf,
+    },
+    /// The runtime component and Java major version a Minecraft version needs.
+    GetJavaRequirement {
+        minecraft: String,
+    },
     /// Fetches icons; each one arrives as its own `icon` event.
     /// Decodes an image from the themes folder, scaled to fit `max_size`; arrives as an `image` event.
     DecodeImage {
@@ -403,6 +420,10 @@ pub enum Event {
     Updates { request: u64, instance: String, updates: Vec<Update> },
     InstanceDeleted { request: u64, instance: String, freed: CleanReport },
     InstanceSettings { request: u64, instance: String, config: InstanceConfig, total_memory_mb: u32 },
+    /// `message` is a user-facing result when this event answers a repair/remove request.
+    JavaInfo { request: u64, runtimes: Vec<JavaRuntimeInfo>, installs: Vec<JavaInstall>, message: String },
+    JavaInstallInfo { request: u64, install: JavaInstall },
+    JavaRequirement { request: u64, minecraft: String, component: String, major: u32 },
     Cleaned { request: u64, freed: CleanReport },
     ProjectVersions { request: u64, project_id: String, versions: Vec<VersionInfo> },
     /// `rgba` is base64 of `size` x `size` RGBA8 pixels; empty when the icon couldn't be loaded.
@@ -763,6 +784,25 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
             let config = core.update_instance(&instance, changes).await?;
             sink.emit(Event::InstanceSettings { request, instance, config, total_memory_mb: core.total_memory_mb() });
         }
+        Command::ListJava => emit_java_info(sink, core, request, "").await?,
+        Command::RepairJavaRuntime { component } => {
+            let progress = throttled_progress(sink.clone(), request);
+            core.repair_java_runtime(&component, &progress).await?;
+            emit_java_info(sink, core, request, &format!("Repaired {component}")).await?;
+        }
+        Command::RemoveJavaRuntime { component } => {
+            let freed = core.remove_java_runtime(&component).await?;
+            let mb = freed.bytes as f64 / (1024.0 * 1024.0);
+            emit_java_info(sink, core, request, &format!("Removed {component}, freed {mb:.1} MB")).await?;
+        }
+        Command::InspectJava { path } => {
+            let install = core.inspect_java(&path)?;
+            sink.emit(Event::JavaInstallInfo { request, install });
+        }
+        Command::GetJavaRequirement { minecraft } => {
+            let requirement = core.java_requirement(&minecraft).await?;
+            sink.emit(Event::JavaRequirement { request, minecraft, component: requirement.component, major: requirement.major_version });
+        }
         Command::DecodeImage { path, max_size } => {
             let themes = std::path::absolute(core.paths.root.join("themes"))?;
             let path = std::path::absolute(&path)?;
@@ -846,6 +886,11 @@ async fn emit_saves(sink: &Sink, core: &Arc<Core>, request: u64, instance: Strin
 fn emit_skins(sink: &Sink, request: u64, library: SkinLibrary, message: Option<String>) {
     let skins = library.skins.iter().map(SkinSummary::from).collect();
     sink.emit(Event::Skins { request, skins, selected: library.selected, message });
+}
+async fn emit_java_info(sink: &Sink, core: &Arc<Core>, request: u64, message: &str) -> Result<()> {
+    let overview = core.java_overview().await?;
+    sink.emit(Event::JavaInfo { request, runtimes: overview.runtimes, installs: overview.installs, message: message.to_string() });
+    Ok(())
 }
 
 fn emit_content(sink: &Sink, request: u64, instance: String, manifest: &ContentManifest) {

@@ -9,8 +9,9 @@ use crate::demo::{self, Catalog};
 use crate::duplicate;
 use crate::download::{ProgressFn, Verify};
 use crate::instance::{self, Instance, InstanceConfig, Loader, LoaderKind};
+use crate::java_manage;
 use crate::launch::{self, Launched};
-use crate::meta::{LoaderVersion, Manifest, Meta};
+use crate::meta::{JavaVersion, LoaderVersion, Manifest, Meta};
 use crate::gc::{self, CleanReport};
 use crate::icons;
 use crate::local_content::{self, LocalInstall};
@@ -536,6 +537,61 @@ impl Core {
 }
 
 impl Core {
+    /// Installed Mojang runtimes plus Java installations detected on this machine (or in the demo root).
+    pub async fn java_overview(&self) -> Result<java_manage::JavaOverview> {
+        let paths = self.paths.clone();
+        let demo = self.demo.is_some();
+        tokio::task::spawn_blocking(move || {
+            let mut input = if demo { demo::java_detection_input(&paths) } else { java_manage::system_detection_input() };
+            if let Ok(instances) = instance::list(&paths) {
+                input.explicit.extend(
+                    instances
+                        .iter()
+                        .filter_map(|i| i.config.java.path.clone())
+                        .map(|p| (p, "Instance setting".to_string())),
+                );
+            }
+            java_manage::overview(&paths, input)
+        })
+        .await?
+    }
+
+    /// Describes one Java executable chosen by the user. Demo roots stay self-contained even here.
+    pub fn inspect_java(&self, path: &std::path::Path) -> Result<java_manage::JavaInstall> {
+        let path = std::path::absolute(path)?;
+        if self.demo.is_some() && !path.starts_with(&self.paths.root) {
+            anyhow::bail!("demo mode only inspects Java inside the demo root");
+        }
+        java_manage::inspect_java(&path, "Custom path").with_context(|| format!("{} is not a Java installation", path.display()))
+    }
+
+    /// The Mojang runtime component and Java major version a Minecraft version asks for.
+    pub async fn java_requirement(&self, minecraft: &str) -> Result<JavaVersion> {
+        if self.demo.is_some() {
+            return demo::java_requirement(minecraft);
+        }
+        let manifest = self.manifest().await?;
+        let version = self.meta().vanilla(manifest.find(minecraft)?).await?;
+        Ok(version.java_version.unwrap_or(JavaVersion { component: "jre-legacy".into(), major_version: 8 }))
+    }
+
+    pub async fn repair_java_runtime(&self, component: &str, progress: &ProgressFn) -> Result<()> {
+        java_manage::check_component(component)?;
+        let _storage = self.storage_lock.read().await;
+        if self.demo.is_some() {
+            demo::repair_runtime(&self.paths, component, progress)
+        } else {
+            crate::java::repair_runtime(&self.http, &self.paths, component, progress).await
+        }
+    }
+
+    pub async fn remove_java_runtime(&self, component: &str) -> Result<CleanReport> {
+        java_manage::check_component(component)?;
+        let _storage = self.storage_lock.write().await;
+        let (paths, component) = (self.paths.clone(), component.to_string());
+        tokio::task::spawn_blocking(move || java_manage::remove_runtime(&paths, &component)).await?
+    }
+
     pub fn total_memory_mb(&self) -> u32 {
         crate::win::total_memory_mb()
     }

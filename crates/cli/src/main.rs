@@ -113,6 +113,11 @@ enum Cmd {
     },
     /// Remove unused mods, libraries, assets and Java runtimes.
     Clean,
+    /// List and manage Java runtimes and detected Java installations.
+    Java {
+        #[command(subcommand)]
+        command: JavaCmd,
+    },
     /// Write an offline demo data folder (fake instances, content, catalog, logs) for testing.
     Demo {
         /// Folder to create; only an existing demo folder can be replaced.
@@ -163,6 +168,16 @@ enum Cmd {
         #[command(subcommand)]
         command: ModpackCmd,
     },
+}
+
+#[derive(Subcommand)]
+enum JavaCmd {
+    /// List Mojang runtimes Ferro installed and Java found on this PC.
+    List,
+    /// Re-verify and re-download a Mojang runtime.
+    Repair { component: String },
+    /// Remove a Mojang runtime no instance uses.
+    Remove { component: String },
 }
 
 #[derive(Subcommand)]
@@ -440,6 +455,30 @@ async fn main() -> Result<()> {
             let freed = core.clean_all().await?;
             println!("removed {} files, freed {}", freed.files, human(freed.bytes));
         }
+        Cmd::Java { command } => match command {
+            JavaCmd::List => {
+                let java = core.java_overview().await?;
+                println!("Mojang runtimes:");
+                for r in &java.runtimes {
+                    let version = if r.version.is_empty() { "unknown version".to_string() } else { format!("Java {}", r.version) };
+                    let used = if r.used_by.is_empty() { "unused".into() } else { format!("used by {}", r.used_by.join(", ")) };
+                    println!("{:<24} {:<18} {:>9}  {used}", r.component, version, human(r.size_bytes));
+                }
+                println!("\nJava on this PC:");
+                for j in &java.installs {
+                    let version = if j.version.is_empty() { "unknown version".to_string() } else { format!("Java {}", j.version) };
+                    println!("{:<28} {:<24} {:<28} {}", j.vendor, version, j.source, j.path.display());
+                }
+            }
+            JavaCmd::Repair { component } => {
+                core.repair_java_runtime(&component, &progress_bar()).await?;
+                eprintln!("\nrepaired {component}");
+            }
+            JavaCmd::Remove { component } => {
+                let freed = core.remove_java_runtime(&component).await?;
+                println!("removed {component}: {} files, freed {}", freed.files, human(freed.bytes));
+            }
+        },
         Cmd::ProjectVersions { project, instance } => {
             for v in core.project_versions(&project, instance.as_deref()).await? {
                 println!("{:<10} {:<36} {:<8} {} [{}]", v.id, v.version_number, v.version_type, v.game_versions.join(","), v.loaders.join(","));

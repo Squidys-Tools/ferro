@@ -35,6 +35,7 @@ Menu :: enum {
 	Account,
 	Target, // instance picker on the Browse page
 	Log_Source, // log picker on the Logs tab
+	Java, // detected-Java picker in instance Settings
 }
 
 STATUS_SECONDS :: 6
@@ -308,6 +309,23 @@ avatar :: proc(r: Rect, name: string) {
 // ---------------------------------------------------------------------------------------------------------------
 // Menus
 
+// Anchored drop-downs open downward while the whole menu fits; otherwise they use the side with more room.
+dropdown_panel :: proc(anchor: Rect, H, width, content_h: f32) -> Rect {
+	s := ui.scale
+	gap := 6 * s
+	margin := 8 * s
+	desired := min(content_h, max(H - 2 * margin, 32 * s))
+	below := H - margin - (anchor.y + anchor.h + gap)
+	above := anchor.y - gap - margin
+	upwards := below < desired && above > below
+	space := above if upwards else below
+	minimum := min(desired, 72 * s)
+	h := min(desired, max(space, minimum))
+	y := anchor.y - gap - h if upwards else anchor.y + anchor.h + gap
+	y = clamp(y, margin, max(margin, H - margin - h))
+	return {anchor.x, y, width, h}
+}
+
 draw_menu :: proc(W, H: f32) {
 	g, t, fonts, s := &app.gfx, &app.theme, &app.fonts, ui.scale
 	c := &t.colors
@@ -320,10 +338,13 @@ draw_menu :: proc(W, H: f32) {
 		panel = {min(anchor.x + anchor.w, W - 8 * s) - 320 * s, anchor.y + anchor.h + 10 * s, 320 * s, 292 * s}
 	case .Target:
 		rows := max(len(app.instances), 1)
-		panel = {anchor.x, anchor.y + anchor.h + 6 * s, max(anchor.w, 300 * s), min(f32(rows) * 44 * s + 12 * s, H - anchor.y - anchor.h - 40 * s)}
+		panel = dropdown_panel(anchor, H, max(anchor.w, 300 * s), f32(rows) * 44 * s + 12 * s)
 	case .Log_Source:
 		rows := max(len(app.logs.sources), 1)
-		panel = {anchor.x, anchor.y + anchor.h + 6 * s, max(anchor.w, 380 * s), min(f32(rows) * 44 * s + 12 * s, H - anchor.y - anchor.h - 40 * s)}
+		panel = dropdown_panel(anchor, H, max(anchor.w, 380 * s), f32(rows) * 44 * s + 12 * s)
+	case .Java:
+		rows := max(len(app.java_installs) + 2, 2)
+		panel = dropdown_panel(anchor, H, max(anchor.w, 520 * s), f32(rows) * 56 * s + 24 * s)
 	}
 	// Everything under the menu ignores input this frame (`ui.modal`), so a click outside only closes it.
 	if ui.escape || (ui.mouse_pressed && !contains(panel, ui.mouse)) {
@@ -337,6 +358,8 @@ draw_menu :: proc(W, H: f32) {
 	case .None:
 	case .Log_Source:
 		logs_menu(inner)
+	case .Java:
+		java_menu(inner)
 	case .Account:
 		a, signed_in := default_account()
 		avatar({inner.x, inner.y, 40 * s, 40 * s}, a.name)

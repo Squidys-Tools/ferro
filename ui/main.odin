@@ -99,6 +99,12 @@ App :: struct {
 	dialog:          Dialog,
 	clean_result:    string,
 	form:            Instance_Form,
+	// Java runtimes and detected installations
+	java_runtimes:   [dynamic]Java_Runtime,
+	java_installs:   [dynamic]Java_Install,
+	java_store:      Store,
+	java_loaded:     bool,
+	java_request:    u64,
 	// game mode
 	game_mode:       bool,
 	images:          Images,
