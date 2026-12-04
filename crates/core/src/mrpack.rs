@@ -1,7 +1,7 @@
 //! Modrinth modpacks (`.mrpack`): a zip with `modrinth.index.json` listing files to download, plus `overrides/`
 //! (and `client-overrides/`) copied over the game directory.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -9,10 +9,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 
-use crate::content::{self, ContentKind, link_from_store, store_path};
+use crate::content::{self, ContentKind, ContentManifest, link_from_store, store_path};
 use crate::download::{self, Download, ProgressFn, Verify};
 use crate::instance::{self, Instance, InstanceConfig, Loader, ModpackInfo, version_component};
-use crate::modrinth::{Modrinth, pick_version};
+use crate::modrinth::{Modrinth, Version, pick_version};
 use crate::paths::Paths;
 
 const INDEX: &str = "modrinth.index.json";
@@ -51,6 +51,53 @@ pub struct Env {
     pub server: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ChangeAction {
+    Add,
+    Update,
+    Remove,
+    /// The new pack wants this path, but an existing file there belongs to the user, so it stays untouched.
+    Conflict,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModpackChange {
+    pub action: ChangeAction,
+    pub path: String,
+}
+
+/// A newer Modrinth pack version, with the files that applying it adds, replaces or removes.
+#[derive(Debug, Clone, Serialize)]
+pub struct ModpackUpdate {
+    pub project_id: String,
+    pub title: String,
+    pub current_version: String,
+    pub new_version_id: String,
+    pub new_version_number: String,
+    pub minecraft: String,
+    pub loader: String,
+    pub changes: Vec<ModpackChange>,
+}
+
+/// Choices for an export. Empty name/version fall back to the instance name and its pack version (or 1.0.0).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExportOptions {
+    pub name: String,
+    pub version: String,
+    /// config, defaultconfigs, kubejs and scripts.
+    pub include_configs: bool,
+    /// Files in mods/resourcepacks/shaderpacks that aren't referenced from Modrinth.
+    pub include_local_files: bool,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self { name: String::new(), version: String::new(), include_configs: true, include_local_files: true }
+    }
+}
+
 /// A path inside the game directory. Rejects absolute paths, drive letters and `..`, so a pack can't write
 /// anywhere outside its instance.
 pub fn safe_relative(path: &str) -> Option<PathBuf> {
@@ -72,7 +119,554 @@ pub fn allowed_url(url: &str) -> bool {
     url.strip_prefix("https://").and_then(|rest| rest.split('/').next()).is_some_and(|host| ALLOWED_HOSTS.contains(&host))
 }
 
-fn read_index(mrpack: &Path) -> Result<Index> {
+fn normalized_relative(path: &str) -> Result<String> {
+    let rel = safe_relative(path).ok_or_else(|| anyhow!("unsafe modpack path: {path}"))?;
+    Ok(rel.to_string_lossy().replace('\\', "/"))
+}
+
+/// Final client-visible files of a pack: indexed downloads first, overrides/client-overrides winning.
+fn pack_files(index: &Index, mrpack: &Path) -> Result<HashMap<String, String>> {
+    let mut files = HashMap::new();
+    for f in index.files.iter().filter(|f| f.env.as_ref().is_none_or(|e| e.client != "unsupported")) {
+        let rel = normalized_relative(&f.path)?;
+        let sha1 = f.hashes.get("sha1").ok_or_else(|| anyhow!("{} has no sha1", f.path))?;
+        files.insert(rel, sha1.clone());
+    }
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(mrpack)?)?;
+    for prefix in ["overrides/", "client-overrides/"] {
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i)?;
+            let name = entry.name()?.into_owned();
+            let Some(rel) = name.strip_prefix(prefix).map(str::to_string) else { continue };
+            if entry.is_dir() || rel.is_empty() {
+                continue;
+            }
+            let rel = normalized_relative(&rel)?;
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes)?;
+            files.insert(rel, hex::encode(sha1::Sha1::digest(&bytes)));
+        }
+    }
+    Ok(files)
+}
+
+fn diff_files(old: &HashMap<String, String>, new: &HashMap<String, String>) -> Vec<ModpackChange> {
+    let mut changes = Vec::new();
+    for (path, hash) in new {
+        match old.get(path) {
+            None => changes.push(ModpackChange { action: ChangeAction::Add, path: path.clone() }),
+            Some(old) if old != hash => changes.push(ModpackChange { action: ChangeAction::Update, path: path.clone() }),
+            Some(_) => {}
+        }
+    }
+    for path in old.keys().filter(|p| !new.contains_key(*p)) {
+        changes.push(ModpackChange { action: ChangeAction::Remove, path: path.clone() });
+    }
+    changes.sort_by(|a, b| a.path.cmp(&b.path));
+    changes
+}
+
+fn is_content_path(path: &str) -> bool {
+    safe_relative(path)
+        .and_then(|rel| {
+            rel.components()
+                .next()
+                .and_then(|c| c.as_os_str().to_str())
+                .map(str::to_string)
+        })
+        .and_then(|d| ContentKind::from_dir(&d))
+        .is_some()
+}
+
+fn entry_path(entry: &crate::content::ContentEntry) -> Option<String> {
+    normalized_relative(&format!("{}/{}", entry.kind.dir(), entry.file_name)).ok()
+}
+
+fn disabled_path(path: &Path) -> PathBuf {
+    let mut disabled = path.as_os_str().to_os_string();
+    disabled.push(".disabled");
+    PathBuf::from(disabled)
+}
+
+/// Paths an update may change. `owned` is the old pack's file set plus current content entries for projects the old
+/// pack shipped (the file name may have changed when that mod was updated on its own). New-pack paths that already
+/// exist without being owned are user files: they win, and the pack file is not installed there.
+#[derive(Default)]
+struct FilePlan {
+    owned: HashSet<String>,
+    install: HashSet<String>,
+    conflicts: HashSet<String>,
+}
+
+impl FilePlan {
+    fn touched(&self) -> HashSet<String> {
+        self.owned.union(&self.install).cloned().collect()
+    }
+}
+
+fn plan_update_files(
+    game: &Path,
+    old_files: &HashMap<String, String>,
+    new_files: &HashMap<String, String>,
+    manifest: &ContentManifest,
+    pack_projects: &HashSet<String>,
+) -> FilePlan {
+    let mut plan = FilePlan {
+        owned: old_files.keys().cloned().collect(),
+        ..FilePlan::default()
+    };
+    for entry in &manifest.entries {
+        if entry
+            .project_id
+            .as_ref()
+            .is_some_and(|p| pack_projects.contains(p))
+            && let Some(rel) = entry_path(entry)
+        {
+            plan.owned.insert(rel);
+        }
+    }
+    for path in new_files.keys() {
+        if plan.owned.contains(path) {
+            plan.install.insert(path.clone());
+            continue;
+        }
+        let Some(rel) = safe_relative(path) else {
+            continue;
+        };
+        if game.join(&rel).exists() || game.join(disabled_path(&rel)).exists() {
+            plan.conflicts.insert(path.clone());
+        } else {
+            plan.install.insert(path.clone());
+        }
+    }
+    plan
+}
+
+fn mark_conflicts(changes: &mut [ModpackChange], plan: &FilePlan) {
+    for change in changes {
+        if change.action == ChangeAction::Add && plan.conflicts.contains(&change.path) {
+            change.action = ChangeAction::Conflict;
+        }
+    }
+}
+
+/// Projects whose files the old pack shipped. The hash lookup is what still recognizes a pack mod after the user
+/// updated that mod on its own and its file name changed.
+async fn pack_projects(
+    http: &reqwest::Client,
+    old_files: &HashMap<String, String>,
+    manifest: &ContentManifest,
+) -> Result<HashSet<String>> {
+    let mut projects: HashSet<String> = manifest
+        .entries
+        .iter()
+        .filter(|e| entry_path(e).is_some_and(|rel| old_files.contains_key(&rel)))
+        .filter_map(|e| e.project_id.clone())
+        .collect();
+    let hashes: Vec<String> = old_files
+        .iter()
+        .filter(|(path, _)| is_content_path(path))
+        .map(|(_, hash)| hash.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if !hashes.is_empty() {
+        projects.extend(
+            Modrinth { http }
+                .versions_by_hash(&hashes)
+                .await?
+                .into_values()
+                .map(|v| v.project_id),
+        );
+    }
+    Ok(projects)
+}
+
+fn legacy_pack_file_on_disk(game: &Path, path: &str, hash: &str) -> bool {
+    let Some(rel) = safe_relative(path) else {
+        return false;
+    };
+    [game.join(&rel), game.join(disabled_path(&rel))].iter().any(|candidate| {
+        candidate.is_file()
+            && download::sha1_file(candidate).is_ok_and(|disk| disk.eq_ignore_ascii_case(hash))
+    })
+}
+
+fn owned_pack_files(
+    game: &Path,
+    old_files: &HashMap<String, String>,
+    installed_paths: Option<&[String]>,
+) -> HashMap<String, String> {
+    let Some(paths) = installed_paths else {
+        return old_files
+            .iter()
+            .filter(|(path, hash)| legacy_pack_file_on_disk(game, path, hash))
+            .map(|(path, hash)| (path.clone(), hash.clone()))
+            .collect();
+    };
+    let installed: HashSet<&str> = paths.iter().map(String::as_str).collect();
+    old_files
+        .iter()
+        .filter(|(path, _)| installed.contains(path.as_str()))
+        .map(|(path, hash)| (path.clone(), hash.clone()))
+        .collect()
+}
+
+async fn owned_pack_files_async(game: PathBuf, old_files: HashMap<String, String>, installed: Option<Vec<String>>) -> Result<HashMap<String, String>> {
+    Ok(tokio::task::spawn_blocking(move || owned_pack_files(&game, &old_files, installed.as_deref())).await?)
+}
+
+fn installed_paths(new_files: &HashMap<String, String>, plan: &FilePlan) -> Vec<String> {
+    let mut paths: Vec<String> = new_files
+        .keys()
+        .filter(|path| plan.install.contains(*path))
+        .cloned()
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn newer_pack_version<'a>(versions: &'a [Version], current_id: &str) -> Option<&'a Version> {
+    let newest = pick_version(versions)?;
+    (newest.id != current_id && content::version_is_newer(versions, current_id, newest))
+        .then_some(newest)
+}
+
+fn content_mutation_paths(paths: &HashSet<String>) -> HashSet<PathBuf> {
+    paths
+        .iter()
+        .filter(|path| is_content_path(path))
+        .filter_map(|path| safe_relative(path))
+        .collect()
+}
+
+const BACKUP_PREFIX: &str = ".pack-update-";
+const JOURNAL_SUFFIX: &str = ".journal";
+const OPERATION_LOCK_FILE: &str = ".pack-update.lock";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UpdateJournal {
+    committed: bool,
+    files: Vec<(String, bool)>,
+    metadata: Vec<(String, bool)>,
+}
+
+fn normalized_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/")
+}
+
+fn journal_files(game: &Path, touched: &HashSet<String>) -> Result<Vec<(String, bool)>> {
+    let mut paths: Vec<&String> = touched.iter().collect();
+    paths.sort();
+    let mut out = Vec::new();
+    for path in paths {
+        let rel = safe_relative(path).ok_or_else(|| anyhow!("unsafe modpack path: {path}"))?;
+        for rel in [rel.clone(), disabled_path(&rel)] {
+            out.push((normalized_path(&rel), game.join(&rel).exists()));
+        }
+    }
+    Ok(out)
+}
+
+fn remove_if_exists(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn restore_entry(base: &Path, backup_root: &Path, path: &str, existed: bool) -> Result<()> {
+    let rel = safe_relative(path)
+        .ok_or_else(|| anyhow!("unsafe modpack path in update journal: {path}"))?;
+    let target = base.join(&rel);
+    let backup = backup_root.join(&rel);
+    if existed {
+        if backup.exists() {
+            remove_if_exists(&target)?;
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if std::fs::rename(&backup, &target).is_err() {
+                std::fs::copy(&backup, &target)?;
+                let _ = std::fs::remove_file(&backup);
+            }
+        } else if !target.exists() {
+            bail!("original `{path}` is missing from both the instance and the backup");
+        }
+    } else {
+        remove_if_exists(&target)?;
+    }
+    Ok(())
+}
+
+fn rollback_entries(
+    instance_dir: &Path,
+    game_dir: &Path,
+    backup_dir: &Path,
+    journal: &UpdateJournal,
+) -> Result<()> {
+    let mut errors = Vec::new();
+    for (path, existed) in &journal.metadata {
+        if let Err(e) = restore_entry(instance_dir, &backup_dir.join("meta"), path, *existed) {
+            errors.push(format!("{path}: {e:#}"));
+        }
+    }
+    for (path, existed) in journal.files.iter().rev() {
+        if let Err(e) = restore_entry(game_dir, &backup_dir.join("files"), path, *existed) {
+            errors.push(format!("{path}: {e:#}"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "rollback did not fully restore the instance: {}. The backup was kept at {}",
+            errors.join("; "),
+            backup_dir.display()
+        ))
+    }
+}
+
+fn cleanup_backup(backup_dir: &Path, journal_path: &Path) -> Result<()> {
+    if backup_dir.exists() {
+        std::fs::remove_dir_all(backup_dir)
+            .with_context(|| format!("removing {}", backup_dir.display()))?;
+    }
+    remove_if_exists(journal_path)
+}
+
+pub(crate) struct InstanceOperationLock {
+    _file: std::fs::File,
+}
+
+pub(crate) fn try_lock_instance_operation(instance_dir: &Path) -> Result<Option<InstanceOperationLock>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let path = instance_dir.join(OPERATION_LOCK_FILE);
+    match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(&path) {
+        Ok(file) => Ok(Some(InstanceOperationLock { _file: file })),
+        Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("opening {}", path.display())),
+    }
+}
+
+pub(crate) fn lock_instance_operation(instance: &Instance) -> Result<InstanceOperationLock> {
+    try_lock_instance_operation(&instance.dir)?.ok_or_else(|| {
+        anyhow!(
+            "another launcher process is updating or launching `{}`; try again when it finishes",
+            instance.config.name
+        )
+    })
+}
+
+fn update_journals(instance_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(instance_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(BACKUP_PREFIX) && n.ends_with(JOURNAL_SUFFIX))
+        })
+        .collect()
+}
+
+pub(crate) fn has_update_journal(instance_dir: &Path) -> bool {
+    !update_journals(instance_dir).is_empty()
+}
+
+fn backup_dir_for_journal(instance_dir: &Path, journal_path: &Path) -> Option<PathBuf> {
+    let file_name = journal_path.file_name()?.to_str()?;
+    let backup_name = file_name
+        .strip_suffix(JOURNAL_SUFFIX)
+        .filter(|name| name.starts_with(BACKUP_PREFIX))?;
+    Some(instance_dir.join(backup_name))
+}
+
+struct UpdateBackup {
+    dir: PathBuf,
+    journal_path: PathBuf,
+    instance_dir: PathBuf,
+    game_dir: PathBuf,
+    journal: UpdateJournal,
+}
+
+impl UpdateBackup {
+    /// Writes a recovery journal, then moves every file the update may replace or remove aside. A locked destination
+    /// fails here, before any replacement is written; anything already moved is put straight back.
+    fn create(instance: &Instance, touched: &HashSet<String>) -> Result<Self> {
+        let backup_name = format!("{BACKUP_PREFIX}{}", uuid::Uuid::new_v4().simple());
+        let dir = instance.dir.join(&backup_name);
+        std::fs::create_dir_all(dir.join("files"))?;
+        std::fs::create_dir_all(dir.join("meta"))?;
+        let journal_path = instance.dir.join(format!("{backup_name}{JOURNAL_SUFFIX}"));
+        let journal = UpdateJournal {
+            committed: false,
+            files: journal_files(&instance.game_dir(), touched)?,
+            metadata: ["content.json", "instance.toml"]
+                .into_iter()
+                .map(|name| (name.to_string(), instance.dir.join(name).exists()))
+                .collect(),
+        };
+        crate::meta::write_json(&journal_path, &journal)?;
+        let mut backup = Self {
+            dir,
+            journal_path,
+            instance_dir: instance.dir.clone(),
+            game_dir: instance.game_dir(),
+            journal,
+        };
+        let result = (|| -> Result<()> {
+            for (name, existed) in &backup.journal.metadata {
+                if *existed {
+                    let src = backup.instance_dir.join(name);
+                    let dst = backup.dir.join("meta").join(name);
+                    let tmp = dst.with_extension("part");
+                    std::fs::copy(&src, &tmp)?;
+                    std::fs::rename(&tmp, &dst)?;
+                }
+            }
+            let mut paths: Vec<&String> = touched.iter().collect();
+            paths.sort();
+            for path in paths {
+                let rel =
+                    safe_relative(path).ok_or_else(|| anyhow!("unsafe modpack path: {path}"))?;
+                backup.move_out(rel.clone())?;
+                backup.move_out(disabled_path(&rel))?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => Ok(backup),
+            Err(e) => Err(with_rollback(e, backup)),
+        }
+    }
+
+    fn move_out(&mut self, rel: PathBuf) -> Result<()> {
+        let src = self.game_dir.join(&rel);
+        if src.exists() {
+            if !src.is_file() {
+                bail!("{} is a directory, not a pack file", src.display());
+            }
+            let backup = self.dir.join("files").join(&rel);
+            std::fs::create_dir_all(backup.parent().expect("backup path has a parent"))?;
+            std::fs::rename(&src, &backup).with_context(|| {
+                format!(
+                    "can't update `{}` while {} is in use; close the game first",
+                    rel.display(),
+                    src.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    fn rollback(self) -> Result<()> {
+        let result = rollback_entries(&self.instance_dir, &self.game_dir, &self.dir, &self.journal);
+        if result.is_ok() {
+            let _ = cleanup_backup(&self.dir, &self.journal_path);
+        }
+        result
+    }
+
+    fn mark_committed(&mut self) -> Result<()> {
+        self.journal.committed = true;
+        crate::meta::write_json(&self.journal_path, &self.journal)
+    }
+
+    fn commit(self) {
+        let _ = cleanup_backup(&self.dir, &self.journal_path);
+    }
+}
+
+fn with_rollback(error: anyhow::Error, backup: UpdateBackup) -> anyhow::Error {
+    match backup.rollback() {
+        Ok(()) => error,
+        Err(rollback) => anyhow!("{error:#}; rollback failed: {rollback:#}"),
+    }
+}
+
+fn recover_journal(instance_dir: &Path, journal_path: &Path) -> Result<()> {
+    if !journal_path.is_file() {
+        return Ok(());
+    }
+    let Some(backup_dir) = backup_dir_for_journal(instance_dir, journal_path) else {
+        return Ok(());
+    };
+    let journal: UpdateJournal = crate::meta::read_json(journal_path)?;
+    if !journal.committed {
+        rollback_entries(
+            instance_dir,
+            &instance_dir.join("minecraft"),
+            &backup_dir,
+            &journal,
+        )?;
+    }
+    cleanup_backup(&backup_dir, journal_path)
+}
+
+/// Recovers every interrupted update in one instance. The caller must hold the instance operation lock.
+pub(crate) fn recover_instance_updates(instance_dir: &Path) -> Result<()> {
+    for journal in update_journals(instance_dir) {
+        let backup = backup_dir_for_journal(instance_dir, &journal).unwrap_or_else(|| journal.clone());
+        if let Err(e) = recover_journal(instance_dir, &journal) {
+            return Err(e.context(format!(
+                "an interrupted modpack update could not be recovered; the backup is at {}",
+                backup.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Finishes interrupted modpack updates. Anything not marked committed is rolled back; committed updates only need
+/// their backup cleaned up. Both directions are safe to repeat after a partially recovered crash. Journals whose
+/// operation lock is still held belong to a live updater and are left alone.
+pub(crate) fn recover_updates(paths: &Paths) -> Result<()> {
+    let Ok(instances) = std::fs::read_dir(paths.instances()) else {
+        return Ok(());
+    };
+    for instance in instances.flatten() {
+        let dir = instance.path();
+        if !dir.is_dir() || instance.file_name() == ".trash" || !has_update_journal(&dir) {
+            continue;
+        }
+        let Some(_lock) = try_lock_instance_operation(&dir)? else {
+            continue;
+        };
+        recover_instance_updates(&dir)?;
+    }
+    Ok(())
+}
+
+fn loader_text(loader: &Loader) -> String {
+    match loader.kind_and_version() {
+        Some((kind, version)) => format!("{} {version}", kind.as_str()),
+        None => "vanilla".into(),
+    }
+}
+
+fn read_pack(pack: &Path) -> Result<(Index, HashMap<String, String>)> {
+    let index = read_index(pack)?;
+    let files = pack_files(&index, pack)?;
+    Ok((index, files))
+}
+
+async fn download_pack(http: &reqwest::Client, paths: &Paths, version: &crate::modrinth::Version, progress: &ProgressFn) -> Result<PathBuf> {
+    let file = version.files.iter().find(|f| f.filename.ends_with(".mrpack")).context("modpack version has no .mrpack file")?;
+    let pack = store_path(paths, &file.hashes.sha1);
+    let item = Download { url: file.url.clone(), path: pack.clone(), sha1: Some(file.hashes.sha1.clone()), size: Some(file.size) };
+    download::ensure_all(http, "modpack", vec![item], Verify::Size, 1, progress).await?;
+    Ok(pack)
+}
+
+pub(crate) fn read_index(mrpack: &Path) -> Result<Index> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(mrpack).with_context(|| format!("opening {}", mrpack.display()))?)?;
     let mut text = String::new();
     zip.by_name(INDEX).context("not a Modrinth modpack (no modrinth.index.json)")?.read_to_string(&mut text)?;
@@ -83,7 +677,7 @@ fn read_index(mrpack: &Path) -> Result<Index> {
     Ok(index)
 }
 
-fn loader_of(deps: &HashMap<String, String>) -> Result<Loader> {
+pub(crate) fn loader_of(deps: &HashMap<String, String>) -> Result<Loader> {
     if let Some(v) = deps.get("neoforge") {
         version_component("neoforge", v)?;
         return Ok(Loader::NeoForge { version: v.clone() });
@@ -103,20 +697,33 @@ fn loader_of(deps: &HashMap<String, String>) -> Result<Loader> {
     Ok(Loader::Vanilla)
 }
 
-fn extract_overrides(mrpack: &Path, game_dir: &Path) -> Result<()> {
+pub(crate) fn extract_overrides(mrpack: &Path, game_dir: &Path) -> Result<()> {
+    extract_overrides_except(mrpack, game_dir, &HashSet::new())
+}
+
+fn extract_overrides_except(mrpack: &Path, game_dir: &Path, skip: &HashSet<String>) -> Result<()> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(mrpack)?)?;
     // client-overrides are applied after overrides so they win.
     for prefix in ["overrides/", "client-overrides/"] {
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i)?;
             let name = entry.name()?.into_owned();
-            let Some(rel) = name.strip_prefix(prefix).map(str::to_string) else { continue };
+            let Some(rel) = name.strip_prefix(prefix).map(str::to_string) else {
+                continue;
+            };
             if entry.is_dir() || rel.is_empty() {
                 continue;
             }
-            let rel = safe_relative(&rel).ok_or_else(|| anyhow!("modpack override has an unsafe path: {rel}"))?;
+            let normalized = normalized_relative(&rel)?;
+            if skip.contains(&normalized) {
+                continue;
+            }
+            let rel = safe_relative(&normalized)
+                .ok_or_else(|| anyhow!("modpack override has an unsafe path: {rel}"))?;
             let out = game_dir.join(rel);
             std::fs::create_dir_all(out.parent().expect("joined path has a parent"))?;
+            // Never truncate a hard link in place: the other link is often the shared store file.
+            let _ = std::fs::remove_file(&out);
             std::io::copy(&mut entry, &mut std::fs::File::create(&out)?)?;
         }
     }
@@ -126,7 +733,13 @@ fn extract_overrides(mrpack: &Path, game_dir: &Path) -> Result<()> {
 /// Creates a new instance from a `.mrpack` file. On failure the half-made instance is removed again.
 pub async fn import(http: &reqwest::Client, paths: &Paths, mrpack: &Path, name: Option<&str>, offline: bool, progress: &ProgressFn) -> Result<Instance> {
     let path = mrpack.to_path_buf();
-    let index = tokio::task::spawn_blocking(move || read_index(&path)).await??;
+    let (index, installed_paths) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let (index, files) = read_pack(&path)?;
+        let mut paths: Vec<String> = files.keys().cloned().collect();
+        paths.sort();
+        Ok((index, paths))
+    })
+    .await??;
     let minecraft = index.dependencies.get("minecraft").context("modpack doesn't say which Minecraft version it needs")?.clone();
     version_component("Minecraft", &minecraft)?;
     let config = InstanceConfig {
@@ -135,7 +748,7 @@ pub async fn import(http: &reqwest::Client, paths: &Paths, mrpack: &Path, name: 
         loader: loader_of(&index.dependencies)?,
         java: Default::default(),
         window: None,
-        modpack: Some(ModpackInfo { name: index.name.clone(), version: index.version_id.clone(), project_id: None, version_id: None, icon_url: None }),
+        modpack: Some(ModpackInfo { name: index.name.clone(), version: index.version_id.clone(), project_id: None, version_id: None, icon_url: None, installed_paths: Some(installed_paths) }),
         group: None,
         created: 0,
     };
@@ -218,6 +831,225 @@ pub async fn install_from_modrinth(
     Ok(instance)
 }
 
+/// Finds the newest release of the instance's Modrinth modpack and compares its files with the installed version.
+pub async fn check_update(
+    http: &reqwest::Client,
+    paths: &Paths,
+    instance: &Instance,
+    progress: &ProgressFn,
+) -> Result<Option<ModpackUpdate>> {
+    let info = instance
+        .config
+        .modpack
+        .as_ref()
+        .context("not a modpack instance")?;
+    let (Some(project_id), Some(current_id)) = (&info.project_id, &info.version_id) else {
+        bail!("only modpacks installed from Modrinth can be updated");
+    };
+    let mr = Modrinth { http };
+    let project = mr.project(project_id).await?;
+    if project.project_type != "modpack" {
+        bail!(
+            "{} is a {}, not a modpack",
+            project.title,
+            project.project_type
+        );
+    }
+    let versions = mr.project_versions(&project.id, &[], &[]).await?;
+    if versions.is_empty() {
+        bail!("modpack has no versions");
+    }
+    let Some(newest) = newer_pack_version(&versions, current_id).cloned() else {
+        return Ok(None);
+    };
+    let current = mr.version(current_id).await?;
+    let new_pack = download_pack(http, paths, &newest, progress).await?;
+    let old_pack = download_pack(http, paths, &current, progress).await?;
+    let packs = tokio::task::spawn_blocking(move || -> Result<_> {
+        Ok((read_pack(&old_pack)?, read_pack(&new_pack)?))
+    })
+    .await??;
+    let ((old_index, old_files), (new_index, new_files)) = packs;
+    let loader = loader_of(&new_index.dependencies)?;
+    let _ = old_index;
+    let manifest = content::sync(http, instance).await?;
+    let old_files = owned_pack_files_async(instance.game_dir(), old_files, info.installed_paths.clone()).await?;
+    let projects = pack_projects(http, &old_files, &manifest).await?;
+    let plan = plan_update_files(
+        &instance.game_dir(),
+        &old_files,
+        &new_files,
+        &manifest,
+        &projects,
+    );
+    let mut changes = diff_files(&old_files, &new_files);
+    mark_conflicts(&mut changes, &plan);
+    Ok(Some(ModpackUpdate {
+        project_id: project.id,
+        title: project.title,
+        current_version: info.version.clone(),
+        new_version_id: newest.id,
+        new_version_number: newest.version_number,
+        minecraft: new_index
+            .dependencies
+            .get("minecraft")
+            .cloned()
+            .unwrap_or_default(),
+        loader: loader_text(&loader),
+        changes,
+    }))
+}
+
+/// Replaces every file that came from the old pack with the new version's files. Files at other paths - mods and
+/// configs the user added - are not touched; when the new pack introduces a path the user already uses, the user's
+/// file wins and the conflict is reported in the preview.
+pub async fn apply_update(
+    http: &reqwest::Client,
+    paths: &Paths,
+    instance: &Instance,
+    new_version_id: &str,
+    progress: &ProgressFn,
+) -> Result<Instance> {
+    if crate::instance::game_is_running(instance) {
+        bail!(
+            "close `{}` before updating its modpack",
+            instance.config.name
+        );
+    }
+    let info = instance
+        .config
+        .modpack
+        .as_ref()
+        .context("not a modpack instance")?
+        .clone();
+    let (Some(project_id), Some(current_id)) = (info.project_id.clone(), info.version_id.clone())
+    else {
+        bail!("only modpacks installed from Modrinth can be updated");
+    };
+    let mr = Modrinth { http };
+    let project = mr.project(&project_id).await?;
+    let newest = mr.version(new_version_id).await?;
+    if newest.project_id != project.id {
+        bail!("{new_version_id} is not a version of {}", project.title);
+    }
+    let current = mr.version(&current_id).await?;
+    let new_pack = download_pack(http, paths, &newest, progress).await?;
+    let old_pack = download_pack(http, paths, &current, progress).await?;
+    let read_new = new_pack.clone();
+    let ((_, old_files), (new_index, new_files)) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            Ok((read_pack(&old_pack)?, read_pack(&read_new)?))
+        })
+        .await??;
+
+    // Validate everything that determines the new instance metadata before touching the instance.
+    let minecraft = new_index
+        .dependencies
+        .get("minecraft")
+        .context("modpack doesn't say which Minecraft version it needs")?
+        .clone();
+    let loader = loader_of(&new_index.dependencies)?;
+
+    let manifest = content::sync(http, instance).await?;
+    let old_files = owned_pack_files_async(instance.game_dir(), old_files, info.installed_paths.clone()).await?;
+    let projects = pack_projects(http, &old_files, &manifest).await?;
+    let plan = plan_update_files(
+        &instance.game_dir(),
+        &old_files,
+        &new_files,
+        &manifest,
+        &projects,
+    );
+    let touched = plan.touched();
+    let content_paths = content_mutation_paths(&touched);
+
+    let mut placements = Vec::new();
+    let mut downloads = Vec::new();
+    for f in new_index
+        .files
+        .iter()
+        .filter(|f| f.env.as_ref().is_none_or(|e| e.client != "unsupported"))
+    {
+        let rel_text = normalized_relative(&f.path)?;
+        let rel = safe_relative(&rel_text)
+            .ok_or_else(|| anyhow!("modpack file has an unsafe path: {}", f.path))?;
+        let url = f
+            .downloads
+            .iter()
+            .find(|u| allowed_url(u))
+            .ok_or_else(|| anyhow!("{} has no download from an allowed host", f.path))?;
+        let sha1 = f
+            .hashes
+            .get("sha1")
+            .ok_or_else(|| anyhow!("{} has no sha1", f.path))?;
+        downloads.push(Download {
+            url: url.clone(),
+            path: store_path(paths, sha1),
+            sha1: Some(sha1.clone()),
+            size: Some(f.file_size),
+        });
+        placements.push((
+            store_path(paths, sha1),
+            instance.game_dir().join(rel),
+            rel_text,
+        ));
+    }
+    // Replacement bytes are all in the store before the first instance file is moved.
+    download::ensure_all(http, "modpack files", downloads, Verify::Size, 16, progress).await?;
+
+    let block_instance = instance.clone();
+    let game = instance.game_dir();
+    let pack = new_pack.clone();
+    let install = plan.install.clone();
+    let conflicts = plan.conflicts.clone();
+    let (mut backup, file_result) =
+        tokio::task::spawn_blocking(move || -> Result<(UpdateBackup, Result<()>)> {
+            let backup = UpdateBackup::create(&block_instance, &touched)?;
+            let result = (|| -> Result<()> {
+                for (src, dest, rel) in placements {
+                    if install.contains(&rel) {
+                        link_from_store(&src, &dest)?;
+                    }
+                }
+                extract_overrides_except(&pack, &game, &conflicts)
+            })();
+            Ok((backup, result))
+        })
+        .await??;
+    if let Err(e) = file_result {
+        return Err(with_rollback(e, backup));
+    }
+
+    let installed_paths = installed_paths(&new_files, &plan);
+
+    let content_result = async {
+        content::forget_paths(instance, &content_paths)?;
+        content::sync(http, instance).await?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    if let Err(e) = content_result {
+        return Err(with_rollback(e, backup));
+    }
+
+    let mut updated = instance.clone();
+    updated.config.minecraft = minecraft;
+    updated.config.loader = loader;
+    updated.config.modpack = Some(crate::instance::ModpackInfo {
+        name: project.title,
+        version: newest.version_number,
+        project_id: Some(project.id),
+        version_id: Some(newest.id),
+        icon_url: project.icon_url,
+        installed_paths: Some(installed_paths),
+    });
+    if let Err(e) = updated.save().and_then(|_| backup.mark_committed()) {
+        return Err(with_rollback(e, backup));
+    }
+    backup.commit();
+    Ok(updated)
+}
+
 fn sha512_file(path: &Path) -> Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha512::new();
@@ -234,7 +1066,7 @@ fn sha512_file(path: &Path) -> Result<String> {
 
 /// Writes the instance as a `.mrpack`. Modrinth-hosted content is referenced by URL; everything else that matters
 /// (config folders, hand-added mods) goes into `overrides/`.
-pub fn export(instance: &Instance, out: &Path) -> Result<()> {
+pub fn export(instance: &Instance, out: &Path, export_options: &ExportOptions) -> Result<()> {
     let game = instance.game_dir();
     let manifest = content::sync_local(instance)?;
     let mut files = Vec::new();
@@ -271,8 +1103,8 @@ pub fn export(instance: &Instance, out: &Path) -> Result<()> {
     let index = Index {
         format_version: 1,
         game: "minecraft".into(),
-        version_id: cfg.modpack.as_ref().map_or("1.0.0".into(), |m| m.version.clone()),
-        name: cfg.name.clone(),
+        version_id: if export_options.version.is_empty() { cfg.modpack.as_ref().map_or("1.0.0".into(), |m| m.version.clone()) } else { export_options.version.clone() },
+        name: if export_options.name.is_empty() { cfg.name.clone() } else { export_options.name.clone() },
         summary: None,
         files,
         dependencies,
@@ -284,8 +1116,12 @@ pub fn export(instance: &Instance, out: &Path) -> Result<()> {
     zip.start_file(INDEX, options)?;
     zip.write_all(&serde_json::to_vec_pretty(&index)?)?;
 
+    let mut override_dirs: Vec<PathBuf> = if export_options.include_configs { EXPORT_DIRS.iter().map(|d| game.join(d)).collect() } else { Vec::new() };
+    if export_options.include_local_files {
+        override_dirs.extend(ContentKind::ALL.iter().map(|k| game.join(k.dir())));
+    }
     let mut overrides: Vec<PathBuf> = Vec::new();
-    for dir in EXPORT_DIRS.iter().map(|d| game.join(d)).chain(ContentKind::ALL.iter().map(|k| game.join(k.dir()))) {
+    for dir in override_dirs {
         for entry in walkdir::WalkDir::new(&dir).into_iter().filter_map(|e| e.ok()).filter(|e| e.file_type().is_file()) {
             let rel = entry.path().strip_prefix(&game).expect("walked inside game dir").to_path_buf();
             let rel_str = rel.to_string_lossy().replace('\\', "/");
@@ -306,6 +1142,127 @@ pub fn export(instance: &Instance, out: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_instance(root: &Path) -> Instance {
+        let config = InstanceConfig {
+            name: "t".into(),
+            minecraft: "26.3".into(),
+            loader: Loader::Fabric {
+                version: "0.20.1".into(),
+            },
+            java: Default::default(),
+            window: None,
+            modpack: None,
+            group: None,
+            created: 0,
+        };
+        Instance {
+            id: "t".into(),
+            dir: root.join("instance"),
+            config,
+        }
+    }
+
+    #[test]
+    fn update_backup_rolls_back_replacements_and_metadata() {
+        let root = std::env::temp_dir().join(format!(
+            "ferro-mrpack-backup-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let inst = test_instance(&root);
+        let mods = inst.game_dir().join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::write(mods.join("old.jar"), "old bytes").unwrap();
+        std::fs::create_dir_all(&inst.dir).unwrap();
+        std::fs::write(
+            inst.dir.join("instance.toml"),
+            "name = 'before'
+",
+        )
+        .unwrap();
+        std::fs::write(inst.dir.join("content.json"), r#"{"entries":[]}"#).unwrap();
+        let touched = HashSet::from(["mods/old.jar".to_string(), "mods/new.jar".to_string()]);
+        let backup = UpdateBackup::create(&inst, &touched).unwrap();
+        assert!(
+            !mods.join("old.jar").exists(),
+            "the original is moved aside before mutation"
+        );
+        std::fs::write(mods.join("old.jar"), "partial replacement").unwrap();
+        std::fs::write(mods.join("new.jar"), "partial addition").unwrap();
+        std::fs::write(inst.dir.join("content.json"), r#"{"entries":[broken]"#).unwrap();
+        backup.rollback().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(mods.join("old.jar")).unwrap(),
+            "old bytes"
+        );
+        assert!(!mods.join("new.jar").exists());
+        assert_eq!(
+            std::fs::read_to_string(inst.dir.join("content.json")).unwrap(),
+            r#"{"entries":[]}"#
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn update_plan_owns_a_pack_project_after_its_file_name_changed() {
+        let root = std::env::temp_dir().join(format!(
+            "ferro-mrpack-plan-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let game = root.join("minecraft");
+        let old_files = HashMap::from([("mods/foo-1.jar".to_string(), "old".to_string())]);
+        let new_files = HashMap::from([("mods/foo-3.jar".to_string(), "new".to_string())]);
+        let entry = crate::content::ContentEntry {
+            file_name: "foo-2.jar".into(),
+            project_id: Some("foo".into()),
+            ..crate::content::blank(ContentKind::Mod)
+        };
+        let manifest = ContentManifest {
+            entries: vec![entry],
+        };
+        let projects = HashSet::from(["foo".to_string()]);
+        let plan = plan_update_files(&game, &old_files, &new_files, &manifest, &projects);
+        assert!(
+            plan.owned.contains("mods/foo-2.jar"),
+            "the individually updated jar is still pack-owned"
+        );
+        assert!(
+            plan.touched().contains("mods/foo-2.jar"),
+            "it is removed instead of duplicating foo-3.jar"
+        );
+        assert!(plan.install.contains("mods/foo-3.jar"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn update_plan_preserves_and_reports_user_files_at_new_pack_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "ferro-mrpack-conflict-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let game = root.join("minecraft");
+        std::fs::create_dir_all(game.join("config")).unwrap();
+        std::fs::write(game.join("config/user.toml"), "user").unwrap();
+        let old_files = HashMap::new();
+        let new_files = HashMap::from([("config/user.toml".to_string(), "pack".to_string())]);
+        let plan = plan_update_files(
+            &game,
+            &old_files,
+            &new_files,
+            &ContentManifest { entries: vec![] },
+            &HashSet::new(),
+        );
+        assert!(plan.conflicts.contains("config/user.toml"));
+        assert!(!plan.install.contains("config/user.toml"));
+        let mut changes = diff_files(&old_files, &new_files);
+        mark_conflicts(&mut changes, &plan);
+        assert_eq!(changes[0].action, ChangeAction::Conflict);
+        assert_eq!(
+            std::fs::read_to_string(game.join("config/user.toml")).unwrap(),
+            "user"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn rejects_paths_outside_the_instance() {
@@ -333,5 +1290,279 @@ mod tests {
         ]);
         let err = loader_of(&deps).unwrap_err();
         assert!(err.to_string().contains("unsafe forge version"), "{err}");
+    }
+
+    #[test]
+    fn rollback_reports_locked_restores_and_keeps_backup() {
+        let root = std::env::temp_dir().join(format!(
+            "ferro-mrpack-lock-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let inst = test_instance(&root);
+        let mods = inst.game_dir().join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::create_dir_all(&inst.dir).unwrap();
+        std::fs::write(mods.join("old.jar"), "old bytes").unwrap();
+        std::fs::write(inst.dir.join("instance.toml"), "name = 'before'\n").unwrap();
+        std::fs::write(inst.dir.join("content.json"), r#"{"entries":[]}"#).unwrap();
+        let touched = HashSet::from(["mods/old.jar".to_string(), "mods/new.jar".to_string()]);
+        let backup = UpdateBackup::create(&inst, &touched).unwrap();
+        std::fs::write(mods.join("old.jar"), "locked replacement").unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(mods.join("old.jar"))
+            .unwrap();
+        let err = backup.rollback().unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("rollback did not fully restore"), "{text}");
+        assert!(text.contains("backup was kept at"), "{text}");
+        let journal = std::fs::read_dir(&inst.dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(JOURNAL_SUFFIX))
+            })
+            .expect("journal is kept");
+        let backup_dir = std::fs::read_dir(&inst.dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(BACKUP_PREFIX))
+            })
+            .expect("backup is kept");
+        assert!(
+            backup_dir
+                .join("files")
+                .join("mods")
+                .join("old.jar")
+                .exists()
+        );
+        drop(locked);
+        recover_journal(&inst.dir, &journal).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(mods.join("old.jar")).unwrap(),
+            "old bytes"
+        );
+        assert!(!mods.join("new.jar").exists());
+        assert!(!journal.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_update_is_rolled_back_on_recovery() {
+        let root = std::env::temp_dir().join(format!(
+            "ferro-mrpack-recover-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let inst = test_instance(&root.join("instances"));
+        let mods = inst.game_dir().join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::create_dir_all(&inst.dir).unwrap();
+        std::fs::write(mods.join("old.jar"), "old bytes").unwrap();
+        std::fs::write(inst.dir.join("instance.toml"), "name = 'before'\n").unwrap();
+        std::fs::write(inst.dir.join("content.json"), r#"{"entries":[]}"#).unwrap();
+        let touched = HashSet::from(["mods/old.jar".to_string(), "mods/new.jar".to_string()]);
+        let backup = UpdateBackup::create(&inst, &touched).unwrap();
+        std::fs::write(mods.join("old.jar"), "replacement").unwrap();
+        std::fs::write(mods.join("new.jar"), "addition").unwrap();
+        std::fs::write(inst.dir.join("content.json"), r#"{"entries":[broken]"#).unwrap();
+        drop(backup);
+        recover_updates(&crate::paths::Paths { root: root.clone() }).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(mods.join("old.jar")).unwrap(),
+            "old bytes"
+        );
+        assert!(!mods.join("new.jar").exists());
+        assert_eq!(
+            std::fs::read_to_string(inst.dir.join("content.json")).unwrap(),
+            r#"{"entries":[]}"#
+        );
+        assert!(
+            !std::fs::read_dir(&inst.dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with(BACKUP_PREFIX))
+                })
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_leaves_a_live_updaters_journal_alone() {
+        let root = std::env::temp_dir().join(format!(
+            "ferro-mrpack-active-recovery-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let inst = test_instance(&root.join("instances"));
+        let mods = inst.game_dir().join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::create_dir_all(&inst.dir).unwrap();
+        std::fs::write(mods.join("old.jar"), "old bytes").unwrap();
+        std::fs::write(inst.dir.join("instance.toml"), "name = 'before'\n").unwrap();
+        std::fs::write(inst.dir.join("content.json"), r#"{"entries":[]}"#).unwrap();
+        let touched = HashSet::from(["mods/old.jar".to_string(), "mods/new.jar".to_string()]);
+        let backup = UpdateBackup::create(&inst, &touched).unwrap();
+        let journal_path = backup.journal_path.clone();
+        let backup_dir = backup.dir.clone();
+        std::fs::write(mods.join("old.jar"), "replacement").unwrap();
+        std::fs::write(mods.join("new.jar"), "addition").unwrap();
+        drop(backup);
+
+        let operation_lock = try_lock_instance_operation(&inst.dir).unwrap().expect("first operation lock");
+        assert!(try_lock_instance_operation(&inst.dir).unwrap().is_none(), "the lock is exclusive across opens");
+        recover_updates(&crate::paths::Paths { root: root.clone() }).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(mods.join("old.jar")).unwrap(),
+            "replacement",
+            "recovery must not roll back a journal owned by a live updater"
+        );
+        assert!(mods.join("new.jar").exists());
+        assert!(journal_path.exists());
+        assert!(backup_dir.exists());
+
+        drop(operation_lock);
+        recover_updates(&crate::paths::Paths { root: root.clone() }).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(mods.join("old.jar")).unwrap(),
+            "old bytes"
+        );
+        assert!(!mods.join("new.jar").exists());
+        assert!(!journal_path.exists());
+        assert!(!backup_dir.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn successive_updates_keep_conflicted_paths_user_owned() {
+        let root = std::env::temp_dir().join(format!(
+            "ferro-mrpack-successive-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let game = root.join("minecraft");
+        std::fs::create_dir_all(game.join("config")).unwrap();
+        std::fs::write(game.join("config/user.toml"), "user").unwrap();
+        let v1 = HashMap::from([("mods/a.jar".to_string(), "a1".to_string())]);
+        let mut installed_v1: Vec<String> = v1.keys().cloned().collect();
+        installed_v1.sort();
+        let v2 = HashMap::from([
+            ("mods/a.jar".to_string(), "a2".to_string()),
+            ("config/user.toml".to_string(), "pack".to_string()),
+        ]);
+        let empty = ContentManifest { entries: vec![] };
+        let plan12 = plan_update_files(
+            &game,
+            &owned_pack_files(&game, &v1, Some(&installed_v1)),
+            &v2,
+            &empty,
+            &HashSet::new(),
+        );
+        assert!(plan12.conflicts.contains("config/user.toml"));
+        let installed_v2 = installed_paths(&v2, &plan12);
+        assert!(!installed_v2.iter().any(|p| p == "config/user.toml"));
+        let v3 = HashMap::from([("mods/a.jar".to_string(), "a3".to_string())]);
+        let old_v2 = owned_pack_files(&game, &v2, Some(&installed_v2));
+        assert!(!old_v2.contains_key("config/user.toml"));
+        let plan23 = plan_update_files(&game, &old_v2, &v3, &empty, &HashSet::new());
+        assert!(!plan23.owned.contains("config/user.toml"));
+        assert!(
+            !diff_files(&old_v2, &v3)
+                .iter()
+                .any(|c| c.path == "config/user.toml")
+        );
+        assert_eq!(
+            std::fs::read_to_string(game.join("config/user.toml")).unwrap(),
+            "user"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_missing_ownership_preserves_user_files_and_updates_unmodified_pack_files() {
+        let root = std::env::temp_dir().join(format!(
+            "ferro-mrpack-legacy-ownership-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let game = root.join("minecraft");
+        std::fs::create_dir_all(game.join("config")).unwrap();
+        std::fs::create_dir_all(game.join("mods")).unwrap();
+        std::fs::write(game.join("config/user.toml"), "user").unwrap();
+        std::fs::write(game.join("mods/a.jar"), "a1").unwrap();
+        let sha = |bytes: &[u8]| hex::encode(sha1::Sha1::digest(bytes));
+        let old_pack = HashMap::from([
+            ("mods/a.jar".to_string(), sha(b"a1")),
+            ("config/user.toml".to_string(), sha(b"pack")),
+        ]);
+        let new_pack = HashMap::from([
+            ("mods/a.jar".to_string(), sha(b"a2")),
+            ("config/user.toml".to_string(), sha(b"pack2")),
+        ]);
+        let empty = ContentManifest { entries: vec![] };
+
+        let old_owned = owned_pack_files(&game, &old_pack, None);
+        assert!(old_owned.contains_key("mods/a.jar"), "an unmodified legacy pack file stays pack-owned");
+        assert!(!old_owned.contains_key("config/user.toml"), "a conflicted user file stays user-owned");
+        let plan = plan_update_files(&game, &old_owned, &new_pack, &empty, &HashSet::new());
+        assert!(plan.install.contains("mods/a.jar"));
+        assert!(plan.conflicts.contains("config/user.toml"));
+        assert!(!plan.install.contains("config/user.toml"));
+        assert!(
+            diff_files(&old_owned, &new_pack)
+                .iter()
+                .any(|c| c.path == "mods/a.jar" && c.action == ChangeAction::Update)
+        );
+
+        let without_config = HashMap::from([("mods/a.jar".to_string(), sha(b"a2"))]);
+        assert!(
+            !diff_files(&old_owned, &without_config)
+                .iter()
+                .any(|c| c.path == "config/user.toml"),
+            "a user-owned path is not deleted when the pack drops it"
+        );
+        assert_eq!(
+            std::fs::read_to_string(game.join("config/user.toml")).unwrap(),
+            "user"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn version(id: &str, date: &str, kind: &str) -> Version {
+        Version {
+            id: id.into(),
+            project_id: "pack".into(),
+            name: id.into(),
+            version_number: id.into(),
+            version_type: kind.into(),
+            game_versions: vec![],
+            loaders: vec![],
+            files: vec![],
+            dependencies: vec![],
+            date_published: date.into(),
+        }
+    }
+
+    #[test]
+    fn modpack_update_candidates_must_be_newer_than_the_installed_version() {
+        let beta = version("beta", "2026-02-01T00:00:00Z", "beta");
+        let release = version("release", "2026-01-01T00:00:00Z", "release");
+        let old = version("old", "2025-12-01T00:00:00Z", "release");
+        let versions = vec![beta, release, old];
+        assert!(
+            newer_pack_version(&versions, "beta").is_none(),
+            "an older release must not downgrade a newer beta"
+        );
+        assert_eq!(
+            newer_pack_version(&versions, "old").map(|v| v.id.as_str()),
+            Some("release")
+        );
     }
 }

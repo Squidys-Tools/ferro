@@ -87,6 +87,12 @@ App :: struct {
 	updates:         [dynamic]Update_Info,
 	updates_store:   Store,
 	updates_checked: bool,
+	modpack_update:  Modpack_Update,
+	modpack_store:   Store,
+	modpack_checked: bool,
+	modpack_for:     string,
+	export_configs:  bool,
+	export_local:    bool,
 	hits:            [dynamic]Hit,
 	hits_store:      Store,
 	hits_total:      int,
@@ -120,6 +126,7 @@ App :: struct {
 }
 
 app: App
+
 
 TRAY_MESSAGE :: win.WM_APP + 1
 WVR_VALIDRECTS :: 0x0400
@@ -530,6 +537,8 @@ main :: proc() {
 	skin_art_reset()
 	apply_title_bar()
 
+	app.export_configs = true
+	app.export_local = true
 	if err, ok := core_open(&app.core); ok {
 		refresh_all()
 	} else {

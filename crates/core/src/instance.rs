@@ -37,6 +37,9 @@ pub struct ModpackInfo {
     pub version_id: Option<String>,
     #[serde(default)]
     pub icon_url: Option<String>,
+    /// Instance-relative paths the pack actually placed; older instances without this only own files that still match the old pack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_paths: Option<Vec<String>>,
 }
 
 const STATS_FILE: &str = "stats.json";
@@ -153,6 +156,26 @@ pub struct Instance {
     pub id: String,
     pub dir: PathBuf,
     pub config: InstanceConfig,
+}
+
+const RUNNING_FILE: &str = "game-running.json";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RunningGame {
+    pid: u32,
+    creation_time: u64,
+}
+
+/// Records which process a launch started. The creation time keeps the record from matching a reused pid later.
+pub fn note_launch(instance: &Instance, pid: u32) -> Result<()> {
+    let Some(creation_time) = crate::win::process_creation_time(pid) else { return Ok(()) };
+    crate::meta::write_json(&instance.dir.join(RUNNING_FILE), &RunningGame { pid, creation_time })
+}
+
+/// Whether the process recorded by `note_launch` is still the same live process.
+pub fn game_is_running(instance: &Instance) -> bool {
+    let Ok(running) = crate::meta::read_json::<RunningGame>(&instance.dir.join(RUNNING_FILE)) else { return false };
+    crate::win::process_creation_time(running.pid) == Some(running.creation_time)
 }
 
 impl Instance {

@@ -27,6 +27,7 @@ use crate::java_manage::DetectionInput;
 use crate::launch::{FileCheck, LaunchPlan, Launched, Timings};
 use crate::meta::{JavaVersion, Latest, LoaderVersion, Manifest, ManifestEntry, read_json, write_json};
 use crate::modrinth::{Dependency, DependencyType, Hashes, SearchHit, SearchResults, Version, VersionFile};
+use crate::mrpack::{self, ChangeAction, ModpackChange, ModpackUpdate};
 use crate::paths::Paths;
 use crate::servers::{self, Server, ServerAddress};
 use crate::skins::{self, SkinModel};
@@ -139,9 +140,6 @@ fn add(cat: &Catalog, paths: &Paths, instance: &Instance, manifest: &mut Content
         bail!("{} is a mod; vanilla instances can't load mods (create a Fabric or Quilt instance)", p.hit.title);
     }
     let existing = manifest.entries.iter().position(|e| e.project_id.as_deref() == Some(p.hit.project_id.as_str()));
-    if dependency && existing.is_some() {
-        return Ok(());
-    }
     let v = match version {
         Some(id) => p.versions.iter().find(|v| v.id == id).ok_or_else(|| anyhow!("{} has no version {id}", p.hit.title))?,
         None => pick(&compatible(p, kind.loaders(&instance.config.loader), Some(&instance.config.minecraft)))
@@ -201,15 +199,18 @@ pub fn check_updates(cat: &Catalog, instance: &Instance) -> Result<Vec<Update>> 
         let Some(p) = e.project_id.as_deref().and_then(|id| cat.project(id).ok()) else { continue };
         let newest = pick(&compatible(p, e.kind.loaders(&instance.config.loader), Some(&instance.config.minecraft)));
         if let Some(v) = newest.filter(|v| Some(&v.id) != e.version_id.as_ref()) {
-            updates.push(Update {
-                file_name: e.file_name.clone(),
-                title: e.title.clone(),
-                kind: e.kind,
-                project_id: p.hit.project_id.clone(),
-                current: e.version_number.clone(),
-                new_version_id: v.id.clone(),
-                new_version_number: v.version_number.clone(),
-            });
+            let newer = e.version_id.as_deref().is_none_or(|current| content::version_is_newer(&p.versions, current, v));
+            if newer {
+                updates.push(Update {
+                    file_name: e.file_name.clone(),
+                    title: e.title.clone(),
+                    kind: e.kind,
+                    project_id: p.hit.project_id.clone(),
+                    current: e.version_number.clone(),
+                    new_version_id: v.id.clone(),
+                    new_version_number: v.version_number.clone(),
+                });
+            }
         }
     }
     Ok(updates)
@@ -238,15 +239,7 @@ pub fn install_modpack(cat: &Catalog, paths: &Paths, project: &str, version: Opt
         None => pick(&p.versions.iter().collect::<Vec<_>>()).context("modpack has no versions")?,
     };
     let minecraft = v.game_versions.first().cloned().context("modpack without a Minecraft version")?;
-    let kind = if v.loaders.iter().any(|l| l == "neoforge") {
-        LoaderKind::NeoForge
-    } else if v.loaders.iter().any(|l| l == "forge") {
-        LoaderKind::Forge
-    } else if v.loaders.iter().any(|l| l == "quilt") {
-        LoaderKind::Quilt
-    } else {
-        LoaderKind::Fabric
-    };
+    let kind = loader_kind(&v.loaders);
     let loader_version = newest_stable(&cat.loader_versions(kind, &minecraft)).context("no loader for this Minecraft version")?;
     let config = InstanceConfig {
         name: p.hit.title.clone(),
@@ -260,6 +253,7 @@ pub fn install_modpack(cat: &Catalog, paths: &Paths, project: &str, version: Opt
             project_id: Some(p.hit.project_id.clone()),
             version_id: Some(v.id.clone()),
             icon_url: p.hit.icon_url.clone(),
+            installed_paths: None,
         }),
         group: None,
         created: 0,
@@ -280,7 +274,231 @@ pub fn install_modpack(cat: &Catalog, paths: &Paths, project: &str, version: Opt
     }
     progress("modpack files", mods.len() as u64, mods.len() as u64);
     finish(&instance, manifest)?;
+    write_pack_config(&instance, &p.hit.project_id, &v.version_number)?;
     Ok(instance)
+}
+
+fn catalog_file<'a>(cat: &'a Catalog, sha1: &str) -> Option<(&'a CatalogProject, &'a Version, &'a VersionFile)> {
+    for project in &cat.projects {
+        for version in &project.versions {
+            if let Some(file) = version.files.iter().find(|f| f.hashes.sha1 == sha1) {
+                return Some((project, version, file));
+            }
+        }
+    }
+    None
+}
+
+/// Re-identifies files against the demo catalog. Hashing is local and catalog lookups are in-memory.
+pub(crate) fn sync_catalog(cat: &Catalog, instance: &Instance) -> Result<ContentManifest> {
+    let mut manifest = content::sync_local(instance)?;
+    for entry in &mut manifest.entries {
+        if let Some((project, version, file)) = catalog_file(cat, &entry.sha1) {
+            entry.project_id = Some(project.hit.project_id.clone());
+            entry.version_id = Some(version.id.clone());
+            entry.version_number = Some(version.version_number.clone());
+            entry.title = project.hit.title.clone();
+            entry.url = Some(file.url.clone());
+            entry.icon_url = project.hit.icon_url.clone();
+            entry.identified = true;
+        }
+    }
+    content::save(instance, &manifest)?;
+    Ok(manifest)
+}
+
+fn loader_kind(loaders: &[String]) -> LoaderKind {
+    if loaders.iter().any(|l| l == "neoforge") {
+        LoaderKind::NeoForge
+    } else if loaders.iter().any(|l| l == "forge") {
+        LoaderKind::Forge
+    } else if loaders.iter().any(|l| l == "quilt") {
+        LoaderKind::Quilt
+    } else {
+        LoaderKind::Fabric
+    }
+}
+
+fn write_pack_config(instance: &Instance, slug: &str, version: &str) -> Result<()> {
+    write_lines(&instance.game_dir().join("config").join(format!("{slug}.toml")), &[format!("pack_version = \"{version}\"")])
+}
+
+fn project_file_path(cat: &Catalog, project_id: &str, minecraft: &str, loaders: &[&str]) -> Result<String> {
+    let project = cat.project(project_id)?;
+    let versions = compatible(project, loaders, Some(minecraft));
+    let version = pick(&versions).ok_or_else(|| anyhow!("{} has no version for {} {}", project.hit.title, minecraft, loaders.join("/")))?;
+    let file = version.primary_file().ok_or_else(|| anyhow!("{} has no file", project.hit.title))?;
+    let kind = ContentKind::from_project_type(&project.hit.project_type).ok_or_else(|| anyhow!("{} is not instance content", project.hit.title))?;
+    Ok(format!("{}/{}", kind.dir(), file.filename))
+}
+
+fn remove_project(manifest: &mut ContentManifest, game: &Path, project: &str) {
+    while let Some(pos) = manifest.entries.iter().position(|e| e.project_id.as_deref() == Some(project)) {
+        let e = manifest.entries.remove(pos);
+        let path = game.join(e.kind.dir()).join(&e.file_name);
+        let _ = std::fs::remove_file(&path);
+        let mut disabled = path.as_os_str().to_os_string();
+        disabled.push(".disabled");
+        let _ = std::fs::remove_file(PathBuf::from(disabled));
+    }
+}
+
+/// Imports a .mrpack without network access. Indexed files are matched to catalog files by hash; plain files stay local.
+pub(crate) fn import_modpack(cat: &Catalog, paths: &Paths, mrpack_path: &Path, progress: &ProgressFn) -> Result<Instance> {
+    let index = mrpack::read_index(mrpack_path)?;
+    let loader = mrpack::loader_of(&index.dependencies)?;
+    let minecraft = index.dependencies.get("minecraft").context("modpack doesn't say which Minecraft version it needs")?.clone();
+    progress("reading modpack", 0, 2);
+    let config = InstanceConfig {
+        name: index.name.clone(),
+        minecraft,
+        loader,
+        java: JavaSettings::default(),
+        window: None,
+        modpack: Some(ModpackInfo { name: index.name.clone(), version: index.version_id.clone(), project_id: None, version_id: None, icon_url: None, installed_paths: None }),
+        group: None,
+        created: 0,
+    };
+    let instance = instance::create(paths, config)?;
+    let game = instance.game_dir();
+    let result = (|| -> Result<()> {
+        mrpack::extract_overrides(mrpack_path, &game)?;
+        for f in index.files.iter().filter(|f| f.env.as_ref().is_none_or(|e| e.client != "unsupported")) {
+            let rel = mrpack::safe_relative(&f.path).ok_or_else(|| anyhow!("unsafe modpack path: {}", f.path))?;
+            if game.join(&rel).exists() { continue; }
+            let sha = f.hashes.get("sha1").context("modpack file has no sha1")?;
+            let (project, version, _) = catalog_file(cat, sha).ok_or_else(|| anyhow!("{} is not in the offline demo catalog", f.path))?;
+            let src = store_path(paths, sha);
+            if !src.exists() {
+                std::fs::create_dir_all(src.parent().expect("store path has parent"))?;
+                std::fs::write(&src, fake_file(&project.hit.slug, &version.version_number))?;
+            }
+            link_from_store(&src, &game.join(&rel))?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = std::fs::remove_dir_all(paths.instances().join(&instance.id));
+        return Err(err);
+    }
+    progress("reading modpack", 2, 2);
+    sync_catalog(cat, &instance)?;
+    Ok(instance)
+}
+
+pub(crate) fn check_modpack_update(cat: &Catalog, instance: &Instance) -> Result<Option<ModpackUpdate>> {
+    let info = instance.config.modpack.as_ref().context("not a modpack instance")?;
+    let Some(project_id) = info.project_id.clone() else { bail!("only modpacks installed from Modrinth can be updated") };
+    let project = cat.project(&project_id)?;
+    let versions = project.versions.iter().collect::<Vec<_>>();
+    let newest = pick(&versions).ok_or_else(|| anyhow!("{} has no versions", project.hit.title))?;
+    let current_id = info.version_id.as_deref().context("installed modpack version is not recorded")?;
+    if newest.id == current_id || !content::version_is_newer(&project.versions, current_id, newest) { return Ok(None) }
+    let current = project.versions.iter().find(|v| Some(v.id.as_str()) == info.version_id.as_deref()).context("installed modpack version is missing from the demo catalog")?;
+    let mc = newest.game_versions.first().cloned().unwrap_or_else(|| instance.config.minecraft.clone());
+    let target_kind = loader_kind(&newest.loaders);
+    let loaders = ContentKind::Mod.loaders(&target_kind.with_version(String::new()));
+    let old_mc = current.game_versions.first().cloned().unwrap_or_else(|| mc.clone());
+    let loadable = |dep: &String, mc: &str| cat.project(dep).is_ok_and(|p| !compatible(p, loaders, Some(mc)).is_empty());
+    let old: HashSet<String> = current.dependencies.iter().filter_map(|d| d.project_id.clone()).filter(|d| loadable(d, &old_mc)).collect();
+    let new: HashSet<String> = newest.dependencies.iter().filter_map(|d| d.project_id.clone()).filter(|d| loadable(d, &mc)).collect();
+    let mut changes = Vec::new();
+    for dep in old.difference(&new) {
+        changes.push(ModpackChange { action: ChangeAction::Remove, path: project_file_path(cat, dep, &mc, loaders).unwrap_or_else(|_| format!("mods/{dep}.jar")) });
+    }
+    let manifest = content::sync_local(instance)?;
+    for dep in new.difference(&old) {
+        let path = project_file_path(cat, dep, &mc, loaders)?;
+        let owned = manifest.entries.iter().any(|e| e.project_id.as_deref() == Some(dep.as_str()));
+        let conflict = !owned && mrpack::safe_relative(&path).is_some_and(|rel| instance.game_dir().join(rel).exists());
+        changes.push(ModpackChange { action: if conflict { ChangeAction::Conflict } else { ChangeAction::Add }, path });
+    }
+    for dep in old.intersection(&new) {
+        let before = project_file_path(cat, dep, &old_mc, loaders);
+        let after = project_file_path(cat, dep, &mc, loaders);
+        if let (Ok(before), Ok(after)) = (before, after)
+            && before != after {
+                changes.push(ModpackChange { action: ChangeAction::Update, path: after });
+        }
+    }
+    changes.push(ModpackChange { action: ChangeAction::Update, path: format!("config/{}.toml", project.hit.slug) });
+    changes.sort_by(|a, b| a.path.cmp(&b.path));
+    changes.dedup_by(|a, b| a.path == b.path);
+    let loader = match &instance.config.loader {
+        Loader::Fabric { version } => format!("fabric {version}"),
+        Loader::Quilt { version } => format!("quilt {version}"),
+        Loader::NeoForge { version } => format!("neoforge {version}"),
+        Loader::Forge { version } => format!("forge {version}"),
+        Loader::Vanilla => "vanilla".into(),
+    };
+    Ok(Some(ModpackUpdate {
+        project_id: project.hit.project_id.clone(),
+        title: project.hit.title.clone(),
+        current_version: info.version.clone(),
+        new_version_id: newest.id.clone(),
+        new_version_number: newest.version_number.clone(),
+        minecraft: mc,
+        loader,
+        changes,
+    }))
+}
+
+pub(crate) fn apply_modpack_update(cat: &Catalog, paths: &Paths, instance: &Instance, new_version_id: &str, progress: &ProgressFn) -> Result<Instance> {
+    let info = instance.config.modpack.as_ref().context("not a modpack instance")?.clone();
+    let project_id = info.project_id.clone().context("only modpacks installed from Modrinth can be updated")?;
+    let project = cat.project(&project_id)?;
+    let newest = project.versions.iter().find(|v| v.id == new_version_id).context("unknown modpack version")?.clone();
+    let old_version = project.versions.iter().find(|v| Some(v.id.as_str()) == info.version_id.as_deref()).cloned();
+    let minecraft = newest.game_versions.first().cloned().context("modpack version has no Minecraft version")?;
+    if newest.loaders.is_empty() { bail!("modpack version has no loader") }
+    let kind = loader_kind(&newest.loaders);
+    let loader_version = newest_stable(&cat.loader_versions(kind, &minecraft)).context("no loader for this Minecraft version")?;
+    let mut updated = instance.clone();
+    updated.config.minecraft = minecraft;
+    updated.config.loader = kind.with_version(loader_version);
+    updated.config.modpack = Some(ModpackInfo {
+        name: project.hit.title.clone(),
+        version: newest.version_number.clone(),
+        project_id: Some(project.hit.project_id.clone()),
+        version_id: Some(newest.id.clone()),
+        icon_url: project.hit.icon_url.clone(),
+        installed_paths: None,
+    });
+
+    let mut manifest = content::sync_local(instance)?;
+    let game = instance.game_dir();
+    let loaders = ContentKind::Mod.loaders(&updated.config.loader);
+    let new_projects: HashSet<String> = newest
+        .dependencies
+        .iter()
+        .filter_map(|d| d.project_id.clone())
+        .filter(|dep| cat.project(dep).is_ok_and(|p| !compatible(p, loaders, Some(&updated.config.minecraft)).is_empty()))
+        .collect();
+    let old_projects: HashSet<String> = old_version.iter().flat_map(|v| v.dependencies.iter()).filter_map(|d| d.project_id.clone()).collect();
+    let conflicts: HashSet<String> = new_projects
+        .iter()
+        .filter(|dep| {
+            !manifest.entries.iter().any(|e| e.project_id.as_deref() == Some(dep.as_str()))
+                && project_file_path(cat, dep, &updated.config.minecraft, loaders).ok().and_then(|path| mrpack::safe_relative(&path).map(|rel| game.join(rel).exists())).unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    for dep in old_projects.difference(&new_projects) { remove_project(&mut manifest, &game, dep); }
+    for dep in new_projects.iter().filter(|dep| !conflicts.contains(*dep)) { remove_project(&mut manifest, &game, dep); }
+    progress("updating modpack", 0, new_projects.len() as u64);
+    for (i, dep) in new_projects.iter().filter(|dep| !conflicts.contains(*dep)).enumerate() {
+        add(cat, paths, &updated, &mut manifest, dep, None, false)?;
+        progress("updating modpack", (i + 1) as u64, new_projects.len() as u64);
+    }
+    loop {
+        let used: HashSet<String> = manifest.entries.iter().flat_map(|e| e.requires.iter().cloned()).collect();
+        let Some(orphan) = manifest.entries.iter().find(|e| e.dependency && e.project_id.as_ref().is_some_and(|p| !used.contains(p))).map(|e| e.project_id.clone().expect("checked above")) else { break };
+        remove_project(&mut manifest, &game, &orphan);
+    }
+    finish(&updated, manifest)?;
+    write_pack_config(&updated, &project.hit.slug, &newest.version_number)?;
+    updated.save()?;
+    Ok(updated)
 }
 
 pub fn newest_stable(versions: &[LoaderVersion]) -> Option<String> {
@@ -747,7 +965,8 @@ fn specs() -> Vec<Spec> {
     for (i, (t, d)) in MODPACKS.iter().enumerate() {
         let count = if *t == "Kitchen Sink" { 90 } else { 8 + (seed(t) % 18) as usize };
         let start = (seed(t) as usize) % mod_slugs.len();
-        let requires = (0..count).map(|k| mod_slugs[(start + k * 7 + i) % mod_slugs.len()].clone()).collect::<HashSet<_>>().into_iter().collect();
+        let mut requires: Vec<String> = (0..count).map(|k| mod_slugs[(start + k * 7 + i) % mod_slugs.len()].clone()).collect::<HashSet<_>>().into_iter().collect();
+        requires.sort();
         out.push(Spec { title: (*t).into(), project_type: "modpack", description: (*d).into(), requires });
     }
     out
@@ -821,7 +1040,7 @@ fn date(days_ago: u64) -> String {
 
 fn build_versions(slug: &str, spec: &Spec, h: u64) -> Vec<Version> {
     // Libraries run everywhere, since so much depends on them.
-    let libraries = ["loom-api", "config-screens", "kotlin-for-loom"];
+    let libraries = ["loom-api", "config-screens", "kotlin-for-loom", "x"];
     let (loaders, ext): (Vec<&str>, &str) = match spec.project_type {
         "resourcepack" => (vec!["minecraft"], "zip"),
         "shader" => (vec!["iris", "optifine"], "zip"),
@@ -842,6 +1061,7 @@ fn build_versions(slug: &str, spec: &Spec, h: u64) -> Vec<Version> {
     let mut minor = 2 + span as u64 * 2;
     let mut versions = Vec::new();
     let mut age = h % 20;
+    let pack_extra = "x";
     for (gi, gv) in GAME_VERSIONS.iter().enumerate().skip(first).take(span) {
         // The newest Minecraft version gets two releases, so instances holding the older one see an update.
         let count = if gi == first { 2 } else { 1 };
@@ -851,6 +1071,22 @@ fn build_versions(slug: &str, spec: &Spec, h: u64) -> Vec<Version> {
             let filename = format!("{slug}-{number}.{ext}");
             let bytes = fake_file(slug, &number);
             let version_type = if gi == first && k == 0 && h.is_multiple_of(5) { "beta" } else { "release" };
+            let mut requires = spec.requires.clone();
+            if spec.project_type == "modpack" {
+                // The version `pick` chooses (the first release) differs from the one before it; beta or not.
+                let newest_release = gi == first && k == usize::from(h.is_multiple_of(5));
+                if newest_release {
+                    if let Some(removed) = requires.first().cloned() {
+                        requires.retain(|r| r != &removed);
+                    }
+                    if !requires.iter().any(|r| r == pack_extra) {
+                        requires.push(pack_extra.into());
+                    }
+                } else {
+                    requires.retain(|r| r != pack_extra);
+                }
+                requires.sort();
+            }
             versions.push(Version {
                 id: format!("{slug}-{number}"),
                 project_id: slug.to_string(),
@@ -866,8 +1102,7 @@ fn build_versions(slug: &str, spec: &Spec, h: u64) -> Vec<Version> {
                     size: bytes.len() as u64,
                     hashes: Hashes { sha1: sha1_hex(&bytes), sha512: None },
                 }],
-                dependencies: spec
-                    .requires
+                dependencies: requires
                     .iter()
                     .map(|r| Dependency { version_id: None, project_id: Some(r.clone()), dependency_type: DependencyType::Required })
                     .collect(),
@@ -933,7 +1168,19 @@ fn generate_instances(paths: &Paths, cat: &Catalog) -> Result<usize> {
     let silent: ProgressFn = std::sync::Arc::new(|_, _, _| {});
     for plan in plans.drain(..) {
         let mut instance = match plan.modpack {
-            Some(pack) => install_modpack(cat, paths, pack, None, &silent)?,
+            Some(pack) => {
+                let older = (pack == "kitchen-sink" || pack == "skyblock-remastered")
+                    .then(|| cat.project(pack).ok())
+                    .flatten()
+                    .and_then(|p| {
+                        let versions = p.versions.iter().collect::<Vec<_>>();
+                        let newest = pick(&versions)?;
+                        let pos = p.versions.iter().position(|v| v.id == newest.id)?;
+                        p.versions.get(pos + 1)
+                    })
+                    .map(|v| v.id.as_str());
+                install_modpack(cat, paths, pack, older, &silent)?
+            }
             None => {
                 let loader = match plan.loader {
                     None => Loader::Vanilla,
@@ -1014,6 +1261,9 @@ fn extras(paths: &Paths, cat: &Catalog, instance: &Instance, played: bool) -> Re
         }
         "Mod Hoarder" => {
             write_lines(&game.join("crash-reports").join("crash-2026-09-02_22.10.51-client.txt"), &crash_report(&instance, "oom"))?;
+        }
+        "Kitchen Sink" | "Skyblock Remastered" => {
+            write_lines(&game.join("config").join("user-added.toml"), &["# written by the player, not the pack".into(), "keep_me = true".into()])?;
         }
         _ => {}
     }
@@ -1549,6 +1799,25 @@ mod tests {
         assert!(!root.join("runtimes/orphan-runtime").exists());
         assert!(!root.join("runtimes/java-runtime-alpha").exists() && !root.join("runtimes/java-runtime-beta").exists());
         assert!(root.join("runtimes/java-runtime-epsilon/bin/javaw.exe").exists());
+
+        // Generated pack instances start one pack version behind; updating replaces pack files but not user files.
+        let kitchen = instances.iter().find(|i| i.config.name == "Kitchen Sink").unwrap();
+        let user_mod = kitchen.game_dir().join("mods/user-choice.jar");
+        std::fs::write(&user_mod, b"user jar").unwrap();
+        let update = check_modpack_update(&cat, kitchen).unwrap().expect("generated kitchen sink is behind");
+        assert!(update.changes.iter().any(|c| c.action == ChangeAction::Add));
+        assert!(update.changes.iter().any(|c| c.action == ChangeAction::Remove));
+        let silent: ProgressFn = std::sync::Arc::new(|_, _, _| {});
+        let updated = apply_modpack_update(&cat, &paths, kitchen, &update.new_version_id, &silent).unwrap();
+        assert_eq!(updated.config.modpack.as_ref().unwrap().version, update.new_version_number);
+        assert!(user_mod.exists(), "a mod the user added is kept");
+        assert!(updated.game_dir().join("config/user-added.toml").exists(), "a config the user added is kept");
+
+        // A demo .mrpack round-trip still identifies catalog files locally instead of asking Modrinth.
+        let pack = root.join("kitchen.mrpack");
+        crate::mrpack::export(&updated, &pack, &crate::mrpack::ExportOptions::default()).unwrap();
+        let imported = import_modpack(&cat, &paths, &pack, &silent).unwrap();
+        assert!(content::list(&imported).entries.iter().any(|e| e.project_id.is_some() && e.version_id.is_some()));
 
         assert!(generate(&root, false).is_err(), "existing demo data needs --force");
         generate(&root, true).unwrap();

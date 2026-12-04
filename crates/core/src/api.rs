@@ -28,6 +28,7 @@ use crate::servers::ServerStatus;
 use crate::skins::{SkinEntry, SkinLibrary, SkinModel};
 use crate::meta::LoaderVersion;
 use crate::modrinth::SearchHit;
+use crate::mrpack::{ExportOptions, ModpackUpdate};
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -143,6 +144,18 @@ pub enum Command {
     ApplyUpdates {
         instance: String,
     },
+    ApplyUpdate {
+        instance: String,
+        project_id: String,
+        version_id: String,
+    },
+    CheckModpackUpdate {
+        instance: String,
+    },
+    ApplyModpackUpdate {
+        instance: String,
+        version_id: String,
+    },
     ImportModpack {
         path: PathBuf,
     },
@@ -154,6 +167,8 @@ pub enum Command {
     ExportModpack {
         instance: String,
         path: PathBuf,
+        #[serde(default)]
+        options: ExportOptions,
     },
     DeleteInstance {
         instance: String,
@@ -401,6 +416,7 @@ pub enum Event {
     Versions { request: u64, versions: Vec<VersionSummary> },
     LoaderVersions { request: u64, versions: Vec<LoaderVersion> },
     InstanceCreated { request: u64, instance: InstanceSummary },
+    ModpackUpdate { request: u64, instance: String, update: Option<ModpackUpdate> },
     Accounts { request: u64, accounts: Vec<AccountSummary>, default: Option<String> },
     DeviceCode { request: u64, user_code: String, verification_uri: String, message: String },
     AccountAdded { request: u64, account: AccountSummary },
@@ -520,7 +536,7 @@ impl Host {
 impl Drop for Host {
     fn drop(&mut self) {
         if let Some(rt) = self.rt.take() {
-            rt.shutdown_background();
+            rt.shutdown_timeout(Duration::from_secs(10));
         }
     }
 }
@@ -682,6 +698,21 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
             let manifest = core.apply_updates(&instance, &progress).await?;
             emit_content(sink, request, instance, &manifest);
         }
+        Command::ApplyUpdate { instance, project_id, version_id } => {
+            let progress = throttled_progress(sink.clone(), request);
+            let manifest = core.apply_update(&instance, &project_id, &version_id, &progress).await?;
+            emit_content(sink, request, instance, &manifest);
+        }
+        Command::CheckModpackUpdate { instance } => {
+            let progress = throttled_progress(sink.clone(), request);
+            let update = core.check_modpack_update(&instance, &progress).await?;
+            sink.emit(Event::ModpackUpdate { request, instance, update });
+        }
+        Command::ApplyModpackUpdate { instance, version_id } => {
+            let progress = throttled_progress(sink.clone(), request);
+            let instance = core.apply_modpack_update(&instance, &version_id, &progress).await?;
+            sink.emit(Event::InstanceCreated { request, instance: (&instance).into() });
+        }
         Command::ImportModpack { path } => {
             let progress = throttled_progress(sink.clone(), request);
             let instance = core.import_modpack(&path, &progress).await?;
@@ -692,8 +723,8 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
             let instance = core.install_modpack(&project_id, version_id.as_deref(), &progress).await?;
             sink.emit(Event::InstanceCreated { request, instance: (&instance).into() });
         }
-        Command::ExportModpack { instance, path } => {
-            core.export_modpack(&instance, &path).await?;
+        Command::ExportModpack { instance, path, options } => {
+            core.export_modpack(&instance, &path, options).await?;
             sink.emit(Event::Ok { request });
         }
         Command::DeleteInstance { instance } => {
