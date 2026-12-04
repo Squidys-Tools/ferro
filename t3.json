@@ -1,0 +1,30 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "scripts": [
+    {
+      "name": "Run (dev data)",
+      "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1",
+      "icon": "play"
+    },
+    {
+      "name": "Build",
+      "command": "powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1",
+      "icon": "build"
+    },
+    {
+      "name": "Test",
+      "command": "cargo test --workspace",
+      "icon": "test"
+    },
+    {
+      "name": "Lint",
+      "command": "cargo clippy --workspace",
+      "icon": "lint"
+    },
+    {
+      "name": "Rebuild icons",
+      "command": "python scripts/hugeicons.py",
+      "icon": "configure"
+    }
+  ]
+}
