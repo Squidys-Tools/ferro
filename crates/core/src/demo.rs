@@ -1517,12 +1517,14 @@ mod tests {
         assert!(detected.iter().any(|j| j.major == 8));
         assert_eq!(java_requirement("1.8.9").unwrap().major_version, 8);
         assert_eq!(java_requirement("26.4-snapshot-2").unwrap().component, "java-runtime-epsilon");
-        // Cleanup debris is present and is the only shared data the first cleanup removes.
+        // The first cleanup removes the debris plus the two demo runtimes no instance uses (7 files each), nothing else.
         let mut freed = crate::gc::clean_store(&paths).unwrap();
         freed += crate::gc::clean_game_files(&paths).unwrap();
-        assert_eq!(freed.files, 4);
+        assert_eq!(freed.files, 4 + 2 * 7);
         assert!(!root.join("store/zz/orphan-mod.jar").exists());
         assert!(!root.join("runtimes/orphan-runtime").exists());
+        assert!(!root.join("runtimes/java-runtime-alpha").exists() && !root.join("runtimes/java-runtime-beta").exists());
+        assert!(root.join("runtimes/java-runtime-epsilon/bin/javaw.exe").exists());
 
         assert!(generate(&root, false).is_err(), "existing demo data needs --force");
         generate(&root, true).unwrap();
