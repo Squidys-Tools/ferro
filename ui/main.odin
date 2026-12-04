@@ -1,10 +1,10 @@
 package ferro_ui
 
 import "base:runtime"
-import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import win "core:sys/windows"
+import "core:time"
 
 App :: struct {
 	hwnd:            win.HWND,
@@ -19,9 +19,19 @@ App :: struct {
 	core_error:      string,
 	dirty:           bool,
 	page:            Page,
+	history:         [dynamic]Page,
 	tab:             Tab,
+	menu:            Menu,
+	menu_anchor:     Rect,
+	section:         Section,
 	status:          string,
+	status_at:       time.Tick,
 	error:           string,
+	root_dir:        string,
+	// window chrome: the top bar doubles as the title bar, except over these rects
+	chrome_hot:      [dynamic]Rect,
+	topbar_h:        f32,
+	tracking_mouse:  bool,
 	// instances and accounts
 	instances:       [dynamic]Instance,
 	instances_store: Store,
@@ -33,10 +43,15 @@ App :: struct {
 	versions:        [dynamic]string,
 	versions_store:  Store,
 	launch:          Launch,
-	// create page
+	// new instance dialog and the instances page
 	new_name:        Text_Field,
 	version_index:   int,
 	loader_index:    int,
+	new_step:        int,
+	new_type:        New_Type,
+	instances_filter: int,
+	instances_search: Text_Field,
+	content_search:  Text_Field,
 	// settings page
 	offline_name:    Text_Field,
 	device_code:     string,
@@ -54,7 +69,8 @@ App :: struct {
 	hits_store:      Store,
 	hits_total:      int,
 	search_field:    Text_Field,
-	search_kind:     int,
+	browse_kind:     int,
+	browse_target:   string,
 	search_req:      u64,
 	search_key:      string,
 	search_loading:  bool,
@@ -127,14 +143,18 @@ choose_theme :: proc(id: string) {
 	send(struct {op, theme: string} {"set_config", app.theme_file})
 }
 
-// The title bar follows the theme too.
+// The window has no system title bar (the top bar replaces it); the frame border follows the theme.
 apply_title_bar :: proc() {
 	dark := win.BOOL(true)
 	win.DwmSetWindowAttribute(app.hwnd, 20, &dark, size_of(dark)) // DWMWA_USE_IMMERSIVE_DARK_MODE
-	caption := colorref(style(.Sidebar).fill if style(.Sidebar).fill.a > 0 else app.theme.colors.canvas)
-	text := colorref(app.theme.colors.text)
-	win.DwmSetWindowAttribute(app.hwnd, 35, &caption, size_of(caption)) // DWMWA_CAPTION_COLOR
-	win.DwmSetWindowAttribute(app.hwnd, 36, &text, size_of(text)) // DWMWA_TEXT_COLOR
+	border := colorref(app.theme.colors.border)
+	win.DwmSetWindowAttribute(app.hwnd, 34, &border, size_of(border)) // DWMWA_BORDER_COLOR
+}
+
+// Thickness of the invisible resize frame (also how far a maximised window hangs off-screen).
+frame_thickness :: proc(hwnd: win.HWND) -> i32 {
+	dpi := win.GetDpiForWindow(hwnd)
+	return win.GetSystemMetricsForDpi(win.SM_CYFRAME, dpi) + win.GetSystemMetricsForDpi(win.SM_CXPADDEDBORDER, dpi)
 }
 
 colorref :: proc(c: Color) -> u32 {
@@ -169,7 +189,7 @@ rebake_fonts :: proc() {
 	if !ok {
 		return
 	}
-	gfx_set_atlas(&app.gfx, fonts.pixels, ATLAS_SIZE, ATLAS_SIZE)
+	gfx_set_atlas(&app.gfx, fonts.pixels, u32(fonts.atlas_size), u32(fonts.atlas_size))
 	delete(fonts.pixels)
 	fonts.pixels = nil
 	app.fonts = fonts
@@ -263,6 +283,45 @@ leave_game_mode :: proc() {
 wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lparam: win.LPARAM) -> win.LRESULT {
 	context = runtime.default_context()
 	switch msg {
+	case win.WM_NCCALCSIZE:
+		// Keep the side and bottom resize frame but drop the caption; the top bar draws it instead.
+		if wparam == 0 {
+			break
+		}
+		params := (^win.NCCALCSIZE_PARAMS)(uintptr(lparam))
+		top := params.rgrc[0].top
+		win.DefWindowProcW(hwnd, msg, wparam, lparam)
+		params.rgrc[0].top = top
+		// A maximised window extends past the screen by the frame thickness.
+		if win.IsZoomed(hwnd) {params.rgrc[0].top += frame_thickness(hwnd)}
+		return 0
+	case win.WM_NCHITTEST:
+		hit := win.DefWindowProcW(hwnd, msg, wparam, lparam)
+		if hit != win.HTCLIENT {
+			return hit
+		}
+		pt := win.POINT{win.GET_X_LPARAM(lparam), win.GET_Y_LPARAM(lparam)}
+		win.ScreenToClient(hwnd, &pt)
+		if !win.IsZoomed(hwnd) && pt.y < frame_thickness(hwnd) {
+			rc: win.RECT
+			win.GetClientRect(hwnd, &rc)
+			corner := frame_thickness(hwnd) * 2
+			if pt.x < corner {return win.HTTOPLEFT}
+			if pt.x > rc.right - corner {return win.HTTOPRIGHT}
+			return win.HTTOP
+		}
+		p := [2]f32{f32(pt.x), f32(pt.y)}
+		if p.y < app.topbar_h && !app.game_mode {
+			for r in app.chrome_hot {
+				if contains(r, p) {return win.HTCLIENT}
+			}
+			return win.HTCAPTION
+		}
+		return win.HTCLIENT
+	case win.WM_GETMINMAXINFO:
+		info := (^win.MINMAXINFO)(uintptr(lparam))
+		info.ptMinTrackSize = {i32(900 * ui.scale), i32(620 * ui.scale)}
+		return 0
 	case win.WM_SIZE:
 		gfx_resize(&app.gfx, u32(win.LOWORD(lparam)), u32(win.HIWORD(lparam)))
 		app.dirty = true
@@ -271,9 +330,25 @@ wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lp
 	case win.WM_MOUSEMOVE:
 		ui.mouse = {f32(win.GET_X_LPARAM(lparam)), f32(win.GET_Y_LPARAM(lparam))}
 		app.dirty = true
-	case win.WM_LBUTTONDOWN:
+		// Ask for WM_MOUSELEAVE so hover states clear when the pointer leaves the window. Only while the real
+		// pointer is over us: otherwise Windows reports a leave straight away, undoing synthetic input.
+		cursor: win.POINT
+		if !app.tracking_mouse && win.GetCursorPos(&cursor) && win.WindowFromPoint(cursor) == hwnd {
+			tme := win.TRACKMOUSEEVENT{cbSize = size_of(win.TRACKMOUSEEVENT), dwFlags = win.TME_LEAVE, hwndTrack = hwnd}
+			app.tracking_mouse = bool(win.TrackMouseEvent(&tme))
+		}
+	case win.WM_MOUSELEAVE:
+		app.tracking_mouse = false
+		if !ui.mouse_down {ui.mouse = {-1e6, -1e6}}
+		app.dirty = true
+	case win.WM_TIMER:
+		win.KillTimer(hwnd, uintptr(wparam))
+		app.dirty = true
+		return 0
+	case win.WM_LBUTTONDOWN, win.WM_LBUTTONDBLCLK:
 		win.SetCapture(hwnd)
 		ui.mouse_down, ui.mouse_pressed = true, true
+		ui.double = msg == win.WM_LBUTTONDBLCLK
 		app.dirty = true
 	case win.WM_LBUTTONUP:
 		win.ReleaseCapture()
@@ -344,7 +419,7 @@ main :: proc() {
 	class_name: cstring16 = "FerroWindow"
 	wc := win.WNDCLASSEXW {
 		cbSize        = size_of(win.WNDCLASSEXW),
-		style         = win.CS_HREDRAW | win.CS_VREDRAW,
+		style         = win.CS_HREDRAW | win.CS_VREDRAW | win.CS_DBLCLKS,
 		lpfnWndProc   = wnd_proc,
 		hInstance     = instance,
 		hCursor       = win.LoadCursorA(nil, win.IDC_ARROW),
@@ -354,7 +429,8 @@ main :: proc() {
 	app.hwnd = win.CreateWindowExW(0, class_name, win.L("ferro"), win.WS_OVERLAPPEDWINDOW, win.CW_USEDEFAULT, win.CW_USEDEFAULT, 1100, 720, nil, nil, instance, nil)
 	ui.scale = f32(win.GetDpiForWindow(app.hwnd)) / 96
 	ui.clip = NO_CLIP_RECT
-	win.SetWindowPos(app.hwnd, nil, 0, 0, i32(1100 * ui.scale), i32(760 * ui.scale), win.SWP_NOMOVE | win.SWP_NOZORDER)
+	// SWP_FRAMECHANGED makes Windows ask WM_NCCALCSIZE again, which removes the system title bar.
+	win.SetWindowPos(app.hwnd, nil, 0, 0, i32(1200 * ui.scale), i32(800 * ui.scale), win.SWP_NOMOVE | win.SWP_NOZORDER | win.SWP_FRAMECHANGED)
 
 	if !gfx_init(&app.gfx, app.hwnd) {
 		win.MessageBoxW(nil, win.L("Direct3D 11 initialisation failed."), win.L("ferro"), win.MB_ICONERROR)

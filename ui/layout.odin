@@ -1,0 +1,679 @@
+package ferro_ui
+
+// The fixed frame every screen sits in: a top bar (logo, page navigation, account and window buttons), the page,
+// toasts in the bottom-right corner, and menus and dialogs on top. Each frame redraws everything from `app`
+// state (immediate mode).
+
+import "core:fmt"
+import "core:strings"
+import "core:time"
+import win "core:sys/windows"
+
+Page :: enum {
+	Home,
+	Instances,
+	Instance,
+	Browse,
+	Settings,
+	Theme_Editor,
+}
+
+PAGE_NAMES := [Page]string {
+	.Home         = "Home",
+	.Instances    = "Instances",
+	.Instance     = "Instance",
+	.Browse       = "Browse",
+	.Settings     = "Settings",
+	.Theme_Editor = "Theme editor",
+}
+
+// Pages in the top bar. The instance page counts as Instances, the theme editor as Settings.
+NAV_PAGES := [?]Page{.Home, .Instances, .Browse, .Settings}
+
+Menu :: enum {
+	None,
+	Account,
+	Target, // instance picker on the Browse page
+}
+
+STATUS_SECONDS :: 6
+
+// Goes to `page`, remembering where we came from for the "Back to" links.
+navigate :: proc(page: Page) {
+	if page == app.page {
+		return
+	}
+	if len(app.history) >= 16 {ordered_remove(&app.history, 0)}
+	append(&app.history, app.page)
+	app.page = page
+	app.menu = .None
+	ui.focus = 0
+}
+
+go_back :: proc() {
+	if len(app.history) == 0 {
+		app.page = .Home
+		return
+	}
+	app.page = pop(&app.history)
+	app.menu = .None
+}
+
+// "Back to <previous page>" above a sub-page; returns the height it took.
+back_link :: proc(x, y: f32) -> f32 {
+	if len(app.history) == 0 {
+		return 0
+	}
+	previous := app.history[len(app.history) - 1]
+	if link(concat({"Back to ", PAGE_NAMES[previous]}), x, y, Icon.Back) {go_back()}
+	return app.fonts.body.height + 18 * ui.scale
+}
+
+nav_page_of :: proc(p: Page) -> Page {
+	#partial switch p {
+	case .Instance: return .Instances
+	case .Theme_Editor: return .Settings
+	}
+	return p
+}
+
+open_instance :: proc(index: int) {
+	app.selected = index
+	app.tab = .Overview
+	navigate(.Instance)
+}
+
+open_browse :: proc(kind: int, target := "") {
+	app.browse_kind = kind
+	if target != "" {replace(&app.browse_target, target)}
+	navigate(.Browse)
+}
+
+set_status :: proc(text: string) {
+	replace(&app.status, text)
+	app.status_at = time.tick_now()
+	// Wake up once more to hide the toast again.
+	win.SetTimer(app.hwnd, 1, STATUS_SECONDS * 1000 + 50, nil)
+}
+
+frame :: proc() {
+	if app.game_mode {
+		return
+	}
+	g := &app.gfx
+	t := &app.theme
+	c := &t.colors
+	s := ui.scale
+	W, H := f32(g.width), f32(g.height)
+	pad := t.spacing * s * 2.3
+	ui.cursor = .Arrow
+	ui.clicked = false
+	ui.modal = app.dialog.kind != .None || app.menu != .None
+	ui.in_modal = false
+	clear(&app.chrome_hot)
+
+	draw_slot(g, .Window, {0, 0, W, H})
+	if app.page == .Home {
+		draw_slot(g, .Hero, {0, 0, W, H})
+		// The selected instance's colour washes down from the top; the slot's `strength` sets how much.
+		if inst, ok := selected_instance(); ok && style(.Hero).strength > 0 && style(.Hero).image == "" {
+			tint := instance_tint(inst, style(.Hero).strength)
+			clear := tint
+			clear.a = 0
+			gradient(g, {0, 0, W, H * 0.75}, tint, clear, 0)
+		}
+	}
+	draw_slot(g, .Content, {0, app.topbar_h, W, H - app.topbar_h})
+	top_bar(W, pad)
+
+	content := Rect{pad, app.topbar_h + 8 * s, W - 2 * pad, H - app.topbar_h - 8 * s - pad}
+	page_t := page_transition()
+	g.alpha, g.offset_y = page_t, (1 - page_t) * 10 * s
+	switch app.page {
+	case .Home: page_home(content, W, H)
+	case .Instances: page_instances(content)
+	case .Instance: page_instance(content)
+	case .Browse: page_browse(content)
+	case .Settings: page_settings(content)
+	case .Theme_Editor: page_theme_editor(content)
+	}
+	g.alpha, g.offset_y = 1, 0
+
+	if app.editor.picking {
+		banner := Rect{(W - 520 * s) / 2, H - pad - 44 * s, 520 * s, 40 * s}
+		fill(g, banner, c.accent, 8 * s)
+		text := "Click any part of the window to edit it  ·  Esc to cancel"
+		draw_text(g, &app.fonts.body, text, banner.x + (banner.w - text_width(&app.fonts.body, text)) / 2, banner.y + (banner.h - app.fonts.body.height) / 2, c.accent_text)
+	}
+	toasts(W, H, pad)
+
+	if app.menu != .None {
+		ui.in_modal = true
+		draw_menu(W, H)
+		ui.in_modal = false
+	}
+	dialog_t := dialog_transition()
+	if app.dialog.kind != .None {
+		ui.in_modal = true
+		g.alpha, g.offset_y = dialog_t, (1 - dialog_t) * 14 * s
+		draw_dialog(W, H)
+		g.alpha, g.offset_y = 1, 0
+		ui.in_modal = false
+	}
+	editor_pick_end_frame()
+
+	icons_flush()
+	gfx_frame(g, c.canvas)
+	ui_end_frame()
+	if ui.clicked {app.dirty = true}
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Top bar
+
+top_bar :: proc(W, pad: f32) {
+	g, fonts, s := &app.gfx, &app.fonts, ui.scale
+	h := 64 * s
+	app.topbar_h = h
+	draw_slot(g, .Topbar, {0, 0, W, h})
+	if line := style(.Topbar).border; line.a > 0 {fill(g, {0, h - s, W, s}, line)}
+
+	// Logo
+	logo_x := pad
+	if style(.Logo).effect != .None {
+		size := fonts.title.height * 1.4
+		draw_slot(g, .Logo, {pad - 4 * s, (h - size) / 2, size, size}, 0)
+		logo_x += size
+	}
+	draw_text(g, &fonts.title, "ferro", logo_x, (h - fonts.title.height) / 2, slot_text(.Logo))
+
+	// Page navigation, centred in the window.
+	item_h := 36 * s
+	total: f32 = 0
+	for p in NAV_PAGES {total += text_width(&fonts.body, PAGE_NAMES[p]) + 36 * s + 4 * s}
+	x := (W - total) / 2
+	current := nav_page_of(app.page)
+	for p in NAV_PAGES {
+		w := text_width(&fonts.body, PAGE_NAMES[p]) + 36 * s
+		r := Rect{x, (h - item_h) / 2, w, item_h}
+		append(&app.chrome_hot, r)
+		clicked, hovered, _ := interact(id(concat({"top:", PAGE_NAMES[p]})), r)
+		slot: Slot = .Nav_Item_Selected if p == current else (.Nav_Item_Hover if hovered else .Nav_Item)
+		draw_slot(g, slot, r, seed_of(PAGE_NAMES[p]))
+		color := slot_text(slot) if p == current || hovered else app.theme.colors.text_muted
+		draw_text(g, &fonts.body, PAGE_NAMES[p], r.x + 18 * s, r.y + (r.h - fonts.body.height) / 2, color)
+		if clicked {
+			if p == .Browse && app.browse_target == "" {
+				if inst, ok := selected_instance(); ok {replace(&app.browse_target, inst.id)}
+			}
+			if p == current && app.page != p {app.page = p} else {navigate(p)}
+		}
+		x += w + 4 * s
+	}
+
+	// Window buttons
+	bw, bh := 46 * s, h
+	bx := W - bw * 3
+	zoomed := bool(win.IsZoomed(app.hwnd))
+	buttons := [3]Icon{.Minimize, .Restore if zoomed else .Maximize, .Close}
+	for icon, i in buttons {
+		r := Rect{bx + f32(i) * bw, 0, bw, bh}
+		append(&app.chrome_hot, r)
+		clicked, hovered, pressed := interact(id(concat({"window:", fmt.tprint(i)})), r)
+		color := app.theme.colors.text_muted
+		if hovered || pressed {
+			slot: Slot = .Window_Close_Hover if icon == .Close else .Button_Ghost_Hover
+			st := style(slot)
+			fill(g, r, st.fill)
+			color = slot_text(slot)
+		}
+		glyph(g, icon, r.x + r.w / 2, r.y + r.h / 2, color, small = true)
+		if clicked {
+			#partial switch icon {
+			case .Minimize: win.ShowWindow(app.hwnd, win.SW_MINIMIZE)
+			case .Maximize: win.ShowWindow(app.hwnd, win.SW_MAXIMIZE)
+			case .Restore: win.ShowWindow(app.hwnd, win.SW_RESTORE)
+			case .Close: win.PostMessageW(app.hwnd, win.WM_CLOSE, 0, 0)
+			}
+		}
+	}
+
+	// Account button
+	size := 34 * s
+	r := Rect{bx - 12 * s - size, (h - size) / 2, size, size}
+	append(&app.chrome_hot, r)
+	clicked, hovered, _ := interact(id("top:account"), r)
+	avatar(r, default_account_name())
+	if hovered {outline(g, inset(r, -2 * s), {}, app.theme.colors.border, style(.Avatar).radius * s + 2 * s, 1.5 * s)}
+	if clicked {
+		app.menu = .Account
+		app.menu_anchor = r
+	}
+}
+
+default_account :: proc() -> (Account, bool) {
+	for a in app.accounts {
+		if a.uuid == app.default_account {return a, true}
+	}
+	return {}, false
+}
+
+default_account_name :: proc() -> string {
+	a, ok := default_account()
+	return a.name if ok else ""
+}
+
+// The account's initial on the avatar slot (a person icon when signed out).
+avatar :: proc(r: Rect, name: string) {
+	g, fonts := &app.gfx, &app.fonts
+	draw_slot(g, .Avatar, r)
+	color := slot_text(.Avatar)
+	if name == "" {
+		glyph(g, .Person, r.x + r.w / 2, r.y + r.h / 2, color)
+		return
+	}
+	initial := strings.to_upper(name[:1], context.temp_allocator)
+	font := &fonts.hero if r.h >= 100 * ui.scale else (&fonts.title if r.h >= 44 * ui.scale else &fonts.strong)
+	draw_text(g, font, initial, r.x + (r.w - text_width(font, initial)) / 2, r.y + (r.h - font.height) / 2, color)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Menus
+
+draw_menu :: proc(W, H: f32) {
+	g, t, fonts, s := &app.gfx, &app.theme, &app.fonts, ui.scale
+	c := &t.colors
+	anchor := app.menu_anchor
+	panel: Rect
+	switch app.menu {
+	case .None:
+		return
+	case .Account:
+		panel = {min(anchor.x + anchor.w, W - 8 * s) - 320 * s, anchor.y + anchor.h + 10 * s, 320 * s, 292 * s}
+	case .Target:
+		rows := max(len(app.instances), 1)
+		panel = {anchor.x, anchor.y + anchor.h + 6 * s, max(anchor.w, 300 * s), min(f32(rows) * 44 * s + 12 * s, H - anchor.y - anchor.h - 40 * s)}
+	}
+	// Everything under the menu ignores input this frame (`ui.modal`), so a click outside only closes it.
+	if ui.escape || (ui.mouse_pressed && !contains(panel, ui.mouse)) {
+		app.menu = .None
+		return
+	}
+	draw_slot(g, .Menu, panel)
+	inner := inset(panel, 12 * s)
+
+	switch app.menu {
+	case .None:
+	case .Account:
+		a, signed_in := default_account()
+		avatar({inner.x, inner.y, 40 * s, 40 * s}, a.name)
+		name := a.name if signed_in else "Not signed in"
+		kind := "Offline account" if a.kind == "offline" else ("Microsoft account" if signed_in else "Add an account to play")
+		draw_text(g, &fonts.strong, fit_text(&fonts.strong, name, inner.w - 140 * s), inner.x + 52 * s, inner.y + 1 * s, c.text)
+		muted(kind, inner.x + 52 * s, inner.y + 3 * s + fonts.strong.height)
+		if link("Switch", inner.x + inner.w - 56 * s, inner.y + 10 * s, nil) {
+			app.section = .Accounts
+			navigate(.Settings)
+		}
+		y := inner.y + 56 * s
+		fill(g, {inner.x, y, inner.w, s}, c.border)
+		y += 8 * s
+		menu_item :: proc(icon: Icon, label: string, r: Rect) -> bool {
+			g, fonts, s := &app.gfx, &app.fonts, ui.scale
+			clicked, hovered, _ := interact(id(concat({"menu:", label})), r)
+			if hovered {draw_slot(g, .Row_Hover, r)}
+			glyph(g, icon, r.x + 18 * s, r.y + r.h / 2, app.theme.colors.text_muted)
+			draw_text(g, &fonts.body, label, r.x + 42 * s, r.y + (r.h - fonts.body.height) / 2, app.theme.colors.text)
+			glyph(g, .Chevron_Right, r.x + r.w - 16 * s, r.y + r.h / 2, app.theme.colors.text_muted, small = true)
+			return clicked
+		}
+		if menu_item(.People, "Accounts and skins", {inner.x, y, inner.w, 40 * s}) {
+			app.section = .Accounts
+			navigate(.Settings)
+		}
+		if menu_item(.Settings, "Settings", {inner.x, y + 42 * s, inner.w, 40 * s}) {
+			app.section = .General
+			navigate(.Settings)
+		}
+		y += 92 * s
+		draw_text(g, &fonts.strong, "QUICK SETTINGS", inner.x + 4 * s, y, c.text_muted)
+		y += fonts.strong.height + 8 * s
+		tile :: proc(label, value: string, on: bool, r: Rect) -> bool {
+			g, fonts, s := &app.gfx, &app.fonts, ui.scale
+			clicked, hovered, _ := interact(id(concat({"tile:", label})), r)
+			slot: Slot = .Button_Primary_Hover if on && hovered else (.Button_Primary if on else (.Button_Hover if hovered else .Button))
+			draw_slot(g, slot, r)
+			draw_text(g, &fonts.strong, label, r.x + 12 * s, r.y + 9 * s, slot_text(slot))
+			draw_text(g, &fonts.body, value, r.x + 12 * s, r.y + 11 * s + fonts.strong.height, slot_text(slot))
+			return clicked
+		}
+		tw := (inner.w - 8 * s) / 2
+		hide := app.on_launch == .Hide
+		if tile("Hide while playing", "On" if hide else "Off", hide, {inner.x, y, tw, 56 * s}) {
+			set_on_launch(.Keep_Open if hide else .Hide)
+		}
+		animated := app.animation_ms > 0
+		if tile("Animations", "On" if animated else "Off", animated, {inner.x + tw + 8 * s, y, tw, 56 * s}) {
+			set_animation(0 if animated else 160)
+		}
+		y += 66 * s
+		if link("Open launcher folder", inner.x + 4 * s, y + 4 * s, Icon.Folder) {open_path(app.root_dir)}
+	case .Target:
+		offset := scroll_begin(g, "target-menu", inner)
+		y := inner.y + offset - 6 * s
+		for inst in app.instances {
+			r := Rect{inner.x - 6 * s, y, inner.w + 12 * s, 42 * s}
+			clicked, hovered, _ := interact(id(concat({"target:", inst.id})), r)
+			if hovered || inst.id == app.browse_target {draw_slot(g, .Row_Hover, r)}
+			draw_text(g, &fonts.body, fit_text(&fonts.body, inst.name, r.w * 0.55), r.x + 12 * s, r.y + (r.h - fonts.body.height) / 2, c.text)
+			detail := instance_detail(inst)
+			dw := text_width(&fonts.body, detail)
+			muted(detail, r.x + r.w - 12 * s - dw, r.y + (r.h - fonts.body.height) / 2)
+			if clicked {
+				replace(&app.browse_target, inst.id)
+				app.menu = .None
+			}
+			y += 44 * s
+		}
+		scroll_end(g, t, "target-menu", inner, y - offset - inner.y)
+	}
+}
+
+set_on_launch :: proc(mode: On_Launch) {
+	app.on_launch = mode
+	send(struct {op, on_launch: string} {"set_config", ON_LAUNCH_IDS[mode]})
+}
+
+set_animation :: proc(ms: int) {
+	app.animation_ms = ms
+	send(struct {op: string, animation_ms: int} {"set_config", ms})
+}
+
+open_path :: proc(path: string) {
+	if path != "" {
+		win.ShellExecuteW(nil, win.L("open"), win.utf8_to_wstring(path, context.temp_allocator), nil, nil, win.SW_SHOWNORMAL)
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Toasts: running operations, the last error, and a short-lived status line, stacked in the bottom-right corner.
+
+toasts :: proc(W, H, pad: f32) {
+	g, t, fonts, s := &app.gfx, &app.theme, &app.fonts, ui.scale
+	c := &t.colors
+	w := min(380 * s, W - 2 * pad)
+	x := W - pad - w
+	y := H - pad
+	toast :: proc(x: f32, y: ^f32, w: f32, lines: int) -> Rect {
+		h := f32(lines) * app.fonts.body.height + 28 * ui.scale
+		y^ -= h
+		r := Rect{x, y^, w, h}
+		y^ -= 10 * ui.scale
+		draw_slot(&app.gfx, .Toast, r)
+		return r
+	}
+	if app.core_error != "" || app.error != "" {
+		msg := app.core_error if app.core_error != "" else app.error
+		lines := wrap_text(&fonts.body, msg, w - 72 * s, 3)
+		r := toast(x, &y, w, len(lines))
+		glyph(g, .Warning, r.x + 22 * s, r.y + 14 * s + fonts.body.height / 2, c.danger)
+		for line, i in lines {
+			draw_text(g, &fonts.body, line, r.x + 42 * s, r.y + 14 * s + f32(i) * fonts.body.height, c.text)
+		}
+		if app.error != "" && icon_button(.Close, {r.x + r.w - 32 * s, r.y + 8 * s, 24 * s, 24 * s}, "dismiss-error", framed = false) {
+			replace(&app.error, "")
+		}
+	}
+	if app.launch.request != 0 {
+		r := toast(x, &y, w, 2)
+		inst, _ := instance_by_id(app.launch.instance)
+		draw_text(g, &fonts.strong, fit_text(&fonts.strong, concat({"Preparing ", inst.name}), r.w - 32 * s), r.x + 16 * s, r.y + 12 * s, c.text)
+		label := app.launch.stage if app.launch.stage != "" else "Starting"
+		if app.launch.total > 0 {label = fmt.tprintf("%s  %d / %d", app.launch.stage, app.launch.done, app.launch.total)}
+		muted(fit_text(&fonts.body, label, r.w - 32 * s), r.x + 16 * s, r.y + 14 * s + fonts.strong.height)
+		progress_bar(g, {r.x + 16 * s, r.y + r.h - 8 * s, r.w - 32 * s, 3 * s}, app.launch.done, app.launch.total)
+	}
+	if app.op.request != 0 {
+		r := toast(x, &y, w, 2)
+		draw_text(g, &fonts.strong, app.op.label, r.x + 16 * s, r.y + 12 * s, c.text)
+		detail := app.op_stage
+		if app.op.total > 0 {detail = fmt.tprintf("%s  %d / %d", app.op_stage, app.op.done, app.op.total)}
+		muted(fit_text(&fonts.body, detail if detail != "" else "Working...", r.w - 32 * s), r.x + 16 * s, r.y + 14 * s + fonts.strong.height)
+		progress_bar(g, {r.x + 16 * s, r.y + r.h - 8 * s, r.w - 32 * s, 3 * s}, app.op.done, app.op.total)
+	}
+	if app.status != "" && time.duration_seconds(time.tick_since(app.status_at)) < STATUS_SECONDS {
+		r := toast(x, &y, w, 1)
+		glyph(g, .Check, r.x + 22 * s, r.y + r.h / 2, c.success)
+		draw_text(g, &fonts.body, fit_text(&fonts.body, app.status, r.w - 60 * s), r.x + 42 * s, r.y + 14 * s, c.text)
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Dialogs
+
+// The open dialog, centred over a dimmed window. Escape or a click outside closes it.
+draw_dialog :: proc(W, H: f32) {
+	g, t, fonts, s := &app.gfx, &app.theme, &app.fonts, ui.scale
+	c := &t.colors
+	draw_slot(g, .Dialog_Backdrop, {0, 0, W, H})
+	w, h: f32
+	switch app.dialog.kind {
+	case .None:
+	case .Versions: w, h = min(W - 80 * s, 640 * s), min(H - 80 * s, 520 * s)
+	case .Delete: w, h = min(W - 80 * s, 560 * s), 220 * s
+	case .New_Instance: w, h = min(W - 80 * s, 860 * s), min(H - 80 * s, 540 * s)
+	}
+	panel := Rect{(W - w) / 2, (H - h) / 2, w, h}
+	if ui.escape || (ui.mouse_pressed && !contains(panel, ui.mouse)) {
+		close_dialog()
+		return
+	}
+	draw_slot(g, .Dialog, panel)
+	inner := inset(panel, 24 * s)
+
+	switch app.dialog.kind {
+	case .None:
+	case .New_Instance:
+		dialog_new_instance(panel)
+	case .Delete:
+		page_title(concat({"Delete ", app.dialog.title, "?"}), inner)
+		y := inner.y + fonts.title.height + 28 * s
+		muted(fit_text(&fonts.body, "This removes the instance folder: its worlds, mods, settings and screenshots.", inner.w), inner.x, y)
+		muted("It can't be undone.", inner.x, y + fonts.body.height + 6 * s)
+		by := inner.y + inner.h - 42 * s
+		if button(g, fonts, t, "Delete", {inner.x + inner.w - 120 * s, by, 120 * s, 42 * s}, .Primary) {
+			op_start(send(struct {op, instance: string} {"delete_instance", app.dialog.instance}), "Deleting instance")
+			close_dialog()
+		}
+		if button(g, fonts, t, "Cancel", {inner.x + inner.w - 232 * s, by, 100 * s, 42 * s}, .Ghost) {
+			close_dialog()
+		}
+	case .Versions:
+		page_title(concat({"Versions of ", app.dialog.title}), inner)
+		filter := "Compatible with this instance" if app.dialog.instance != "" else "All versions"
+		muted(filter, inner.x, inner.y + fonts.title.height + 20 * s)
+		list := Rect{inner.x, inner.y + fonts.title.height + 52 * s, inner.w, 0}
+		list.h = inner.y + inner.h - 58 * s - list.y
+		offset := scroll_begin(g, "versions", list)
+		y := list.y + offset
+		row_h := 56 * s
+		for v in app.dialog.rows {
+			row := Rect{list.x, y, list.w - 12 * s, row_h}
+			_, hovered, _ := interact(id(concat({"version:", v.id})), row)
+			if hovered {draw_slot(g, .Row_Hover, row)}
+			label := v.number if v.kind == "release" else concat({v.number, "  (", v.kind, ")"})
+			draw_text(g, &fonts.body, fit_text(&fonts.body, label, row.w - 160 * s), row.x + 10 * s, row.y + 8 * s, c.text)
+			muted(fit_text(&fonts.body, concat({v.games, "  ·  ", v.loaders, "  ·  ", v.date}), row.w - 160 * s), row.x + 10 * s, row.y + 10 * s + fonts.body.height)
+			if button(g, fonts, t, "Install", {row.x + row.w - 120 * s, row.y + 10 * s, 110 * s, 36 * s}, .Secondary, v.id) && app.op.request == 0 {
+				if app.dialog.instance == "" {
+					op_start(send(struct {op, project_id, version_id: string} {"install_modpack", app.dialog.project_id, v.id}), "Installing modpack", app.dialog.project_id)
+				} else {
+					op_start(send(struct {op, instance, project_id, version_id: string} {"install_content", app.dialog.instance, app.dialog.project_id, v.id}), "Installing", app.dialog.project_id)
+				}
+				close_dialog()
+				break
+			}
+			y += row_h + 2 * s
+		}
+		if len(app.dialog.rows) == 0 {
+			muted("Loading versions..." if app.dialog.loading else "No versions found.", list.x + 10 * s, y + 8 * s)
+		}
+		scroll_end(g, t, "versions", list, y - offset - list.y)
+		if button(g, fonts, t, "Close", {inner.x + inner.w - 110 * s, inner.y + inner.h - 42 * s, 110 * s, 42 * s}) {
+			close_dialog()
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Shared pieces
+
+// Page heading, with the `page.title` underline when a theme gives it a fill.
+page_title :: proc(text: string, r: Rect, font: ^Font = nil) {
+	g, fonts, s := &app.gfx, &app.fonts, ui.scale
+	f := font if font != nil else &fonts.title
+	shown := fit_text(f, text, r.w)
+	w := draw_text(g, f, shown, r.x, r.y, slot_text(.Page_Title))
+	if style(.Page_Title).fill.a > 0 {
+		draw_slot(g, .Page_Title, {r.x, r.y + f.height + 4 * s, w * 0.9 + 16 * s, 4 * s}, seed_of(text))
+	}
+}
+
+// A list entry (theme editor, settings sections): label with hover and selected states.
+nav_item :: proc(key, label, detail: string, r: Rect, selected: bool) -> bool {
+	g, fonts, s := &app.gfx, &app.fonts, ui.scale
+	clicked, hovered, _ := interact(id(concat({"nav:", key})), r)
+	slot: Slot = .Nav_Item_Selected if selected else (.Nav_Item_Hover if hovered else .Nav_Item)
+	draw_slot(g, slot, r, seed_of(key))
+	pad := 12 * s
+	draw_text(g, &fonts.body, fit_text(&fonts.body, label, r.w - 2 * pad), r.x + pad, r.y + (r.h - fonts.body.height) / 2, slot_text(slot))
+	if detail != "" {
+		dw := text_width(&fonts.body, detail)
+		muted(fit_text(&fonts.body, detail, r.w / 2), r.x + r.w - pad - min(dw, r.w / 2), r.y + (r.h - fonts.body.height) / 2)
+	}
+	return clicked
+}
+
+muted :: proc(text: string, x, y: f32) -> f32 {
+	return draw_text(&app.gfx, &app.fonts.body, text, x, y, app.theme.colors.text_muted)
+}
+
+// Small capitals heading above a group of rows.
+section_label :: proc(text: string, x, y: f32) {
+	draw_text(&app.gfx, &app.fonts.strong, text, x, y, app.theme.colors.text_muted)
+}
+
+// A settings-style row on the `panel` slot: optional icon, title and description; returns the area on the right
+// for the control (`control_w` wide).
+setting_row :: proc(r: Rect, title, description: string, control_w: f32, icon: Maybe(Icon) = nil) -> Rect {
+	g, fonts, s := &app.gfx, &app.fonts, ui.scale
+	c := &app.theme.colors
+	draw_slot(g, .Panel, r)
+	x := r.x + 18 * s
+	if ic, has := icon.?; has {
+		glyph(g, ic, x + 8 * s, r.y + r.h / 2, c.text_muted)
+		x += 34 * s
+	}
+	text_w := r.w - (x - r.x) - control_w - 36 * s
+	block := fonts.strong.height + 4 * s + (fonts.body.height if description != "" else 0)
+	ty := r.y + (r.h - block) / 2
+	draw_text(g, &fonts.strong, fit_text(&fonts.strong, title, text_w), x, ty, c.text)
+	if description != "" {
+		muted(fit_text(&fonts.body, description, text_w), x, ty + fonts.strong.height + 4 * s)
+	}
+	return {r.x + r.w - 18 * s - control_w, r.y + (r.h - 36 * s) / 2, control_w, 36 * s}
+}
+
+format_count :: proc(n: u64) -> string {
+	switch {
+	case n >= 1_000_000:
+		return fmt.tprintf("%.1fM", f64(n) / 1_000_000)
+	case n >= 1_000:
+		return fmt.tprintf("%.1fk", f64(n) / 1_000)
+	}
+	return fmt.tprintf("%d", n)
+}
+
+// "26.3 · Fabric"
+instance_detail :: proc(inst: Instance) -> string {
+	if inst.loader == "vanilla" {
+		return concat({inst.minecraft, "  ·  Vanilla"})
+	}
+	return concat({inst.minecraft, "  ·  ", loader_label(inst.loader)})
+}
+
+loader_label :: proc(loader: string) -> string {
+	switch loader {
+	case "fabric": return "Fabric"
+	case "quilt": return "Quilt"
+	}
+	return "Vanilla"
+}
+
+format_playtime :: proc(seconds: i64) -> string {
+	switch {
+	case seconds <= 0: return "None yet"
+	case seconds < 60: return "Under a minute"
+	case seconds < 3600: return fmt.tprintf("%dm", seconds / 60)
+	case seconds < 86400: return fmt.tprintf("%dh %dm", seconds / 3600, seconds % 3600 / 60)
+	}
+	return fmt.tprintf("%dd %dh", seconds / 86400, seconds % 86400 / 3600)
+}
+
+format_last_played :: proc(unix: i64) -> string {
+	if unix <= 0 {
+		return "Never"
+	}
+	now := time.time_to_unix(time.now())
+	// Calendar days in local time would need the time zone; whole 24-hour periods are close enough here.
+	days := (now - unix) / 86400
+	switch {
+	case now - unix < 3600: return "Just now"
+	case days == 0: return "Today"
+	case days == 1: return "Yesterday"
+	case days < 30: return fmt.tprintf("%d days ago", days)
+	case days < 365: return fmt.tprintf("%d months ago", days / 30)
+	}
+	return fmt.tprintf("%d years ago", days / 365)
+}
+
+// Hue derived from the instance id, so each card keeps its own colour.
+instance_tint :: proc(inst: Instance, alpha: f32) -> Color {
+	h := f32(id(inst.id) % 360)
+	return hsv_to_rgb(h, 0.55, 0.62, alpha)
+}
+
+// Card body for an instance: slot background, tint and icon. Text is left to the caller.
+instance_cover :: proc(inst: Instance, r: Rect, slot: Slot) {
+	g, s := &app.gfx, ui.scale
+	draw_slot(g, slot, r, seed_of(inst.id))
+	st := style(.Card)
+	if st.strength > 0 && st.image == "" {
+		tint := instance_tint(inst, st.strength)
+		clear := tint
+		clear.a = 0
+		bw := st.border_width * s
+		gradient(g, inset(r, bw), tint, clear, max(st.radius * s - bw, 0))
+	}
+	if inst.icon_url != "" {
+		draw_icon(g, inst.icon_url, r.x + 14 * s, r.y + 14 * s)
+	}
+}
+
+// Launches an instance (or reports why it can't).
+launch_instance :: proc(inst: Instance) {
+	if app.launch.request != 0 {
+		return
+	}
+	replace(&app.error, "")
+	app.launch.done, app.launch.total = 0, 0
+	replace(&app.launch.stage, "")
+	replace(&app.launch.instance, inst.id)
+	app.launch.request = send(struct {op, instance: string} {"launch", inst.id})
+}
+
+launch_label :: proc(inst: Instance) -> string {
+	if app.launch.request != 0 && app.launch.instance == inst.id {return "Preparing..."}
+	if app.launch.running && app.launch.instance == inst.id {return "Running"}
+	return "Launch"
+}

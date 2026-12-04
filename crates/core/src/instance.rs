@@ -29,6 +29,20 @@ pub struct ModpackInfo {
     /// Modrinth project and version, when installed from Modrinth rather than a local `.mrpack`.
     pub project_id: Option<String>,
     pub version_id: Option<String>,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+}
+
+const STATS_FILE: &str = "stats.json";
+
+/// Play history, kept apart from `instance.toml` so recording a session never rewrites the user's settings.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PlayStats {
+    /// Unix seconds of the last launch; 0 = never played.
+    pub last_played: u64,
+    pub play_seconds: u64,
+    pub sessions: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -135,6 +149,18 @@ impl Instance {
         std::fs::write(self.dir.join(CONFIG_FILE), toml::to_string_pretty(&self.config)?)?;
         Ok(())
     }
+
+    /// Missing or unreadable stats count as never played.
+    pub fn stats(&self) -> PlayStats {
+        std::fs::read(self.dir.join(STATS_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    pub fn update_stats(&self, edit: impl FnOnce(&mut PlayStats)) -> Result<PlayStats> {
+        let mut stats = self.stats();
+        edit(&mut stats);
+        std::fs::write(self.dir.join(STATS_FILE), serde_json::to_vec(&stats)?)?;
+        Ok(stats)
+    }
 }
 
 pub fn list(paths: &Paths) -> Result<Vec<Instance>> {
@@ -203,6 +229,19 @@ mod tests {
         assert!(text.contains("kind = \"fabric\""), "{text}");
         assert_eq!(toml::from_str::<InstanceConfig>(&text).unwrap(), config);
         assert_eq!(toml::from_str::<InstanceConfig>("name = \"a\"\nminecraft = \"1.21\"").unwrap().loader, Loader::Vanilla);
+    }
+
+    #[test]
+    fn play_stats_accumulate_and_default_when_missing() {
+        let dir = std::env::temp_dir().join(format!("ferro-stats-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = InstanceConfig { name: "a".into(), minecraft: "1".into(), loader: Loader::Vanilla, java: JavaSettings::default(), window: None, modpack: None };
+        let instance = Instance { id: "a".into(), dir: dir.clone(), config };
+        assert_eq!(instance.stats(), PlayStats::default());
+        instance.update_stats(|s| { s.sessions += 1; s.last_played = 10 }).unwrap();
+        instance.update_stats(|s| s.play_seconds += 90).unwrap();
+        assert_eq!(instance.stats(), PlayStats { last_played: 10, play_seconds: 90, sessions: 1 });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

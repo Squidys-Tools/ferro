@@ -44,6 +44,7 @@ Effect :: enum {
 	Enso, // a hand-drawn circle (used by `logo`)
 	Mountains, // ink-wash ridges in the lower part of the rect; `strength` = opacity
 	Greyscale, // images are drawn without colour (used by `icon`)
+	Gradient, // vertical blend from `fill` (top) to `border` (bottom)
 }
 
 Style :: struct {
@@ -60,9 +61,19 @@ Style :: struct {
 
 Slot :: enum {
 	Window,
+	Topbar,
+	Hero,
 	Sidebar,
 	Content,
 	Logo,
+	Avatar,
+	Window_Close_Hover,
+	Card,
+	Card_Hover,
+	Card_Selected,
+	Panel,
+	Menu,
+	Toast,
 	Nav_Item,
 	Nav_Item_Hover,
 	Nav_Item_Selected,
@@ -93,9 +104,19 @@ Slot :: enum {
 
 SLOT_NAMES := [Slot]string {
 	.Window                  = "window",
+	.Topbar                  = "topbar",
+	.Hero                    = "hero",
 	.Sidebar                 = "sidebar",
 	.Content                 = "content",
 	.Logo                    = "logo",
+	.Avatar                  = "avatar",
+	.Window_Close_Hover      = "window.close:hover",
+	.Card                    = "card",
+	.Card_Hover              = "card:hover",
+	.Card_Selected           = "card:selected",
+	.Panel                   = "panel",
+	.Menu                    = "menu",
+	.Toast                   = "toast",
 	.Nav_Item                = "nav.item",
 	.Nav_Item_Hover          = "nav.item:hover",
 	.Nav_Item_Selected       = "nav.item:selected",
@@ -131,6 +152,7 @@ EFFECT_NAMES := [Effect]string {
 	.Enso      = "enso",
 	.Mountains = "mountains",
 	.Greyscale = "greyscale",
+	.Gradient  = "gradient",
 }
 
 Theme :: struct {
@@ -260,9 +282,24 @@ default_slots :: proc(c: Theme_Colors, radius: f32) -> (s: [Slot]Style) {
 	}
 	none: Color
 	s[.Window] = box(c.canvas, none, 0, 0, c.text)
-	s[.Sidebar] = box(c.sidebar, c.border, 0, 0, c.text) // `border` is the divider line
+	s[.Topbar] = box(none, none, 0, 0, c.text) // `border` draws a line under it
+	// Behind the home screen: a soft accent glow fading into the canvas.
+	s[.Hero] = box(mix(c.canvas, c.accent, 0.16), c.canvas, 0, 0, c.text)
+	s[.Hero].effect = .Gradient
+	s[.Hero].strength = 0.2 // tint from the selected instance
+	s[.Sidebar] = box(none, c.border, 0, 0, c.text) // settings section list; `border` is the divider line
 	s[.Content] = box(none, none, 0, 0, c.text)
 	s[.Logo] = box(none, none, 0, 0, c.text)
+	s[.Avatar] = box(c.accent, none, 0, radius, c.accent_text)
+	s[.Window_Close_Hover] = box({0.769, 0.169, 0.110, 1}, none, 0, 0, WHITE)
+	// Cards get a per-instance tint over their fill; `strength` is how strong (0 turns it off).
+	s[.Card] = box(c.surface, c.border, 1, radius + 2, c.text)
+	s[.Card].strength = 0.35
+	s[.Card_Hover] = box(c.surface_hover, mix(c.border, c.text, 0.25), 1, radius + 2, c.text)
+	s[.Card_Selected] = box(c.surface, c.accent, 1.5, radius + 2, c.text)
+	s[.Panel] = box(mix(c.canvas, WHITE, 0.04), c.border, 1, radius + 2, c.text)
+	s[.Menu] = box(mix(c.canvas, WHITE, 0.06), c.border, 1, radius + 4, c.text)
+	s[.Toast] = box(mix(c.canvas, WHITE, 0.08), c.border, 1, radius + 2, c.text)
 	s[.Nav_Item] = box(none, none, 0, radius, c.text)
 	s[.Nav_Item_Hover] = box(c.surface, none, 0, radius, c.text)
 	s[.Nav_Item_Selected] = box(c.surface_hover, none, 0, radius, c.text)

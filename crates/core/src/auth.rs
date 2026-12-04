@@ -60,6 +60,19 @@ impl AccountStore {
         }
     }
 
+    /// Forgets an account; the next one becomes the default if it was.
+    pub fn remove(&mut self, uuid: &str) -> Result<()> {
+        let before = self.accounts.len();
+        self.accounts.retain(|a| a.uuid != uuid);
+        if self.accounts.len() == before {
+            return Err(anyhow!("no account with id {uuid}"));
+        }
+        if self.default.as_deref() == Some(uuid) {
+            self.default = self.accounts.first().map(|a| a.uuid.clone());
+        }
+        Ok(())
+    }
+
     /// The account with this uuid or name, or the default when `which` is `None`.
     pub fn select(&mut self, which: Option<&str>) -> Result<&mut Account> {
         let key = which.map(str::to_string).or_else(|| self.default.clone());

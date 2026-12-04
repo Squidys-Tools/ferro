@@ -334,6 +334,7 @@ async fn main() -> Result<()> {
         Cmd::Launch { instance, account, verify, detach } => {
             let verify = if verify { Verify::Hash } else { Verify::Size };
             let mut launched = core.launch(&instance, account.as_deref(), verify, &progress_bar()).await?;
+            let _ = core.record_play(&instance, None);
             let t = launched.timings;
             eprintln!(
                 "\nlaunched pid {} ({} path, prepare {} ms, spawn {} ms)",
@@ -343,7 +344,9 @@ async fn main() -> Result<()> {
                 t.spawn_ms
             );
             if !detach {
+                let started = std::time::Instant::now();
                 let status = tokio::task::spawn_blocking(move || launched.child.wait()).await??;
+                let _ = core.record_play(&instance, Some(started.elapsed().as_secs()));
                 eprintln!("game exited: {status}");
             }
         }

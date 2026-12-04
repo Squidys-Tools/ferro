@@ -73,7 +73,7 @@ editor_open :: proc() {
 	e.item = .Base
 	e.dirty = !app.theme.owned
 	editor_list_fonts()
-	app.page = .Theme_Editor
+	navigate(.Theme_Editor)
 	editor_rebuild()
 }
 
@@ -135,7 +135,7 @@ editor_save :: proc() -> bool {
 
 editor_close :: proc() {
 	if app.editor.dirty {apply_theme(strings.clone(app.theme_file, context.temp_allocator))} // discard
-	app.page = .Settings
+	go_back()
 }
 
 editor_list_fonts :: proc() {
@@ -248,7 +248,7 @@ page_theme_editor :: proc(r: Rect) {
 	if tool("Save", &bx, r.y, .Primary) && e.dirty {editor_save()}
 	if tool("Pick from window", &bx, r.y) {
 		e.picking = true
-		app.page = .Instance
+		app.page = .Home
 	}
 
 	y := r.y + fonts.title.height + 28 * s

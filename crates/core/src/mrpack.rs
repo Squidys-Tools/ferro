@@ -127,7 +127,7 @@ pub async fn import(http: &reqwest::Client, paths: &Paths, mrpack: &Path, name: 
         loader: loader_of(&index.dependencies)?,
         java: Default::default(),
         window: None,
-        modpack: Some(ModpackInfo { name: index.name.clone(), version: index.version_id.clone(), project_id: None, version_id: None }),
+        modpack: Some(ModpackInfo { name: index.name.clone(), version: index.version_id.clone(), project_id: None, version_id: None, icon_url: None }),
     };
     let instance = instance::create(paths, config)?;
     match populate(http, paths, &instance, &index, mrpack, progress).await {
@@ -189,6 +189,7 @@ pub async fn install_from_modrinth(
     if let Some(info) = instance.config.modpack.as_mut() {
         info.project_id = Some(project.id);
         info.version_id = Some(version.id);
+        info.icon_url = project.icon_url;
     }
     instance.save()?;
     Ok(instance)

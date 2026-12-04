@@ -60,7 +60,7 @@ on_instance_settings :: proc(e: json.Object) {
 		return
 	}
 	if f.saving {
-		replace(&app.status, "Settings saved. They apply the next time you play.")
+		set_status("Settings saved. They apply the next time you play.")
 		send(struct {op: string} {"list_instances"})
 	}
 	f.saving = false
@@ -120,10 +120,10 @@ stepper :: proc(key, value: string, index: int, count: int, r: Rect, allow_none 
 	lowest := -1 if allow_none else 0
 	result := index
 	// Lists are newest first, so ">" goes to older entries.
-	if button(g, fonts, t, ">", {r.x + r.w - 44 * s, r.y + 4 * s, 40 * s, r.h - 8 * s}, .Ghost, concat({key, ":older"})) {
+	if icon_button(.Chevron_Right, {r.x + r.w - 44 * s, r.y + 4 * s, 40 * s, r.h - 8 * s}, concat({key, ":older"}), framed = false) {
 		result = min(index + 1, count - 1)
 	}
-	if button(g, fonts, t, "<", {r.x + r.w - 88 * s, r.y + 4 * s, 40 * s, r.h - 8 * s}, .Ghost, concat({key, ":newer"})) {
+	if icon_button(.Back, {r.x + r.w - 88 * s, r.y + 4 * s, 40 * s, r.h - 8 * s}, concat({key, ":newer"}), framed = false) {
 		result = max(index - 1, lowest)
 	}
 	return result

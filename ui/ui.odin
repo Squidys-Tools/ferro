@@ -38,6 +38,7 @@ UI :: struct {
 	modal:          bool, // a dialog is open: only widgets drawn inside it (`in_modal`) react
 	in_modal:       bool,
 	escape:         bool,
+	double:         bool, // the press being released is the second of a double-click
 }
 
 NO_CLIP_RECT :: Rect{-1e9, -1e9, 2e9, 2e9}
@@ -82,7 +83,10 @@ interact :: proc(wid: u64, r: Rect) -> (clicked, hovered, pressed: bool) {
 }
 
 ui_end_frame :: proc() {
-	if ui.mouse_released {ui.active = 0}
+	if ui.mouse_released {
+		ui.active = 0
+		ui.double = false
+	}
 	if ui.mouse_pressed && ui.focus != 0 && ui.active == 0 {ui.focus = 0}
 	ui.mouse_pressed, ui.mouse_released = false, false
 	ui.wheel = 0
@@ -157,6 +161,10 @@ mountains :: proc(g: ^Gfx, r: Rect, color: Color, seed, frequency: f32) {
 	push_quad(g, Quad{rect = {r.x, r.y, r.w, r.h}, uv = {seed, frequency, 0, 0}, color = color, params = {0, 0, 5, 0}})
 }
 
+gradient :: proc(g: ^Gfx, r: Rect, top, bottom: Color, radius: f32) {
+	push_quad(g, Quad{rect = {r.x, r.y, r.w, r.h}, color = top, bcolor = bottom, params = {radius, 0, 8, 0}})
+}
+
 seed_of :: proc(label: string) -> f32 {
 	return f32(id(label) % 997) / 37
 }
@@ -196,6 +204,8 @@ draw_slot :: proc(g: ^Gfx, slot: Slot, r: Rect, seed: f32 = 0) {
 		far.a, near.a = st.fill.a * strength * 0.55, st.fill.a * strength
 		mountains(g, {r.x, r.y + r.h * 0.42, r.w, r.h * 0.58}, far, 3.7 + seed, 1.6)
 		mountains(g, {r.x, r.y + r.h * 0.58, r.w, r.h * 0.42}, near, 11.2 + seed, 2.4)
+	case .Gradient:
+		gradient(g, r, st.fill, st.border, st.radius * s)
 	}
 	if st.image != "" {
 		draw_image(g, st.image, r, st.radius * s, st.image_opacity if st.image_opacity > 0 else 1)
@@ -211,7 +221,7 @@ Button_Style :: enum {
 	Ghost,
 }
 
-button :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, label: string, r: Rect, kind := Button_Style.Secondary, key := "") -> bool {
+button :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, label: string, r: Rect, kind := Button_Style.Secondary, key := "", icon: Maybe(Icon) = nil) -> bool {
 	clicked, hovered, pressed := interact(id(concat({"button:", label, key})), r)
 	slot: Slot
 	switch kind {
@@ -223,10 +233,53 @@ button :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, label: string, r: Rect, kind :
 		slot = .Button_Ghost_Hover if hovered || pressed else .Content
 	}
 	if kind != .Ghost || hovered || pressed {draw_slot(g, slot, r, seed_of(label))}
-	tw := text_width(&fonts.body, label)
 	color := slot_text(slot) if kind != .Ghost || hovered else t.colors.text
-	draw_text(g, &fonts.body, label, r.x + (r.w - tw) / 2, r.y + (r.h - fonts.body.height) / 2, color)
+	tw := text_width(&fonts.body, label)
+	icon_w: f32 = 0
+	if ic, has := icon.?; has {
+		icon_w = 16 * ui.scale + (8 * ui.scale if label != "" else 0)
+		glyph(g, ic, r.x + (r.w - tw - icon_w) / 2 + 8 * ui.scale, r.y + r.h / 2, color)
+	}
+	draw_text(g, &fonts.body, label, r.x + (r.w - tw - icon_w) / 2 + icon_w, r.y + (r.h - fonts.body.height) / 2, color)
 	return clicked
+}
+
+// A square button showing only an icon (ghost until hovered unless `framed`).
+icon_button :: proc(icon: Icon, r: Rect, key: string, framed := true) -> bool {
+	g := &app.gfx
+	clicked, hovered, pressed := interact(id(concat({"icon:", key})), r)
+	slot: Slot = .Button_Hover if hovered || pressed else .Button
+	if !framed {slot = .Button_Ghost_Hover}
+	if framed || hovered || pressed {draw_slot(g, slot, r)}
+	glyph(g, icon, r.x + r.w / 2, r.y + r.h / 2, slot_text(slot) if framed || hovered else app.theme.colors.text_muted)
+	return clicked
+}
+
+// Muted text that lights up on hover, e.g. "Back to Home"; returns true when clicked.
+link :: proc(label: string, x, y: f32, icon: Maybe(Icon) = nil) -> bool {
+	g, fonts, s := &app.gfx, &app.fonts, ui.scale
+	icon_w: f32 = 0
+	if _, has := icon.?; has {icon_w = 20 * s}
+	w := text_width(&fonts.body, label) + icon_w
+	clicked, hovered, _ := interact(id(concat({"link:", label})), {x - 4 * s, y - 4 * s, w + 8 * s, fonts.body.height + 8 * s})
+	color := app.theme.colors.text if hovered else app.theme.colors.text_muted
+	if ic, has := icon.?; has {glyph(g, ic, x + 7 * s, y + fonts.body.height / 2, color)}
+	draw_text(g, &fonts.body, label, x + icon_w, y, color)
+	return clicked
+}
+
+// On/off switch drawn with the slider slots; returns the new state.
+toggle :: proc(key: string, on: bool, r: Rect) -> bool {
+	g, s := &app.gfx, ui.scale
+	track := Rect{r.x + r.w - 40 * s, r.y + (r.h - 22 * s) / 2, 40 * s, 22 * s}
+	clicked, hovered, _ := interact(id(concat({"toggle:", key})), track)
+	result := !on if clicked else on
+	st := style(.Slider_Fill if result else .Slider)
+	fill(g, track, st.fill, 11 * s)
+	knob := (16 if hovered else 14) * s
+	kx := track.x + track.w - 4 * s - knob if result else track.x + 4 * s
+	draw_slot(g, .Slider_Knob, {kx, track.y + (track.h - knob) / 2, knob, knob})
+	return result
 }
 
 // Single-line text input. Returns true when Enter is pressed while focused.

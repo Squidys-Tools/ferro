@@ -199,6 +199,23 @@ impl Core {
         .await
     }
 
+    pub async fn remove_account(&self, uuid: &str) -> Result<()> {
+        self.update_accounts(|s| s.remove(uuid)).await
+    }
+
+    /// Records a session: `seconds` = None when the game starts, Some(played) when it exits.
+    pub fn record_play(&self, instance: &str, seconds: Option<u64>) -> Result<()> {
+        let instance = self.instance(instance)?;
+        instance.update_stats(|s| match seconds {
+            None => {
+                s.last_played = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                s.sessions += 1;
+            }
+            Some(played) => s.play_seconds += played,
+        })?;
+        Ok(())
+    }
+
     pub async fn launch(&self, instance: &str, account: Option<&str>, verify: Verify, progress: &ProgressFn) -> Result<Launched> {
         let instance = instance::find(&self.paths, instance)?;
         let client_id = self.msa_client_id();

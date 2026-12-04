@@ -19,7 +19,7 @@ use crate::gc::CleanReport;
 use crate::instance::InstanceConfig;
 use crate::settings::InstanceChanges;
 use crate::download::{ProgressFn, Verify};
-use crate::instance::{Instance, LoaderKind};
+use crate::instance::{Instance, LoaderKind, PlayStats};
 use crate::launch::Timings;
 use crate::meta::LoaderVersion;
 use crate::modrinth::SearchHit;
@@ -50,6 +50,9 @@ pub enum Command {
         name: String,
     },
     SetDefaultAccount {
+        account: String,
+    },
+    RemoveAccount {
         account: String,
     },
     Launch {
@@ -192,12 +195,17 @@ pub struct InstanceSummary {
     pub loader_version: Option<String>,
     pub dir: PathBuf,
     pub modpack: Option<String>,
+    pub icon_url: Option<String>,
+    #[serde(flatten)]
+    pub stats: PlayStats,
 }
 
 impl From<&Instance> for InstanceSummary {
     fn from(i: &Instance) -> Self {
         let lv = i.config.loader.kind_and_version();
         Self {
+            icon_url: i.config.modpack.as_ref().and_then(|m| m.icon_url.clone()),
+            stats: i.stats(),
             id: i.id.clone(),
             name: i.config.name.clone(),
             minecraft: i.config.minecraft.clone(),
@@ -241,7 +249,7 @@ pub enum Event {
     Launched { request: u64, pid: u32, timings: Timings },
     GameExited { request: u64, code: Option<i32> },
     /// `themes_dir` is where user theme files live (created if missing).
-    Config { request: u64, theme: Option<String>, on_launch: OnLaunch, animation_ms: u32, themes_dir: PathBuf },
+    Config { request: u64, theme: Option<String>, on_launch: OnLaunch, animation_ms: u32, themes_dir: PathBuf, root: PathBuf },
     /// `rgba` is base64 of `width` x `height` RGBA8 pixels.
     Image { request: u64, path: PathBuf, width: u32, height: u32, rgba: String },
     SearchResults { request: u64, hits: Vec<SearchHit>, offset: u32, total_hits: u32 },
@@ -376,14 +384,22 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
             core.set_default_account(&account).await?;
             sink.emit(Event::Ok { request });
         }
+        Command::RemoveAccount { account } => {
+            core.remove_account(&account).await?;
+            sink.emit(Event::Ok { request });
+        }
         Command::Launch { instance, account, verify } => {
             let progress = throttled_progress(sink.clone(), request);
             let verify = if verify { Verify::Hash } else { Verify::Size };
             let mut launched = core.launch(&instance, account.as_deref(), verify, &progress).await?;
+            // Stats are a nicety: failing to write them never fails the launch.
+            let _ = core.record_play(&instance, None);
             sink.emit(Event::Launched { request, pid: launched.child.id(), timings: launched.timings });
-            let sink = sink.clone();
+            let (sink, core) = (sink.clone(), core.clone());
             tokio::task::spawn_blocking(move || {
+                let started = Instant::now();
                 let code = launched.child.wait().ok().and_then(|s| s.code());
+                let _ = core.record_play(&instance, Some(started.elapsed().as_secs()));
                 sink.emit(Event::GameExited { request, code });
             });
         }
@@ -519,7 +535,8 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
 fn emit_config(sink: &Sink, core: &Core, request: u64, config: crate::core::Config) {
     let themes_dir = core.paths.root.join("themes");
     let _ = std::fs::create_dir_all(&themes_dir);
-    sink.emit(Event::Config { request, theme: config.theme, on_launch: config.on_launch, animation_ms: config.animation_ms, themes_dir });
+    let root = std::path::absolute(&core.paths.root).unwrap_or_else(|_| core.paths.root.clone());
+    sink.emit(Event::Config { request, theme: config.theme, on_launch: config.on_launch, animation_ms: config.animation_ms, themes_dir, root });
 }
 
 fn emit_content(sink: &Sink, request: u64, instance: String, manifest: &ContentManifest) {

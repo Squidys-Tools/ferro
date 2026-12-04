@@ -10,7 +10,9 @@ import "core:strings"
 import win "core:sys/windows"
 
 Instance :: struct {
-	id, name, minecraft, loader, loader_version, dir, modpack: string,
+	id, name, minecraft, loader, loader_version, dir, modpack, icon_url: string,
+	last_played, play_seconds:                                           i64, // unix seconds; seconds
+	sessions:                                                            int,
 }
 
 Account :: struct {
@@ -40,8 +42,9 @@ Operation :: struct {
 }
 
 Launch :: struct {
-	request: u64,
-	stage:   string,
+	request:  u64,
+	instance: string, // id of the instance being launched or last launched
+	stage:    string,
 	done:    u64,
 	total:   u64,
 	running: bool,
@@ -55,6 +58,7 @@ Dialog_Kind :: enum {
 	None,
 	Versions, // pick a version of `project_id` to install
 	Delete, // confirm deleting `instance`
+	New_Instance,
 }
 
 Dialog :: struct {
@@ -176,6 +180,7 @@ handle_event :: proc(e: json.Object) {
 	request := u64(jnum(e, "request"))
 	switch jstr(e, "type") {
 	case "instances":
+		first_load := len(app.instances) == 0 && app.pending_select == ""
 		previous := app.instances[app.selected].id if app.selected < len(app.instances) else ""
 		target := strings.clone(app.pending_select if app.pending_select != "" else previous, context.temp_allocator)
 		replace(&app.pending_select, "")
@@ -191,22 +196,28 @@ handle_event :: proc(e: json.Object) {
 				loader_version = strings.clone(jstr(o, "loader_version"), a),
 				dir = strings.clone(jstr(o, "dir"), a),
 				modpack = strings.clone(jstr(o, "modpack"), a),
+				icon_url = strings.clone(jstr(o, "icon_url"), a),
+				last_played = i64(jnum(o, "last_played")),
+				play_seconds = i64(jnum(o, "play_seconds")),
+				sessions = int(jnum(o, "sessions")),
 			})
 		}
 		app.selected = 0
 		for inst, i in app.instances {
 			if inst.id == target {app.selected = i}
 		}
+		// At startup, Home shows the instance played most recently.
+		if first_load && len(app.instances) > 0 {app.selected = recent_instances()[0]}
 	case "instance_created":
 		o := e["instance"].(json.Object) or_else nil
-		app.page = .Instance
 		app.tab = .Overview
+		navigate(.Instance)
 		replace(&app.pending_select, jstr(o, "id"))
 		strings.builder_reset(&app.new_name.text)
 		send(struct {op: string} {"list_instances"})
 		if request == app.op.request {
 			app.op.request = 0
-			replace(&app.status, concat({"Created ", jstr(o, "name")}))
+			set_status(concat({"Created ", jstr(o, "name")}))
 		}
 	case "content":
 		if request == app.op.request {
@@ -302,10 +313,12 @@ handle_event :: proc(e: json.Object) {
 	case "instance_deleted":
 		if request == app.op.request {app.op.request = 0}
 		freed := e["freed"].(json.Object) or_else nil
-		replace(&app.status, concat({"Deleted instance, freed ", format_bytes(u64(jnum(freed, "bytes")))}))
+		set_status(concat({"Deleted instance, freed ", format_bytes(u64(jnum(freed, "bytes")))}))
 		replace(&app.content_for, "")
 		app.selected = 0
 		app.tab = .Overview
+		if app.page == .Instance {go_back()}
+		if app.page == .Instance {app.page = .Instances}
 		send(struct {op: string} {"list_instances"})
 	case "cleaned":
 		if request == app.op.request {app.op.request = 0}
@@ -316,6 +329,7 @@ handle_event :: proc(e: json.Object) {
 			if id == jstr(e, "on_launch") {app.on_launch = mode}
 		}
 		set_themes_dir(jstr(e, "themes_dir"))
+		replace(&app.root_dir, jstr(e, "root"))
 		app.animation_ms = int(jnum(e, "animation_ms"))
 		// The saved theme only applies at startup; later config events come from our own changes.
 		if theme := jstr(e, "theme"); theme != "" && !app.config_loaded && theme != app.theme_file {
@@ -337,7 +351,7 @@ handle_event :: proc(e: json.Object) {
 	case "ok":
 		if request == app.op.request {
 			app.op.request = 0
-			replace(&app.status, "Modpack exported")
+			set_status("Modpack exported")
 		} else {
 			send(struct {op: string} {"list_accounts"})
 		}
@@ -364,10 +378,11 @@ handle_event :: proc(e: json.Object) {
 		}
 	case "launched":
 		t := e["timings"].(json.Object) or_else nil
-		path := "fast path" if jbool(t, "fast_path") else "full prepare"
-		replace(&app.status, fmt.tprintf("Running  ·  pid %d  ·  %s %d ms + spawn %d ms", u64(jnum(e, "pid")), path, u64(jnum(t, "prepare_ms")), u64(jnum(t, "spawn_ms"))))
+		inst, _ := instance_by_id(app.launch.instance)
+		set_status(fmt.tprintf("%s is running  ·  ready in %d ms", inst.name, u64(jnum(t, "prepare_ms")) + u64(jnum(t, "spawn_ms"))))
 		app.launch.request = 0
 		app.launch.running = true
+		send(struct {op: string} {"list_instances"})
 		switch app.on_launch {
 		case .Keep_Open:
 		case .Hide:
@@ -377,8 +392,13 @@ handle_event :: proc(e: json.Object) {
 		}
 	case "game_exited":
 		code := e["code"]
-		replace(&app.status, fmt.tprintf("Game exited (code %v)", jnum(e, "code") if code != nil else -1))
+		if code != nil && jnum(e, "code") != 0 {
+			replace(&app.error, fmt.tprintf("The game exited with code %d. Its log is in the instance's logs folder.", int(jnum(e, "code"))))
+		} else {
+			set_status("Game closed")
+		}
 		app.launch.running = false
+		send(struct {op: string} {"list_instances"})
 		leave_game_mode()
 	case "error":
 		replace(&app.error, jstr(e, "message"))

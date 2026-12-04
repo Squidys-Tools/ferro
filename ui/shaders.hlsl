@@ -7,6 +7,7 @@
 //   5 mountains: ink-wash ridge line fading into mist
 //   7 theme background image (cover-fit uv computed on the CPU), rounded corners
 //   6 image from the icon atlas, with rounded corners; params.w is the colour saturation (0 = greyscale)
+//   8 vertical gradient from color (top) to bcolor (bottom), rounded corners
 // Procedural modes take a seed in uv.x so every stroke looks different but stays stable between frames.
 
 cbuffer Globals : register(b0) {
@@ -182,6 +183,13 @@ float4 image(VSOut i) {
     return float4(lerp(grey.xxx, c.rgb, i.params.w), c.a * mask * i.color.a);
 }
 
+float4 gradient(VSOut i) {
+    float r = min(i.params.x, min(i.size.x, i.size.y) * 0.5);
+    float mask = saturate(0.5 - rounded_box(i.local, i.size * 0.5, r));
+    float4 c = lerp(i.color, i.bcolor, saturate(i.local.y / i.size.y + 0.5));
+    return float4(c.rgb, c.a * mask);
+}
+
 float4 ps_main(VSOut i) : SV_Target {
     clip(float4(i.pos.xy - i.clip.xy, i.clip.zw - i.pos.xy));
     int mode = (int)round(i.params.z);
@@ -193,6 +201,7 @@ float4 ps_main(VSOut i) : SV_Target {
     case 5:  return mountains(i);
     case 6:  return image(i);
     case 7:  return photo(i);
+    case 8:  return gradient(i);
     default: return shape(i);
     }
 }
