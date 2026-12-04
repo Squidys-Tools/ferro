@@ -29,20 +29,22 @@ SIZES = (16, 24, 32, 48, 64, 128, 256, 512)
 ICO_SIZES = (16, 24, 32, 48, 64, 256)
 HAND_TUNED = (16, 24, 32)
 
-# (slug, display name, set). "refined" = the first round, reworked; "new" = the second, less literal set.
+# (slug, display name, set). "shortlist" = the three worth talking about; "experiments" = the rest of the
+# HUMAN.md round, kept to show the in-between; "refined" = the first round, reworked.
 SETS = {
-    "new": "New set: less literal, more specific",
+    "shortlist": "Shortlist: the three worth talking about",
+    "experiments": "Experiments: kept to show the in-between",
     "refined": "Refined first round",
 }
 CONCEPT_SETS = [
-    ("ferrofluid", "Ferrofluid", "new"),
-    ("lucky-iron", "Lucky Iron", "new"),
-    ("fe-26", "Fe 26", "new"),
-    ("doorway", "Doorway", "new"),
+    ("lucky-iron", "Lucky Iron", "shortlist"),
+    ("ferrofluid", "Ferrofluid", "shortlist"),
+    ("misprint", "Misprint", "shortlist"),
+    ("into-the-sun", "Into the Sun", "experiments"),
+    ("pressed", "Pressed", "experiments"),
+    ("folded", "Folded", "experiments"),
     ("velocity-f", "Velocity F", "refined"),
     ("spark-core", "Spark Core", "refined"),
-    ("ingot-prime", "Ingot Prime", "refined"),
-    ("anvil-forge", "Anvil Forge", "refined"),
     ("strata", "Strata", "refined"),
     ("crucible", "Crucible", "refined"),
 ]

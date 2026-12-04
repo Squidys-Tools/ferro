@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" shape-rendering="crispEdges">
+  <title>Ferro - Into the Sun (24 px)</title>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#141a2b"/>
+      <stop offset=".7" stop-color="#3b2d4a"/>
+      <stop offset="1" stop-color="#6b4256"/>
+    </linearGradient>
+    <radialGradient id="bloom" cx=".67" cy=".68" r=".6">
+      <stop offset="0" stop-color="#ffd08a" stop-opacity=".9"/>
+      <stop offset=".4" stop-color="#ff8a4a" stop-opacity=".35"/>
+      <stop offset="1" stop-color="#ff6a3a" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="c"><rect width="24" height="24" rx="5"/></clipPath>
+  </defs>
+  <rect width="24" height="24" rx="5" fill="url(#sky)" shape-rendering="geometricPrecision"/>
+  <rect width="24" height="24" rx="5" fill="url(#bloom)" shape-rendering="geometricPrecision"/>
+  <g clip-path="url(#c)">
+  <path d="M15 14h1v1h-1zM14 15h3v1h-3zM14 16h5v1h-5zM14 17h3v1h-3z" fill="#fffaf0"/>
+  <path d="M15 13h1v1h-1zM14 14h1v1h-1zM16 14h1v1h-1zM13 15h1v1h-1zM17 15h1v1h-1zM13 17h1v1h-1zM17 17h1v1h-1z" fill="#ffd08a"/>
+  <path d="M8 16h6v1h-6zM19 16h4v1h-4z" fill="#8eacff"/>
+  <path d="M1 16h7v1h-7zM23 16h1v1h-1z" fill="#5580ff" fill-opacity=".6"/>
+  <path d="M7 8h1v1h-1zM9 8h1v1h-1zM6 9h1v1h-1zM10 9h1v1h-1zM7 10h1v1h-1zM9 10h1v1h-1z" fill="#5580ff" fill-opacity=".45"/>
+  <path d="M3 4h1v1h-1zM2 5h3v1h-3zM3 6h1v1h-1zM8 8h1v1h-1zM7 9h1v1h-1zM9 9h1v1h-1zM8 10h1v1h-1zM11 12h1v1h-1z" fill="#8eacff" fill-opacity=".8"/>
+  <path d="M0 18h5v1h-5zM21 18h3v1h-3zM0 19h8v1h-8zM13 19h11v1h-11zM0 20h9v1h-9zM11 20h13v1h-13zM0 21h24v1h-24zM0 22h24v1h-24zM0 23h24v1h-24z" fill="#0b0e15"/>
+  <path d="M13 18h8v1h-8zM11 19h2v1h-2zM9 20h2v1h-2z" fill="#ffb070"/>
+  </g>
+</svg>

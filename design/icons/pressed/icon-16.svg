@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" shape-rendering="crispEdges">
+  <title>Ferro - Pressed (16 px)</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1e2535"/>
+      <stop offset="1" stop-color="#0d1016"/>
+    </linearGradient>
+    <clipPath id="c"><rect width="16" height="16" rx="3"/></clipPath>
+  </defs>
+  <rect width="16" height="16" rx="3" fill="url(#tile)" shape-rendering="geometricPrecision"/>
+  <g clip-path="url(#c)">
+  <path d="M10 3h3v1h-3zM9 4h1v1h-1zM12 4h1v1h-1zM9 5h1v1h-1zM12 5h1v1h-1z" fill="#6c7891"/>
+  <path d="M8 6h6v1h-6z" fill="#f2f5fa"/>
+  <path d="M6 7h6v1h-6zM13 7h1v1h-1zM5 8h9v1h-9z" fill="#c3ccd9"/>
+  <path d="M4 9h11v1h-11z" fill="#7d899f"/>
+  <path d="M4 10h11v1h-11z" fill="#7d9dff"/>
+  <path d="M12 7h1v1h-1z" fill="#5580ff"/>
+  <path d="M0 11h1v1h-1zM2 11h1v1h-1zM4 11h12v1h-12zM2 12h2v1h-2zM0 13h2v1h-2zM4 13h12v1h-12zM2 14h2v1h-2zM0 15h2v1h-2zM4 15h12v1h-12z" fill="#e3e9f3"/>
+  <path d="M0 12h2v1h-2zM4 12h12v1h-12zM2 13h2v1h-2zM0 14h2v1h-2zM4 14h12v1h-12zM2 15h2v1h-2z" fill="#5580ff"/>
+  <path d="M2 4h1v1h-1zM3 5h1v1h-1zM2 6h1v1h-1zM3 7h1v1h-1z" fill="#c9d7ff" fill-opacity=".5"/>
+  </g>
+</svg>

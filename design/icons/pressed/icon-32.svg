@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Ferro - Pressed (32 px)</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1e2535"/>
+      <stop offset="1" stop-color="#0d1016"/>
+    </linearGradient>
+    <clipPath id="c"><rect width="32" height="32" rx="7"/></clipPath>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f2f5fa"/>
+      <stop offset=".6" stop-color="#b3bdcc"/>
+      <stop offset="1" stop-color="#7d899f"/>
+    </linearGradient>
+  </defs>
+  <rect width="32" height="32" rx="7" fill="url(#tile)" shape-rendering="geometricPrecision"/>
+  <rect x=".5" y=".5" width="31" height="31" rx="6.5" fill="none" stroke="#3a4560" stroke-opacity=".7"/>
+  <g clip-path="url(#c)">
+    <path d="M0 22.5c1.5-1.5 2.5 1 4-.5s2.5 1 4-.5 2.5 1 4 0H32V32H0z" fill="#e3e9f3"/>
+    <g fill="none" stroke="#5580ff" stroke-width="2">
+      <path d="M0 25.5c2-2 3 1.5 5 0s3 1.5 5 0l2 .5H32"/>
+      <path d="M0 29.5c2-2 3 1.5 5 0s3 1.5 5 0l2 .5H32"/>
+    </g>
+  </g>
+  <path d="M17 13.5c.3-4 2.3-6 5.5-6h2.5c1.7 0 2.5 1 2.5 2.5V14" fill="none" stroke="#6c7891" stroke-width="2.4" stroke-linecap="round"/>
+  <path d="M11 21c2.5-4.5 7-7 13-7.2h4.6c.8 0 1.4.6 1.4 1.4V21z" fill="url(#body)"/>
+  <path d="M14 18.5c2.6-2.4 6-3.6 10-3.7h4" fill="none" stroke="#ffffff" stroke-opacity=".8" stroke-linecap="round"/>
+  <path d="M10.5 21H30v1.6H11.2c-.5 0-.9-.8-.7-1.6z" fill="#7d9dff"/>
+  <circle cx="26.5" cy="17.6" r="1.7" fill="#2b3345"/>
+  <circle cx="26.5" cy="17.6" r=".8" fill="#5580ff"/>
+  <g fill="none" stroke="#c9d7ff" stroke-linecap="round">
+    <path d="M5 18c-1.2-1.2 1-2-.2-3.5s.8-2.3-.2-3.5" stroke-opacity=".6"/>
+    <path d="M8 17c-1-1 .8-1.6-.2-2.8s.6-1.8-.2-2.8" stroke-opacity=".4"/>
+  </g>
+</svg>

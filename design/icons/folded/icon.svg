@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Ferro - Folded</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1c2332"/>
+      <stop offset="1" stop-color="#0c0f15"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4a5675"/>
+      <stop offset=".45" stop-color="#252d3f"/>
+      <stop offset="1" stop-color="#141821"/>
+    </linearGradient>
+    <linearGradient id="face" gradientUnits="userSpaceOnUse" x1="66" y1="0" x2="196" y2="0">
+      <stop offset="0" stop-color="#f4f6fa"/>
+      <stop offset="1" stop-color="#b3bdcd"/>
+    </linearGradient>
+    <linearGradient id="blued" gradientUnits="userSpaceOnUse" x1="0" y1="52" x2="0" y2="204">
+      <stop offset="0" stop-color="#9bb4ff"/>
+      <stop offset=".45" stop-color="#5580ff"/>
+      <stop offset="1" stop-color="#2f4fc0"/>
+    </linearGradient>
+    <linearGradient id="under" gradientUnits="userSpaceOnUse" x1="106" y1="0" x2="172" y2="0">
+      <stop offset="0" stop-color="#3a5fd6"/>
+      <stop offset="1" stop-color="#5f87ff"/>
+    </linearGradient>
+    <linearGradient id="tuck" gradientUnits="userSpaceOnUse" x1="106" y1="0" x2="128" y2="0">
+      <stop offset="0" stop-color="#05070b" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#05070b" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#tile)"/>
+  <rect x="13" y="13" width="230" height="230" rx="51" fill="none" stroke="url(#rim)" stroke-width="2"/>
+  <g fill="#030407" fill-opacity=".5" transform="translate(4 9)">
+    <path d="M66 52L196 52L182 92L106 92z"/><path d="M66 52L106 92L106 204L66 204z"/><path d="M106 122L172 122L159 160L106 160z"/>
+  </g>
+  <path d="M106 122L172 122L159 160L106 160z" fill="url(#under)"/>
+  <path d="M106 122h22v38h-22z" fill="url(#tuck)"/>
+  <path d="M106 123.5H171" stroke="#a9bfff" stroke-opacity=".6" stroke-width="3"/>
+  <path d="M66 52L196 52L182 92L106 92z" fill="url(#face)"/>
+  <path d="M66 52h7l33 33v7z" fill="#05070b" fill-opacity=".22"/>
+  <path d="M70 53.5H195" stroke="#ffffff" stroke-opacity=".9" stroke-width="3"/>
+  <path d="M66 52L106 92L106 204L66 204z" fill="url(#blued)"/>
+  <path d="M67.5 54.5l37 37" stroke="#e4ecff" stroke-opacity=".85" stroke-width="3" stroke-linecap="round"/>
+  <path d="M66 196h40v8H66z" fill="#1d3590" fill-opacity=".55"/>
+  <path d="M66 195.5h40" stroke="#c9d7ff" stroke-opacity=".7" stroke-width="2"/>
+</svg>

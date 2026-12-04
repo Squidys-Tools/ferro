@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" shape-rendering="crispEdges">
+  <title>Ferro - Folded (24 px)</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1e2535"/>
+      <stop offset="1" stop-color="#0d1016"/>
+    </linearGradient>
+  </defs>
+  <rect width="24" height="24" rx="5" fill="url(#tile)" shape-rendering="geometricPrecision"/>
+  <path d="M6 3h15v1h-15zM7 4h14v1h-14zM8 5h12v1h-12zM9 6h11v1h-11zM10 7h10v1h-10z" fill="#e6ebf3"/>
+  <path d="M5 4h1v1h-1zM5 5h2v1h-2zM5 6h3v1h-3zM5 7h4v1h-4zM5 8h5v1h-5zM5 9h5v1h-5zM5 10h5v1h-5zM5 11h5v1h-5zM5 12h5v1h-5zM5 13h5v1h-5zM5 14h5v1h-5zM5 15h5v1h-5zM5 16h5v1h-5zM5 17h5v1h-5zM5 18h5v1h-5zM5 19h5v1h-5zM5 20h5v1h-5z" fill="#5f87ff"/>
+  <path d="M11 11h7v1h-7zM11 12h7v1h-7zM11 13h6v1h-6zM11 14h6v1h-6z" fill="#3d62da"/>
+  <path d="M10 11h1v1h-1zM10 12h1v1h-1zM10 13h1v1h-1zM10 14h1v1h-1z" fill="#2c49b4"/>
+  <path d="M5 3h1v1h-1zM6 4h1v1h-1zM7 5h1v1h-1zM8 6h1v1h-1zM9 7h1v1h-1z" fill="#dbe5ff"/>
+  <path d="M21 4h1v1h-1zM20 5h2v1h-2zM20 6h1v1h-1zM20 7h1v1h-1zM10 8h11v1h-11zM10 9h1v1h-1zM10 10h1v1h-1zM18 12h1v1h-1zM17 13h2v1h-2zM17 14h1v1h-1zM10 15h8v1h-8zM10 16h1v1h-1zM10 17h1v1h-1zM10 18h1v1h-1zM10 19h1v1h-1zM10 20h1v1h-1zM6 21h5v1h-5z" fill="#030407" fill-opacity=".45"/>
+</svg>

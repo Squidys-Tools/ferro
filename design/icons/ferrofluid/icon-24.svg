@@ -3,17 +3,14 @@
   <defs>
     <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#86a3ff"/>
-      <stop offset="1" stop-color="#3355c4"/>
+      <stop offset=".6" stop-color="#4f77f2"/>
+      <stop offset="1" stop-color="#2c49b4"/>
     </linearGradient>
   </defs>
   <rect width="24" height="24" rx="5" fill="url(#tile)"/>
-  <path d="M12 2.5L14.2 14H9.8z" fill="#07090e"/>
-  <path d="M5.5 5.5L11 14l-3 2z" fill="#07090e"/>
-  <path d="M18.5 5.5L13 14l3 2z" fill="#07090e"/>
-  <path d="M2.5 11L8 15.5l-2 2z" fill="#07090e"/>
-  <path d="M21.5 11L16 15.5l2 2z" fill="#07090e"/>
-  <ellipse cx="12" cy="15.5" rx="6" ry="3" fill="#07090e"/>
-  <ellipse cx="12" cy="18" rx="9.5" ry="2.5" fill="#07090e"/>
-  <path d="M11.5 6v7" stroke="#dbe5ff" stroke-opacity=".8"/>
-  <path d="M4.5 18.5c2 1 4.5 1.5 7.5 1.5s5.5-.5 7.5-1.5" fill="none" stroke="#a9bfff" stroke-opacity=".6"/>
+  <path d="M7.2 16A4.8 4.8 0 0 1 7.76 13.75Q8.32 11.83 8.68 7.79Q8.71 11.4 9.32 12.02A4.8 4.8 0 0 1 10.36 11.49Q12.16 9.09 15.45 2.04Q12.74 9.03 12.67 11.25A4.8 4.8 0 0 1 14.18 11.72Q16.25 10.68 20.88 6.1Q16.66 11.03 15.83 13.11A4.8 4.8 0 0 1 16.39 14.05Q17.54 14.2 20.54 12.67Q17.64 14.69 16.8 16A4.8 4.8 0 0 1 16.8 16Z" fill="#07090e"/>
+  <ellipse cx="12.0" cy="17.3" rx="9.5" ry="2" fill="#07090e"/>
+  <path d="M4.0 17.7c4.75 1.4 11.25 1.4 16.0 0" fill="none" stroke="#a9bfff" stroke-opacity=".6"/>
+  <path d="M12.63 7.36Q12.75 7.95 14.66 3.88" fill="none" stroke="#dbe5ff" stroke-opacity=".85" stroke-linecap="round"/>
+  <path d="M17.48 9.08Q17.01 10.05 19.72 7.35" fill="none" stroke="#dbe5ff" stroke-opacity=".4" stroke-linecap="round"/>
 </svg>

@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Ferro - Pressed</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1c2332"/>
+      <stop offset="1" stop-color="#0c0f15"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4a5675"/>
+      <stop offset=".45" stop-color="#252d3f"/>
+      <stop offset="1" stop-color="#141821"/>
+    </linearGradient>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#eef2f8"/>
+      <stop offset=".55" stop-color="#aab5c6"/>
+      <stop offset="1" stop-color="#6c798f"/>
+    </linearGradient>
+    <linearGradient id="sole" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#dfe8ff"/>
+      <stop offset=".5" stop-color="#7d9dff"/>
+      <stop offset="1" stop-color="#4a72f2"/>
+    </linearGradient>
+    <linearGradient id="fab" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#eef2f8"/>
+      <stop offset="1" stop-color="#c3cddc"/>
+    </linearGradient>
+    <clipPath id="clip"><rect x="12" y="12" width="232" height="232" rx="52"/></clipPath>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#tile)"/>
+  <rect x="13" y="13" width="230" height="230" rx="51" fill="none" stroke="url(#rim)" stroke-width="2"/>
+  <g clip-path="url(#clip)">
+    <path d="M12 176c6-6 12 4 18-2s10 6 16 0 10 5 16-1 10 4 16 1l12-2H244v68H12z" fill="url(#fab)"/>
+    <path d="M12 176c6-6 12 4 18-2s10 6 16 0 10 5 16-1 10 4 16 1l12-2H244" fill="none" stroke="#ffffff" stroke-width="2"/>
+    <g fill="none" stroke="#5580ff" stroke-width="6" stroke-linecap="butt">
+      <path d="M12 190c8-8 14 6 22-2s12 7 20-1 12 6 20 0 10 3 18 3H244"/>
+      <path d="M12 206c8-6 14 7 22-1s12 6 20-2 12 7 20 1 10 2 18 2H244"/>
+      <path d="M12 222c8-7 14 6 22-2s12 7 20-1 12 6 20 0 10 3 18 3H244"/>
+    </g>
+  </g>
+  <g transform="translate(66 35) scale(.7)">
+  <path d="M112 128c2-34 18-52 46-52h34c14 0 22 8 22 22v30" fill="none" stroke="#04060a" stroke-opacity=".5" stroke-width="20" stroke-linecap="round" transform="translate(4 6)"/>
+  <path d="M112 128c2-34 18-52 46-52h34c14 0 22 8 22 22v30" fill="none" stroke="#56627a" stroke-width="20" stroke-linecap="round"/>
+  <path d="M120 120c3-24 16-36 38-36h34" fill="none" stroke="#97a4bb" stroke-width="4" stroke-linecap="round"/>
+  <path d="M34 186c22-38 62-62 116-64h66c8 0 14 6 14 14v42c0 4-4 8-8 8z" fill="#04060a" fill-opacity=".5" transform="translate(4 6)"/>
+  <path d="M34 186c22-38 62-62 116-64h66c8 0 14 6 14 14v42c0 4-4 8-8 8z" fill="url(#body)"/>
+  <path d="M52 168c24-26 56-38 98-40h64" fill="none" stroke="#ffffff" stroke-opacity=".75" stroke-width="3" stroke-linecap="round"/>
+  <path d="M30 186h196c4 0 6 2 6 6s-2 6-6 6H38c-6 0-10-6-8-12z" fill="url(#sole)"/>
+  <circle cx="188" cy="156" r="11" fill="#2b3345"/>
+  <circle cx="188" cy="156" r="5" fill="#5580ff"/>
+  <path d="M188 145v6" stroke="#dfe8ff" stroke-width="3" stroke-linecap="round"/>
+  </g>
+  <g fill="none" stroke="#c9d7ff" stroke-linecap="round" stroke-width="5">
+    <path d="M44 150c-10-10 8-18-2-30s6-20-2-30" stroke-opacity=".55"/>
+    <path d="M70 140c-8-8 6-14-2-24s4-16-2-24" stroke-opacity=".35"/>
+  </g>
+</svg>

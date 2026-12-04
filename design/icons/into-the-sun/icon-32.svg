@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Ferro - Into the Sun (32 px)</title>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#141a2b"/>
+      <stop offset=".7" stop-color="#3b2d4a"/>
+      <stop offset="1" stop-color="#6b4256"/>
+    </linearGradient>
+    <radialGradient id="bloom" cx=".66" cy=".64" r=".6">
+      <stop offset="0" stop-color="#ffd08a" stop-opacity=".9"/>
+      <stop offset=".4" stop-color="#ff8a4a" stop-opacity=".35"/>
+      <stop offset="1" stop-color="#ff6a3a" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="c"><rect width="32" height="32" rx="7"/></clipPath>
+  </defs>
+  <rect width="32" height="32" rx="7" fill="url(#sky)" shape-rendering="geometricPrecision"/>
+  <rect width="32" height="32" rx="7" fill="url(#bloom)" shape-rendering="geometricPrecision"/>
+  <g clip-path="url(#c)">
+    <path d="M21 20.5L21.5 8L22 20.5zM21 20L28 15.5L22 21zM20.5 20.5L12 17.5L21 21.5z" fill="#fff6e6" fill-opacity=".6"/>
+    <circle cx="21.2" cy="20.4" r="3.2" fill="#fffaf0"/>
+    <path d="M0 22.5c3-1 5-1.6 8-1.4s4.5 1.2 7 .8 4-1.6 6.5-1.6 4.5.8 10.5.2V32H0z" fill="#0b0e15"/>
+    <path d="M18.5 20.6c1.6-.3 3.2-.3 5 0" fill="none" stroke="#ffc27a" stroke-linecap="round"/>
+    <path d="M1 19.9H31v1H1z" fill="#8eacff" fill-opacity=".85"/>
+    <path d="M17 18.5l1.2.7v1.4l-1.2.7-1.2-.7v-1.4z" fill="#8eacff" fill-opacity=".8"/>
+    <path d="M12 13l2.6 1.5v3L12 19l-2.6-1.5v-3z" fill="#5580ff" fill-opacity=".3" stroke="#8eacff" stroke-opacity=".55" stroke-width=".8"/>
+    <path d="M6.5 8.5l1.4.8v1.6l-1.4.8-1.4-.8V9.3z" fill="#8eacff" fill-opacity=".6"/>
+  </g>
+  <rect x=".5" y=".5" width="31" height="31" rx="6.5" fill="none" stroke="#3a4560" stroke-opacity=".7"/>
+</svg>
