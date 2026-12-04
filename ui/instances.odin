@@ -15,10 +15,11 @@ Tab :: enum {
 	Resource_Packs,
 	Shaders,
 	Worlds,
+	Servers,
 	Settings,
 }
 
-TABS := [?]string{"Overview", "Logs", "Screenshots", "Mods", "Resource packs", "Shaders", "Worlds", "Settings"}
+TABS := [?]string{"Overview", "Logs", "Screenshots", "Mods", "Resource packs", "Shaders", "Worlds", "Servers", "Settings"}
 INSTANCE_FILTERS := [?]string{"All", "Modded", "Vanilla", "Modpacks"}
 LOADERS := [?]string{"Vanilla", "Fabric", "Quilt"}
 LOADER_IDS := [?]Maybe(string){nil, "fabric", "quilt"}
@@ -298,6 +299,7 @@ page_instance :: proc(r: Rect) {
 	case .Logs: tab_logs(body, inst)
 	case .Screenshots: tab_screenshots(body, inst)
 	case .Worlds: tab_worlds(body, inst)
+	case .Servers: tab_servers(body, inst)
 	case .Mods, .Resource_Packs, .Shaders: tab_content(body, inst, int(app.tab) - int(Tab.Mods))
 	case .Settings: tab_settings(body, inst)
 	}

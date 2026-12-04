@@ -13,9 +13,11 @@ pub mod logs;
 pub mod meta;
 pub mod modrinth;
 pub mod mrpack;
+pub mod nbt;
 pub mod paths;
 pub mod rules;
 pub mod saves;
+pub mod servers;
 pub mod settings;
 mod win;
 

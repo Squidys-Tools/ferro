@@ -60,6 +60,8 @@ Dialog_Kind :: enum {
 	Delete, // confirm deleting `instance`
 	New_Instance,
 	Delete_Save, // confirm moving world/screenshot `title` of `instance` to the Recycle Bin; `project_id` is the kind
+	Server, // add/edit a multiplayer server
+	Delete_Server, // confirm removing `title` from servers.dat
 }
 
 Dialog :: struct {
@@ -68,6 +70,7 @@ Dialog :: struct {
 	title:      string,
 	instance:   string, // target instance; empty for a modpack (which creates its own)
 	request:    u64,
+	server_index: int,
 	loading:    bool,
 	rows:       [dynamic]Version_Row,
 	store:      Store,
@@ -79,6 +82,7 @@ open_dialog :: proc(kind: Dialog_Kind, title: string, instance := "", project_id
 	app.dialog.title = strings.clone(title, a)
 	app.dialog.instance = strings.clone(instance, a)
 	app.dialog.project_id = strings.clone(project_id, a)
+	app.dialog.server_index = -1
 	app.dialog.loading = kind == .Versions
 	clear(&app.dialog.rows)
 	ui.focus = 0
@@ -289,6 +293,8 @@ handle_event :: proc(e: json.Object) {
 		on_log_chunk(e, request)
 	case "saves":
 		on_saves(e, request)
+	case "servers":
+		on_servers(e, request)
 	case "thumbnail":
 		on_thumbnail(e)
 	case "world_backed_up":
@@ -430,6 +436,7 @@ handle_event :: proc(e: json.Object) {
 		replace(&app.error_log, "")
 		if request == app.logs.request {app.logs.request = 0; app.logs.loaded = true}
 		if request == app.saves.request {app.saves.request = 0; app.saves.loaded = true}
+		if request == app.servers.request {app.servers.request = 0; app.servers.loaded = true}
 		if request == app.saves.backup {app.saves.backup = 0; replace(&app.saves.backing, "")}
 		if request == app.launch.request {app.launch.request = 0}
 		if request == app.op.request {app.op.request = 0}

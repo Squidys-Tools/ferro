@@ -36,7 +36,7 @@ pub async fn load(http: &reqwest::Client, paths: &Paths, url: &str, size: u32) -
     tokio::task::spawn_blocking(move || decode(&bytes, size)).await?
 }
 
-fn decode(bytes: &[u8], size: u32) -> Result<Icon> {
+pub(crate) fn decode(bytes: &[u8], size: u32) -> Result<Icon> {
     let img = image::load_from_memory(bytes)?;
     // Fit inside the square keeping the aspect ratio, centred on a transparent background.
     let fitted = img.resize(size, size, FilterType::Lanczos3).to_rgba8();
