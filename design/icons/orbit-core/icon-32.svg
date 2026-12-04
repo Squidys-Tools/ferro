@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Ferro Orbit Core</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#181e2b"/>
+      <stop offset="1" stop-color="#0d0f15"/>
+    </linearGradient>
+    <linearGradient id="blueVertical" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#a9c0ff"/>
+      <stop offset="0.55" stop-color="#5580ff"/>
+      <stop offset="1" stop-color="#2f55c4"/>
+    </linearGradient>
+  </defs>
+  <rect width="32" height="32" rx="6.5" fill="url(#bg)"/>
+  <ellipse cx="16" cy="16" rx="11.6" ry="5.4" fill="none" stroke="#9aa7b9" stroke-width="3" transform="rotate(-24 16 16)"/>
+  <circle cx="16" cy="16" r="6.4" fill="url(#blueVertical)"/>
+  <circle cx="16" cy="16" r="2.8" fill="#fff"/>
+  <circle cx="24" cy="8.4" r="2.2" fill="#d9e1ec"/>
+</svg>

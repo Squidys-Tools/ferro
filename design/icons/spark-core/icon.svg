@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Ferro Spark Core</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#181e2b"/>
+      <stop offset="1" stop-color="#0d0f15"/>
+    </linearGradient>
+    <linearGradient id="blueVertical" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#a9c0ff"/>
+      <stop offset="0.55" stop-color="#5580ff"/>
+      <stop offset="1" stop-color="#2f55c4"/>
+    </linearGradient>
+    <linearGradient id="steelDark" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#8794a9"/>
+      <stop offset="1" stop-color="#384457"/>
+    </linearGradient>
+  </defs>
+  <rect x="10" y="10" width="236" height="236" rx="46" fill="url(#bg)"/>
+  <rect x="11" y="11" width="234" height="234" rx="45" fill="none" stroke="#34405a" stroke-width="2"/>
+  <path fill-rule="evenodd" d="M128 41l75 43v86l-75 43-75-43V84zM128 75l45 26v52l-45 26-45-26v-52z" fill="url(#steelDark)"/>
+  <path d="M128 41l75 43v86l-75 43-75-43V84z" fill="none" stroke="#d4dce8" stroke-opacity="0.25" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M128 67l16 45 45 16-45 16-16 45-16-45-45-16 45-16z" fill="url(#blueVertical)"/>
+  <path d="M128 94l8 26 26 8-26 8-8 26-8-26-26-8 26-8z" fill="#eaf1ff" fill-opacity="0.88"/>
+  <circle cx="128" cy="128" r="10" fill="#ffffff"/>
+</svg>

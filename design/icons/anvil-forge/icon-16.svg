@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <title>Ferro Anvil Forge</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#181e2b"/>
+      <stop offset="1" stop-color="#0d0f15"/>
+    </linearGradient>
+  </defs>
+  <rect width="16" height="16" rx="3.5" fill="url(#bg)"/>
+  <path d="M4.8 13.6h6.8" stroke="#5580ff" stroke-width="1.1" stroke-linecap="round"/>
+  <path d="M1.8 6.4l4.3-1.7h6.9v1.7h-2.6l-.5 2.2h1.9v2.8H4.9V8.6h1.9l-.4-2.1H4.2c-1 .1-1.8 0-2.4-.1z" fill="#d4dde9" stroke="#202839" stroke-width=".38" stroke-linejoin="round"/>
+</svg>

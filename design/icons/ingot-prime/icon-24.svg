@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <title>Ferro Ingot Prime</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#181e2b"/>
+      <stop offset="1" stop-color="#0d0f15"/>
+    </linearGradient>
+  </defs>
+  <rect width="24" height="24" rx="5" fill="url(#bg)"/>
+  <path d="M2.7 11l3.7 2.7 1.7 4-3.4-3z" fill="#3f4c60"/>
+  <path d="M21.3 11l-3.7 2.7-1.7 4 3.4-3z" fill="#8e9bad"/>
+  <path d="M6.4 13.7h11.2l-1.7 4H8.1z" fill="#68778c"/>
+  <path d="M2.7 11l3.4-3.4h11.8l3.4 3.4-3.7 2.7H6.4z" fill="#d9e1ec"/>
+  <path d="M8 13.3h8" stroke="#f4f7fb" stroke-opacity=".35" stroke-width=".8" stroke-linecap="round"/>
+  <path d="M8.2 16.5h7.6" stroke="#5580ff" stroke-width="1.1" stroke-linecap="round"/>
+</svg>

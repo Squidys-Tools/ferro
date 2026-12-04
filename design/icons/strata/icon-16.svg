@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <title>Ferro Strata</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#181e2b"/>
+      <stop offset="1" stop-color="#0d0f15"/>
+    </linearGradient>
+    <linearGradient id="blueVertical" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#a9c0ff"/>
+      <stop offset="0.55" stop-color="#5580ff"/>
+      <stop offset="1" stop-color="#2f55c4"/>
+    </linearGradient>
+  </defs>
+  <rect width="16" height="16" rx="3.5" fill="url(#bg)"/>
+  <path d="M2.8 3.7h8.4l1.8 2.8H4.6z" fill="#c9d4e2"/>
+  <path d="M2.2 7h8.7l1.8 2.8H4z" fill="url(#blueVertical)"/>
+  <path d="M4 10.5h7.4l1.8 2.8H5.8z" fill="#68778c"/>
+</svg>

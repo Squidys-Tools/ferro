@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Ferro Velocity F</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#181e2b"/>
+      <stop offset="1" stop-color="#0d0f15"/>
+    </linearGradient>
+    <linearGradient id="blue" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#9ab4ff"/>
+      <stop offset="0.48" stop-color="#5580ff"/>
+      <stop offset="1" stop-color="#315fd6"/>
+    </linearGradient>
+    <linearGradient id="blueVertical" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#a9c0ff"/>
+      <stop offset="0.55" stop-color="#5580ff"/>
+      <stop offset="1" stop-color="#2f55c4"/>
+    </linearGradient>
+  </defs>
+  <rect x="10" y="10" width="236" height="236" rx="46" fill="url(#bg)"/>
+  <rect x="11" y="11" width="234" height="234" rx="45" fill="none" stroke="#34405a" stroke-width="2"/>
+  <path d="M87 207V96c0-31 20-49 51-49h59" fill="none" stroke="#05070c" stroke-opacity="0.5" stroke-width="45" stroke-linecap="round"/>
+  <path d="M82 202V91c0-31 20-49 51-49h59" fill="none" stroke="url(#blue)" stroke-width="34" stroke-linecap="round"/>
+  <path d="M69 126h117l-20 32H69z" fill="#05070c" fill-opacity="0.42" transform="translate(5 5)"/>
+  <path d="M64 120h119l-20 32H64z" fill="url(#blueVertical)"/>
+  <path d="M64 120h119l-5 8H64z" fill="#d7e3ff" fill-opacity="0.36"/>
+  <path d="M101 59h76" fill="none" stroke="#d7e3ff" stroke-opacity="0.22" stroke-width="5" stroke-linecap="round"/>
+</svg>
