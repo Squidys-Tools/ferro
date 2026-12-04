@@ -68,10 +68,16 @@ impl Catalog {
         Manifest { latest: self.latest.clone(), versions: self.minecraft.clone() }
     }
 
-    /// Loaders only exist for Minecraft 1.14 and later, like the real ones.
+    /// Fabric/Quilt exist for Minecraft 1.14+; NeoForge starts at 1.20.2. Forge covers the old versions too.
     pub fn loader_versions(&self, kind: LoaderKind, minecraft: &str) -> Vec<LoaderVersion> {
-        let old = minecraft.strip_prefix("1.").and_then(|r| r.split('.').next()).and_then(|m| m.parse::<u32>().ok()).is_some_and(|m| m < 14);
-        if old { vec![] } else { self.loaders.get(kind.as_str()).cloned().unwrap_or_default() }
+        let minor = minecraft.strip_prefix("1.").and_then(|r| r.split('.').next()).and_then(|m| m.parse::<u32>().ok());
+        let patch = minecraft.split('.').nth(2).and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+        let unsupported = match kind {
+            LoaderKind::Fabric | LoaderKind::Quilt => minor.is_some_and(|m| m < 14),
+            LoaderKind::NeoForge => minor.is_some_and(|m| m < 20 || (m == 20 && patch < 2)),
+            LoaderKind::Forge => false,
+        };
+        if unsupported { vec![] } else { self.loaders.get(kind.as_str()).cloned().unwrap_or_default() }
     }
 
     pub fn project(&self, id_or_slug: &str) -> Result<&CatalogProject> {
@@ -232,7 +238,15 @@ pub fn install_modpack(cat: &Catalog, paths: &Paths, project: &str, version: Opt
         None => pick(&p.versions.iter().collect::<Vec<_>>()).context("modpack has no versions")?,
     };
     let minecraft = v.game_versions.first().cloned().context("modpack without a Minecraft version")?;
-    let kind = if v.loaders.iter().any(|l| l == "quilt") { LoaderKind::Quilt } else { LoaderKind::Fabric };
+    let kind = if v.loaders.iter().any(|l| l == "neoforge") {
+        LoaderKind::NeoForge
+    } else if v.loaders.iter().any(|l| l == "forge") {
+        LoaderKind::Forge
+    } else if v.loaders.iter().any(|l| l == "quilt") {
+        LoaderKind::Quilt
+    } else {
+        LoaderKind::Fabric
+    };
     let loader_version = newest_stable(&cat.loader_versions(kind, &minecraft)).context("no loader for this Minecraft version")?;
     let config = InstanceConfig {
         name: p.hit.title.clone(),
@@ -771,6 +785,8 @@ fn build_catalog() -> Catalog {
     let loaders = HashMap::from([
         ("fabric".to_string(), vec![stable("0.20.2-beta.1", false), stable("0.20.1", true), stable("0.20.0", true), stable("0.19.2", true)]),
         ("quilt".to_string(), vec![stable("0.31.0-beta.2", false), stable("0.30.2", true), stable("0.30.1", true)]),
+        ("neoforge".to_string(), vec![stable("21.1.300-beta", false), stable("21.1.268", true), stable("21.1.267", true), stable("21.0.167", true)]),
+        ("forge".to_string(), vec![stable("47.4.29", false), stable("47.4.28", true), stable("47.4.27", true), stable("14.23.5.2864", true)]),
     ]);
     Catalog { minecraft, latest: Latest { release: "26.3".into(), snapshot: "26.4-snapshot-2".into() }, loaders, projects }
 }
@@ -809,15 +825,19 @@ fn build_versions(slug: &str, spec: &Spec, h: u64) -> Vec<Version> {
     let (loaders, ext): (Vec<&str>, &str) = match spec.project_type {
         "resourcepack" => (vec!["minecraft"], "zip"),
         "shader" => (vec!["iris", "optifine"], "zip"),
+        "modpack" if h.is_multiple_of(11) => (vec!["neoforge"], "mrpack"),
+        "modpack" if h.is_multiple_of(5) => (vec!["forge"], "mrpack"),
         "modpack" => (if h.is_multiple_of(3) { vec!["quilt"] } else { vec!["fabric"] }, "mrpack"),
-        _ if libraries.contains(&slug) => (vec!["fabric", "quilt"], "jar"),
+        _ if libraries.contains(&slug) => (vec!["fabric", "quilt", "neoforge", "forge"], "jar"),
+        _ if h.is_multiple_of(11) => (vec!["neoforge", "fabric"], "jar"),
+        _ if h.is_multiple_of(5) => (vec!["forge", "fabric"], "jar"),
         _ if h.is_multiple_of(7) => (vec!["quilt"], "jar"),
         _ if h.is_multiple_of(3) => (vec!["fabric", "quilt"], "jar"),
         _ => (vec!["fabric"], "jar"),
     };
     // Most projects support the newest Minecraft; a quarter stop one version short, so filters have work to do.
     let first = if h.is_multiple_of(4) && !libraries.contains(&slug) { 1 } else { 0 };
-    let span = if libraries.contains(&slug) { GAME_VERSIONS.len() } else { 2 + (h % 4) as usize };
+    let span = if libraries.contains(&slug) { GAME_VERSIONS.len() } else { 2 + (h % 5) as usize };
     let major = 1 + h % 4;
     let mut minor = 2 + span as u64 * 2;
     let mut versions = Vec::new();
@@ -894,6 +914,8 @@ fn generate_instances(paths: &Paths, cat: &Catalog) -> Result<usize> {
         Plan { name: "Survival Plus", minecraft: "26.3", loader: Some(LoaderKind::Fabric), content: [mods_for(LoaderKind::Fabric, "26.3", 0, 38), of_type("resourcepack", 2)].concat(), older: 6, disabled: 3, played: Some((0, 37.4, 64)), modpack: None },
         Plan { name: "Creative Builds", minecraft: "26.3", loader: None, content: of_type("resourcepack", 4), older: 1, disabled: 1, played: Some((1, 12.1, 20)), modpack: None },
         Plan { name: "Speedrun Practice", minecraft: "1.21.11", loader: Some(LoaderKind::Fabric), content: mods_for(LoaderKind::Fabric, "1.21.11", 3, 6), older: 0, disabled: 0, played: Some((12, 3.2, 41)), modpack: None },
+        Plan { name: "NeoForge Adventures", minecraft: "1.21.1", loader: Some(LoaderKind::NeoForge), content: mods_for(LoaderKind::NeoForge, "1.21.1", 0, 8), older: 1, disabled: 1, played: Some((1, 4.6, 8)), modpack: None },
+        Plan { name: "Forge Classics", minecraft: "1.20.1", loader: Some(LoaderKind::Forge), content: mods_for(LoaderKind::Forge, "1.20.1", 0, 8), older: 1, disabled: 0, played: Some((8, 16.2, 24)), modpack: None },
         Plan { name: "Shader Showcase", minecraft: "26.3", loader: Some(LoaderKind::Fabric), content: [mods_for(LoaderKind::Fabric, "26.3", 0, 3), of_type("shader", 7)].concat(), older: 2, disabled: 2, played: Some((4, 6.8, 9)), modpack: None },
         Plan { name: "Crash Test", minecraft: "26.3", loader: Some(LoaderKind::Fabric), content: mods_for(LoaderKind::Fabric, "26.3", 10, 5), older: 0, disabled: 0, played: Some((2, 0.1, 5)), modpack: None },
         Plan { name: "Empty Instance", minecraft: "26.3", loader: None, content: vec![], older: 0, disabled: 0, played: None, modpack: None },
@@ -1097,6 +1119,8 @@ fn loader_line(instance: &Instance) -> String {
     match instance.config.loader.kind_and_version() {
         Some((LoaderKind::Fabric, v)) => format!("Loading Minecraft {} with Fabric Loader {v}", instance.config.minecraft),
         Some((LoaderKind::Quilt, v)) => format!("Loading Minecraft {} with Quilt Loader {v}", instance.config.minecraft),
+        Some((LoaderKind::NeoForge, v)) => format!("Loading Minecraft {} with NeoForge {v}", instance.config.minecraft),
+        Some((LoaderKind::Forge, v)) => format!("Loading Minecraft {} with Forge {v}", instance.config.minecraft),
         None => format!("Starting Minecraft {}", instance.config.minecraft),
     }
 }

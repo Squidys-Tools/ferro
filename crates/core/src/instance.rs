@@ -58,6 +58,8 @@ pub enum Loader {
     Vanilla,
     Fabric { version: String },
     Quilt { version: String },
+    NeoForge { version: String },
+    Forge { version: String },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -65,6 +67,8 @@ pub enum Loader {
 pub enum LoaderKind {
     Fabric,
     Quilt,
+    NeoForge,
+    Forge,
 }
 
 impl LoaderKind {
@@ -72,6 +76,8 @@ impl LoaderKind {
         match self {
             LoaderKind::Fabric => "fabric",
             LoaderKind::Quilt => "quilt",
+            LoaderKind::NeoForge => "neoforge",
+            LoaderKind::Forge => "forge",
         }
     }
 
@@ -79,6 +85,8 @@ impl LoaderKind {
         match self {
             LoaderKind::Fabric => Loader::Fabric { version },
             LoaderKind::Quilt => Loader::Quilt { version },
+            LoaderKind::NeoForge => Loader::NeoForge { version },
+            LoaderKind::Forge => Loader::Forge { version },
         }
     }
 }
@@ -89,8 +97,29 @@ impl Loader {
             Loader::Vanilla => None,
             Loader::Fabric { version } => Some((LoaderKind::Fabric, version)),
             Loader::Quilt { version } => Some((LoaderKind::Quilt, version)),
+            Loader::NeoForge { version } => Some((LoaderKind::NeoForge, version)),
+            Loader::Forge { version } => Some((LoaderKind::Forge, version)),
         }
     }
+}
+
+/// A version that can be used as one literal path or URL component.
+pub(crate) fn version_component(kind: &str, value: &str) -> Result<()> {
+    let safe = !value.is_empty()
+        && !value.starts_with('.')
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'));
+    if !safe {
+        bail!("unsafe {kind} version `{value}`");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_versions(config: &InstanceConfig) -> Result<()> {
+    version_component("Minecraft", &config.minecraft)?;
+    if let Some((kind, version)) = config.loader.kind_and_version() {
+        version_component(kind.as_str(), version)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -145,7 +174,8 @@ impl Instance {
 
     pub fn load(dir: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(dir.join(CONFIG_FILE))?;
-        let config = toml::from_str(&text).with_context(|| format!("parsing {}", dir.join(CONFIG_FILE).display()))?;
+        let config: InstanceConfig = toml::from_str(&text).with_context(|| format!("parsing {}", dir.join(CONFIG_FILE).display()))?;
+        validate_versions(&config).with_context(|| format!("unsafe versions in {}", dir.join(CONFIG_FILE).display()))?;
         let id = dir.file_name().and_then(|n| n.to_str()).context("instance dir name")?.to_string();
         Ok(Self { id, dir: dir.to_path_buf(), config })
     }
@@ -194,6 +224,7 @@ pub(crate) fn unix_now() -> u64 {
 }
 
 pub fn create(paths: &Paths, mut config: InstanceConfig) -> Result<Instance> {
+    validate_versions(&config)?;
     if config.created == 0 {
         config.created = unix_now();
     }
@@ -244,6 +275,55 @@ mod tests {
         assert!(text.contains("kind = \"fabric\""), "{text}");
         assert_eq!(toml::from_str::<InstanceConfig>(&text).unwrap(), config);
         assert_eq!(toml::from_str::<InstanceConfig>("name = \"a\"\nminecraft = \"1.21\"").unwrap().loader, Loader::Vanilla);
+    }
+
+    #[test]
+    fn version_components_are_single_safe_components() {
+        for good in ["1.21.1", "47.4.29", "11.15.1.2318-1.8.9", "21.1.268", "0.16.10+build.1"] {
+            assert!(version_component("test", good).is_ok(), "{good}");
+        }
+        for bad in ["", ".hidden", "../x", "x/y", r"x\y", "x:y", r"x\..\..\..\instances\seed\minecraft\seed"] {
+            assert!(version_component("test", bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn create_rejects_unsafe_loader_versions_before_writing() {
+        let root = std::env::temp_dir().join(format!("ferro-create-{}", uuid::Uuid::new_v4().simple()));
+        let paths = Paths { root: root.clone() };
+        let config = InstanceConfig {
+            name: "seed".into(),
+            minecraft: "1.21.1".into(),
+            loader: Loader::Forge { version: r"x\..\..\..\instances\seed\minecraft\seed".into() },
+            java: JavaSettings::default(),
+            window: None,
+            modpack: None,
+            group: None,
+            created: 0,
+        };
+        let err = create(&paths, config).unwrap_err();
+        assert!(err.to_string().contains("unsafe forge version"), "{err}");
+        assert!(!root.join("instances").join("seed").exists());
+    }
+
+    #[test]
+    fn load_rejects_unsafe_versions_in_instance_toml() {
+        let dir = std::env::temp_dir().join(format!("ferro-load-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(CONFIG_FILE),
+            r#"name = "seed"
+minecraft = "1.21.1"
+
+[loader]
+kind = "forge"
+version = 'x\..\..\..\instances\seed\minecraft\seed'
+"#,
+        )
+        .unwrap();
+        let err = Instance::load(&dir).unwrap_err();
+        assert!(err.to_string().contains("unsafe versions"), "{err}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

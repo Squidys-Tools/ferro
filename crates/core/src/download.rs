@@ -30,14 +30,16 @@ pub enum Verify {
 
 pub type ProgressFn = Arc<dyn Fn(&str, u64, u64) + Send + Sync>;
 
-pub fn client() -> reqwest::Client {
+pub fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(crate::USER_AGENT)
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(64)
-        .build()
-        .expect("http client")
+}
+
+pub fn client() -> reqwest::Client {
+    client_builder().build().expect("http client")
 }
 
 pub async fn get_json<T: serde::de::DeserializeOwned>(http: &reqwest::Client, url: &str) -> Result<T> {

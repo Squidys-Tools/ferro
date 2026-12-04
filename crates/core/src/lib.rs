@@ -8,6 +8,7 @@ pub mod duplicate;
 pub mod gc;
 pub mod icons;
 pub mod instance;
+pub mod installer;
 pub mod java;
 pub mod java_manage;
 pub mod launch;

@@ -61,6 +61,8 @@ impl ContentKind {
             (ContentKind::Mod, Loader::Fabric { .. }) => &["fabric"],
             // Quilt runs most Fabric mods.
             (ContentKind::Mod, Loader::Quilt { .. }) => &["quilt", "fabric"],
+            (ContentKind::Mod, Loader::NeoForge { .. }) => &["neoforge"],
+            (ContentKind::Mod, Loader::Forge { .. }) => &["forge"],
             (ContentKind::Mod, Loader::Vanilla) => &[],
             (ContentKind::Resourcepack, _) => &["minecraft"],
             (ContentKind::Shader, _) => &[],

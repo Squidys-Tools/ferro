@@ -13,8 +13,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::LaunchAuth;
-use crate::download::{self, Download, ProgressFn, Verify};
-use crate::instance::Instance;
+use crate::download::{Download, ProgressFn, Verify};
+use crate::instance::{Instance, LoaderKind};
 use crate::meta::{self, Arg, AssetIndex, Meta, read_json, write_json};
 use crate::paths::Paths;
 use crate::rules::{self, Env};
@@ -22,7 +22,7 @@ use crate::servers::ServerAddress;
 use crate::{LAUNCHER_NAME, LAUNCHER_VERSION, java};
 
 /// Bump when the plan layout or argument construction changes, so old plans are rebuilt.
-const PLAN_FORMAT: u32 = 2;
+const PLAN_FORMAT: u32 = 4;
 const RESOURCES_URL: &str = "https://resources.download.minecraft.net";
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -153,10 +153,61 @@ async fn prepare(
 ) -> Result<LaunchPlan> {
     let cfg = &instance.config;
     let meta = Meta { http, paths };
+    let file_http = crate::installer::executable_client();
     progress("metadata", 0, 1);
     let manifest = meta.manifest(false).await?;
-    let vanilla_id = manifest.find(&cfg.minecraft)?.id.clone();
-    let version = meta.resolve(&manifest, &cfg.minecraft, &cfg.loader).await?;
+    let vanilla_entry = manifest.find(&cfg.minecraft)?;
+    let vanilla_id = vanilla_entry.id.clone();
+    let vanilla_version = meta.vanilla(vanilla_entry).await?;
+    let mut extra_files = Vec::new();
+    let mut client_override = None;
+    let version = match cfg.loader.kind_and_version() {
+        None => vanilla_version.clone(),
+        Some((kind @ (LoaderKind::Fabric | LoaderKind::Quilt), loader_version)) => {
+            let loader = meta.loader_profile(kind, &cfg.minecraft, loader_version).await?;
+            meta::merge(vanilla_version.clone(), loader)
+        }
+        Some((kind @ (LoaderKind::NeoForge | LoaderKind::Forge), loader_version)) => {
+            let (component, _) = vanilla_version.java_version.as_ref().map_or(("jre-legacy".to_string(), 8), |j| (j.component.clone(), j.major_version));
+            let game_java = match &cfg.java.path {
+                Some(path) => path.clone(),
+                None => java::ensure_runtime(file_http, paths, &component, progress).await?,
+            };
+            // Processors need console output for diagnostics; java.exe is the same runtime as javaw.exe.
+            let processor_java = if game_java.file_name().is_some_and(|n| n == "javaw.exe") {
+                let console = game_java.with_file_name("java.exe");
+                if console.is_file() { console } else { game_java.clone() }
+            } else {
+                game_java.clone()
+            };
+            let client = vanilla_version.downloads.as_ref().and_then(|d| d.client.as_ref()).context("version has no client download")?;
+            let client_jar = paths.client_jar(&vanilla_id);
+            file_http.ensure_all(
+                "game files",
+                vec![Download { url: client.url.clone(), path: client_jar.clone(), sha1: Some(client.sha1.clone()), size: Some(client.size) }],
+                Verify::Hash,
+                1,
+                progress,
+            )
+            .await?;
+            let installed = crate::installer::install(
+                paths,
+                &crate::installer::InstallRequest { kind, minecraft: &cfg.minecraft, loader: loader_version, java: &processor_java, minecraft_jar: &client_jar },
+                progress,
+            )
+            .await?;
+            // FML's ignoreList uses `${version_name}.jar`; give the client jar the loader version's file name.
+            let loader_jar = paths.root.join("versions").join(&installed.version.id).join(format!("{}.jar", installed.version.id));
+            if let Some(parent) = loader_jar.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(&client_jar, &loader_jar).with_context(|| format!("copying the client jar to {}", loader_jar.display()))?;
+            extra_files = installed.extra_files;
+            extra_files.push(loader_jar.clone());
+            client_override = Some(loader_jar);
+            meta::merge(vanilla_version.clone(), installed.version)
+        }
+    };
     progress("metadata", 1, 1);
 
     let mut env = Env::current();
@@ -173,7 +224,10 @@ async fn prepare(
             let classifier = classifier.replace("${arch}", if cfg!(target_pointer_width = "64") { "64" } else { "32" });
             if let Some(art) = lib.downloads.as_ref().and_then(|d| d.classifiers.as_ref()).and_then(|c| c.get(&classifier)) {
                 let rel = match &art.path {
-                    Some(p) => p.clone(),
+                    Some(p) => {
+                        meta::contained_path(p)?;
+                        p.clone()
+                    }
                     None => meta::maven_path(&format!("{}:{classifier}", lib.name))?,
                 };
                 let path = libraries.join(rel);
@@ -183,7 +237,12 @@ async fn prepare(
         }
         let artifact = lib.downloads.as_ref().and_then(|d| d.artifact.as_ref());
         let (url, rel, sha1, size) = match artifact {
-            Some(a) => (a.url.clone(), a.path.clone().map_or_else(|| meta::maven_path(&lib.name), Ok)?, a.sha1.clone(), a.size),
+            Some(a) => {
+                if let Some(path) = &a.path {
+                    meta::contained_path(path)?;
+                }
+                (a.url.clone(), a.path.clone().map_or_else(|| meta::maven_path(&lib.name), Ok)?, a.sha1.clone(), a.size)
+            }
             // Old native-only entries (e.g. lwjgl-platform) have no main artifact.
             None if lib.natives.is_some() => continue,
             None => {
@@ -202,7 +261,7 @@ async fn prepare(
     let client = version.downloads.as_ref().and_then(|d| d.client.as_ref()).context("version has no client download")?;
     let client_jar = paths.client_jar(&vanilla_id);
     files.push(Download { url: client.url.clone(), path: client_jar.clone(), sha1: Some(client.sha1.clone()), size: Some(client.size) });
-    classpath.push(client_jar);
+    classpath.push(client_override.unwrap_or(client_jar));
 
     let mut logging_arg = None;
     if let Some(log) = version.logging.as_ref().and_then(|l| l.client.as_ref()) {
@@ -214,7 +273,7 @@ async fn prepare(
     let index_ref = version.asset_index.as_ref().context("version has no asset index")?;
     let index_path = paths.assets().join("indexes").join(format!("{}.json", index_ref.id));
     let index_file = Download { url: index_ref.url.clone(), path: index_path.clone(), sha1: Some(index_ref.sha1.clone()), size: Some(index_ref.size) };
-    download::ensure_all(http, "metadata", vec![index_file.clone()], Verify::Hash, 1, progress).await?;
+    file_http.ensure_all("metadata", vec![index_file.clone()], Verify::Hash, 1, progress).await?;
     let index: AssetIndex = read_json(&index_path)?;
     let objects = paths.assets().join("objects");
     let assets = index.objects.values().map(|o| {
@@ -234,16 +293,20 @@ async fn prepare(
 
     let mut check: Vec<FileCheck> = files.iter().map(|d| FileCheck { path: d.path.clone(), size: d.size }).collect();
     check.push(FileCheck { path: index_path, size: Some(index_ref.size) });
+    for path in extra_files {
+        let size = std::fs::metadata(&path).ok().map(|m| m.len());
+        check.push(FileCheck { path, size });
+    }
     let mut all = files;
     all.extend(assets);
 
     let java_task = async {
         match &cfg.java.path {
             Some(p) => Ok(p.clone()),
-            None => java::ensure_runtime(http, paths, &component, progress).await,
+            None => java::ensure_runtime(file_http, paths, &component, progress).await,
         }
     };
-    let (java, ()) = tokio::try_join!(java_task, download::ensure_all(http, "game files", all, verify, 48, progress))?;
+    let (java, ()) = tokio::try_join!(java_task, file_http.ensure_all("game files", all, verify, 48, progress))?;
     check.push(FileCheck { path: java.clone(), size: None });
 
     let compact_headers = java_major >= 25;

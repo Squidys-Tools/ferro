@@ -8,7 +8,7 @@ use crate::content::{self, ContentKind, ContentManifest, Update};
 use crate::demo::{self, Catalog};
 use crate::duplicate;
 use crate::download::{ProgressFn, Verify};
-use crate::instance::{self, Instance, InstanceConfig, Loader, LoaderKind};
+use crate::instance::{self, Instance, InstanceConfig, Loader, LoaderKind, version_component};
 use crate::java_manage;
 use crate::launch::{self, Launched};
 use crate::meta::{JavaVersion, LoaderVersion, Manifest, Meta};
@@ -180,6 +180,7 @@ impl Core {
     }
 
     pub async fn loader_versions(&self, kind: LoaderKind, minecraft: &str) -> Result<Vec<LoaderVersion>> {
+        version_component("Minecraft", minecraft)?;
         match &self.demo {
             Some(cat) => Ok(cat.loader_versions(kind, minecraft)),
             None => self.meta().loader_versions(kind, minecraft).await,
@@ -194,6 +195,10 @@ impl Core {
         loader: Option<LoaderKind>,
         loader_version: Option<String>,
     ) -> Result<Instance> {
+        version_component("Minecraft", minecraft)?;
+        if let Some(version) = loader_version.as_deref() {
+            version_component("loader", version)?;
+        }
         let manifest = self.manifest().await?;
         let minecraft = manifest.find(minecraft)?.id.clone();
         let loader = match loader {
@@ -347,9 +352,9 @@ impl Core {
     pub async fn search(&self, query: &str, kind: SearchKind, instance: Option<&str>, offset: u32) -> Result<SearchResults> {
         let instance = instance.map(|i| self.instance(i)).transpose()?;
         let (project_type, loaders): (&str, &[&str]) = match (kind, &instance) {
-            (SearchKind::Modpack, _) => ("modpack", &["fabric", "quilt"]),
+            (SearchKind::Modpack, _) => ("modpack", &["fabric", "quilt", "neoforge", "forge"]),
             (SearchKind::Mod, Some(i)) => ("mod", ContentKind::Mod.loaders(&i.config.loader)),
-            (SearchKind::Mod, None) => ("mod", &["fabric", "quilt"]),
+            (SearchKind::Mod, None) => ("mod", &["fabric", "quilt", "neoforge", "forge"]),
             (SearchKind::Resourcepack, _) => ("resourcepack", &[]),
             (SearchKind::Shader, _) => ("shader", &[]),
         };
@@ -588,7 +593,7 @@ impl Core {
         if self.demo.is_some() {
             demo::repair_runtime(&self.paths, component, progress)
         } else {
-            crate::java::repair_runtime(self.http(), &self.paths, component, progress).await
+            crate::java::repair_runtime(crate::installer::executable_client(), &self.paths, component, progress).await
         }
     }
 
@@ -681,7 +686,11 @@ impl Core {
         let mut instance = self.instance(id)?;
         let mut config = instance.config.clone();
         if let Some(minecraft) = &changes.minecraft {
+            version_component("Minecraft", minecraft)?;
             config.minecraft = self.manifest().await?.find(minecraft)?.id.clone();
+        }
+        if let Some(version) = changes.loader.as_ref().and_then(|c| c.version.as_deref()) {
+            version_component("loader", version)?;
         }
         let minecraft_changed = config.minecraft != instance.config.minecraft;
         let wanted = match &changes.loader {

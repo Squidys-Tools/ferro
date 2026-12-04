@@ -21,8 +21,8 @@ Tab :: enum {
 
 TABS := [?]string{"Overview", "Logs", "Screenshots", "Mods", "Resource packs", "Shaders", "Worlds", "Servers", "Settings"}
 INSTANCE_FILTERS := [?]string{"All", "Modded", "Vanilla", "Modpacks"}
-LOADERS := [?]string{"Vanilla", "Fabric", "Quilt"}
-LOADER_IDS := [?]Maybe(string){nil, "fabric", "quilt"}
+LOADERS := [?]string{"Vanilla", "Fabric", "Quilt", "NeoForge", "Forge"}
+LOADER_IDS := [?]Maybe(string){nil, "fabric", "quilt", "neoforge", "forge"}
 // Content kinds of the Mods / Resource packs / Shaders tabs, also the first three Browse kinds.
 CONTENT_KINDS := [?]string{"mod", "resourcepack", "shader"}
 

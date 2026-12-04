@@ -4,7 +4,7 @@ This folder is the maintained source for verifying what a ferro user can do. Rea
 
 ## Baseline preconditions
 
-- Fresh build: `powershell -File build.ps1`, then `verify.ps1 launch -Run <id> -Demo`: the offline demo root (15 instances, 4 accounts, fake catalog and launches). Use a real root (no flag or `-Seed`) only when the change touches downloads, real Modrinth/Mojang data or the real JVM, and say which root you used.
+- Fresh build: `powershell -File build.ps1`, then `verify.ps1 launch -Run <id> -Demo`: the offline demo root (17 instances, 4 accounts, fake catalog and launches). Use a real root (no flag or `-Seed`) only when the change touches downloads, real Modrinth/Mojang data or the real JVM, and say which root you used.
 - `verify.ps1 doctor -Run <id>` passes with no WARN, at the default window size (client 1184x792 logical).
 - Real roots only: network access to Mojang, Fabric/Quilt meta and Modrinth.
 - Only drive windows started by this helper; never the user's `%APPDATA%\ferro` launcher.
@@ -30,6 +30,7 @@ Each feature file has an H1, one paragraph on the user-visible behaviour, then f
 
 ## Features
 
+- [NeoForge and Forge instances](./loader-forge-neoforge.md): loader choices in create/settings, demo installs, installer caching and the real NeoForge launch proof. **Proven on demo data and a real network run, 2026-12-04.**
 - [Create an instance](./create-instance.md): New instance dialog from Home and Instances, scratch path with name/version/loader, the result on the Instances page and on disk. **Proven on a real root and on demo data, 2026-12-03.**
 - [Instance settings](./instance-settings.md): the instance Settings tab: rename, version/loader, memory, save/revert, persisted to `instance.toml`.
 - [Browse and install content](./browse-install.md): Browse page, target instance, kind tabs, Modrinth search, Install with dependencies, and the Mods tab of the instance. **Proven on demo data, 2026-12-03.**
