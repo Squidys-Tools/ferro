@@ -580,6 +580,7 @@ draw_dialog :: proc(W, H: f32) {
 	case .Server: w, h = min(W - 80 * s, 560 * s), 390 * s
 	case .Duplicate: w, h = min(W - 80 * s, 560 * s), 252 * s
 	case .Restore_Backup: w, h = min(W - 80 * s, 620 * s), 260 * s
+	case .Export: w, h = min(W - 80 * s, 560 * s), 320 * s
 	case .New_Instance: w, h = min(W - 80 * s, 860 * s), min(H - 80 * s, 540 * s)
 	}
 	panel := Rect{(W - w) / 2, (H - h) / 2, w, h}
@@ -674,6 +675,30 @@ draw_dialog :: proc(W, H: f32) {
 		if button(g, fonts, t, "Duplicate", {inner.x + inner.w - 132 * s, by, 132 * s, 42 * s}, .Primary) {
 			op_start(send(struct {op, instance: string, include_worlds: bool} {"duplicate_instance", app.dialog.instance, app.duplicate_worlds}), "Duplicating instance")
 			close_dialog()
+		}
+		if button(g, fonts, t, "Cancel", {inner.x + inner.w - 244 * s, by, 100 * s, 42 * s}, .Ghost) {
+			close_dialog()
+		}
+	case .Export:
+		page_title(concat({"Export ", app.dialog.title}), inner)
+		muted("Choose what goes into the .mrpack. Content hosted on Modrinth is always referenced when possible.", inner.x, inner.y + fonts.title.height + 20 * s)
+		y := inner.y + fonts.title.height + 58 * s
+		draw_text(g, &fonts.body, "Configs and pack files", inner.x, y + 9 * s, c.text)
+		muted("config, defaultconfigs, kubejs and scripts", inner.x, y + 13 * s + fonts.body.height)
+		app.export_configs = toggle("export-configs", app.export_configs, {inner.x + inner.w - 52 * s, y, 48 * s, 42 * s})
+		y += 58 * s
+		draw_text(g, &fonts.body, "Local content files", inner.x, y + 9 * s, c.text)
+		muted("mods, resource packs and shaders not hosted on Modrinth", inner.x, y + 13 * s + fonts.body.height)
+		app.export_local = toggle("export-local", app.export_local, {inner.x + inner.w - 52 * s, y, 48 * s, 42 * s})
+		by := inner.y + inner.h - 42 * s
+		if button(g, fonts, t, "Export...", {inner.x + inner.w - 132 * s, by, 132 * s, 42 * s}, .Primary) && app.op.request == 0 {
+			if path, picked := file_dialog(save = true, default_name = concat({app.dialog.instance, ".mrpack"})); picked {
+				op_start(send(struct {
+					op, instance, path: string,
+					options:           struct {include_configs, include_local_files: bool},
+				} {"export_modpack", app.dialog.instance, path, {include_configs = app.export_configs, include_local_files = app.export_local}}), "Exporting modpack")
+				close_dialog()
+			}
 		}
 		if button(g, fonts, t, "Cancel", {inner.x + inner.w - 244 * s, by, 100 * s, 42 * s}, .Ghost) {
 			close_dialog()
@@ -892,8 +917,12 @@ instance_cover :: proc(inst: Instance, r: Rect, slot: Slot) {
 }
 
 // Launches an instance (or reports why it can't).
+modpack_update_running :: proc() -> bool {
+	return app.op.request != 0 && app.op_project == "modpack-update"
+}
+
 launch_instance :: proc(inst: Instance, server := "") {
-	if app.launch.request != 0 {
+	if app.launch.request != 0 || modpack_update_running() {
 		return
 	}
 	replace(&app.error, "")
@@ -907,6 +936,7 @@ launch_instance :: proc(inst: Instance, server := "") {
 }
 
 launch_label :: proc(inst: Instance) -> string {
+	if modpack_update_running() {return "Updating..."}
 	if app.launch.request != 0 && app.launch.instance == inst.id {return "Preparing..."}
 	if app.launch.running && app.launch.instance == inst.id {return "Running"}
 	return "Launch"

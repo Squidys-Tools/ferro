@@ -37,6 +37,9 @@ pub struct ModpackInfo {
     pub version_id: Option<String>,
     #[serde(default)]
     pub icon_url: Option<String>,
+    /// Instance-relative paths the pack actually placed; older instances without this only own files that still match the old pack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_paths: Option<Vec<String>>,
 }
 
 const STATS_FILE: &str = "stats.json";
@@ -155,6 +158,26 @@ pub struct Instance {
     pub config: InstanceConfig,
 }
 
+const RUNNING_FILE: &str = "game-running.json";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RunningGame {
+    pid: u32,
+    creation_time: u64,
+}
+
+/// Records which process a launch started. The creation time keeps the record from matching a reused pid later.
+pub fn note_launch(instance: &Instance, pid: u32) -> Result<()> {
+    let Some(creation_time) = crate::win::process_creation_time(pid) else { return Ok(()) };
+    crate::meta::write_json(&instance.dir.join(RUNNING_FILE), &RunningGame { pid, creation_time })
+}
+
+/// Whether the process recorded by `note_launch` is still the same live process.
+pub fn game_is_running(instance: &Instance) -> bool {
+    let Ok(running) = crate::meta::read_json::<RunningGame>(&instance.dir.join(RUNNING_FILE)) else { return false };
+    crate::win::process_creation_time(running.pid) == Some(running.creation_time)
+}
+
 impl Instance {
     pub fn game_dir(&self) -> PathBuf {
         self.dir.join("minecraft")
@@ -182,7 +205,20 @@ impl Instance {
 
     pub fn save(&self) -> Result<()> {
         std::fs::create_dir_all(&self.dir)?;
-        std::fs::write(self.dir.join(CONFIG_FILE), toml::to_string_pretty(&self.config)?)?;
+        // Replace by rename so a crash mid-write never leaves an unreadable `instance.toml` that hides the instance.
+        // Each save gets its own temp file so two writers can't publish each other's half-written file.
+        let tmp = self.dir.join(format!("instance.toml.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let text = toml::to_string_pretty(&self.config)?;
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))
+            .and_then(|_| std::fs::rename(&tmp, self.dir.join(CONFIG_FILE)));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written?;
         Ok(())
     }
 

@@ -202,6 +202,8 @@ enum ModpackCmd {
     Import { file: PathBuf },
     /// Export an instance as a .mrpack file.
     Export { instance: String, out: PathBuf },
+    /// Check a Modrinth modpack instance for a newer pack version; `--apply` installs it.
+    Update { instance: String, #[arg(long)] apply: bool },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -518,8 +520,21 @@ created `{}` at {}", i.id, i.dir.display());
 created `{}` at {}", i.id, i.dir.display());
             }
             ModpackCmd::Export { instance, out } => {
-                core.export_modpack(&instance, &out).await?;
+                core.export_modpack(&instance, &out, Default::default()).await?;
                 eprintln!("wrote {}", out.display());
+            }
+            ModpackCmd::Update { instance, apply } => {
+                let silent: ProgressFn = Arc::new(|_, _, _| {});
+                match core.check_modpack_update(&instance, &silent).await? {
+                    Some(u) => {
+                        println!("{} {} -> {} ({} file change(s))", u.title, u.current_version, u.new_version_number, u.changes.len());
+                        if apply {
+                            let i = core.apply_modpack_update(&instance, &u.new_version_id, &progress_bar()).await?;
+                            eprintln!("updated `{}` to {}", i.id, u.new_version_number);
+                        }
+                    }
+                    None => println!("modpack is up to date"),
+                }
             }
         },
     }

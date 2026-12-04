@@ -156,7 +156,7 @@ tab_servers :: proc(r: Rect, inst: Instance) {
 			open_server_dialog(inst, server.index)
 		}
 		bx -= 100 * s
-		label := "Preparing..." if app.launch.request != 0 && app.launch.instance == inst.id else ("Running" if app.launch.running && app.launch.instance == inst.id else "Join")
+		label := "Updating..." if modpack_update_running() else ("Preparing..." if app.launch.request != 0 && app.launch.instance == inst.id else ("Running" if app.launch.running && app.launch.instance == inst.id else "Join"))
 		if button(g, fonts, t, label, {bx, by, 92 * s, 38 * s}, .Primary, fmt.tprintf("join-%d", server.index), icon = Icon.Play, draw = visible) && label == "Join" {
 			launch_instance(inst, server.address)
 		}

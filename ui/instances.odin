@@ -385,9 +385,7 @@ page_instance :: proc(r: Rect) {
 		launch_instance(inst)
 	}
 	if icon_button(.Share, {bx - 52 * s, by, 44 * s, 44 * s}, "export") && app.op.request == 0 {
-		if path, picked := file_dialog(save = true, default_name = concat({inst.id, ".mrpack"})); picked {
-			op_start(send(struct {op, instance, path: string} {"export_modpack", inst.id, path}), "Exporting modpack")
-		}
+		open_dialog(.Export, inst.name, inst.id)
 	}
 	if icon_button(.Folder, {bx - 104 * s, by, 44 * s, 44 * s}, "folder") {open_path(inst.dir)}
 
@@ -439,8 +437,49 @@ tab_overview :: proc(r: Rect, inst: Instance) {
 	setting_row({r.x, y, w, row_h}, concat({"Minecraft ", inst.minecraft, "  ·  ", loader}), "Change the version or loader in the Settings tab.", 0, Icon.Info)
 	y += row_h + 8 * s
 	if inst.modpack != "" {
-		setting_row({r.x, y, w, row_h}, concat({"From ", inst.modpack}), "Installed as a modpack; its mods are listed under Mods.", 0, Icon.Puzzle)
+		ctl := setting_row({r.x, y, w, row_h}, concat({"From ", inst.modpack}), "Installed as a modpack; its mods are listed under Mods.", 190 * s, Icon.Puzzle)
+		checked := app.modpack_for == inst.id && app.modpack_checked
+		label := "Modpack is current" if checked && app.modpack_update.instance == "" else "Check for pack update"
+		if button(g, fonts, t, label, ctl) && !checked && app.op.request == 0 {
+			op_start(send(struct {op, instance: string} {"check_modpack_update", inst.id}), "Checking modpack")
+		}
 		y += row_h + 8 * s
+		if app.modpack_update.instance == inst.id && app.modpack_update.new_version_id != "" {
+			u := &app.modpack_update
+			shown := min(len(u.changes), 5)
+			panel_h := (112 + f32(shown) * 20) * s
+			panel := Rect{r.x, y, w, panel_h}
+			draw_slot(g, .Panel, panel)
+			draw_text(g, &fonts.strong, fmt.tprintf("Update to %s", u.new_version_number), panel.x + 18 * s, panel.y + 15 * s, c.text)
+			adds, updates, removes, conflicts := 0, 0, 0, 0
+			for ch in u.changes {
+				switch ch.action {
+				case "add": adds += 1
+				case "remove": removes += 1
+				case "conflict": conflicts += 1
+				case: updates += 1
+				}
+			}
+			muted(fmt.tprintf("%d added  -  %d updated  -  %d removed  -  %d conflicts. Mods and configs you added stay in place.", adds, updates, removes, conflicts), panel.x + 18 * s, panel.y + 20 * s + fonts.strong.height)
+			cy := panel.y + 44 * s + fonts.strong.height
+			for ch, i in u.changes {
+				if i >= shown {break}
+				mark := "+" if ch.action == "add" else "-" if ch.action == "remove" else "!" if ch.action == "conflict" else "~"
+				color := c.success if ch.action == "add" else c.danger if ch.action == "remove" || ch.action == "conflict" else c.accent
+				draw_text(g, &fonts.body, mark, panel.x + 20 * s, cy, color)
+				label := ch.path
+				if ch.action == "conflict" {label = concat({label, "  ·  keeping your file"})}
+				muted(fit_text(&fonts.body, label, panel.w - 220 * s), panel.x + 40 * s, cy)
+				cy += 20 * s
+			}
+			if len(u.changes) > shown {muted(fmt.tprintf("...and %d more", len(u.changes) - shown), panel.x + 40 * s, cy)}
+			by := panel.y + panel.h - 46 * s
+			muted(fit_text(&fonts.body, "Pack files are replaced after you confirm.", panel.w - 210 * s), panel.x + 18 * s, by + 12 * s)
+			if button(g, fonts, t, "Update modpack", {panel.x + panel.w - 180 * s, by, 160 * s, 38 * s}, .Primary) && app.op.request == 0 {
+				op_start(send(struct {op, instance, version_id: string} {"apply_modpack_update", inst.id, u.new_version_id}), "Updating modpack", "modpack-update")
+			}
+			y += panel_h + 8 * s
+		}
 	}
 	ctl := setting_row({r.x, y, w, row_h}, "Game folder", inst.dir, 120 * s, Icon.Folder)
 	if button(g, fonts, t, "Open", ctl) {open_path(inst.dir)}
@@ -450,9 +489,7 @@ tab_overview :: proc(r: Rect, inst: Instance) {
 	y += row_h + 8 * s
 	ctl = setting_row({r.x, y, w, row_h}, "Export as modpack", "Save a Modrinth .mrpack others can import.", 120 * s, Icon.Share)
 	if button(g, fonts, t, "Export...", ctl) && app.op.request == 0 {
-		if path, picked := file_dialog(save = true, default_name = concat({inst.id, ".mrpack"})); picked {
-			op_start(send(struct {op, instance, path: string} {"export_modpack", inst.id, path}), "Exporting modpack")
-		}
+		open_dialog(.Export, inst.name, inst.id)
 	}
 	y += row_h + 28 * s
 
@@ -464,11 +501,16 @@ tab_overview :: proc(r: Rect, inst: Instance) {
 	scroll_end(g, t, "overview", r, y - offset - r.y)
 }
 
-update_for :: proc(e: Content_Entry) -> (string, bool) {
+update_info :: proc(e: Content_Entry) -> (Update_Info, bool) {
 	for u in app.updates {
-		if u.file_name == e.file_name && u.kind == e.kind {return u.version, true}
+		if u.file_name == e.file_name && u.kind == e.kind {return u, true}
 	}
-	return "", false
+	return {}, false
+}
+
+update_for :: proc(e: Content_Entry) -> (string, bool) {
+	u, ok := update_info(e)
+	return u.version, ok
 }
 
 // Mods, resource packs or shaders installed in the instance (`kind` indexes CONTENT_KINDS).
@@ -514,7 +556,12 @@ tab_content :: proc(r: Rect, inst: Instance, kind: int) {
 		visible := row.y + row.h >= list.y && row.y <= list.y + list.h
 		key := concat({e.kind, "/", e.file_name})
 		if !visible {
-			enabled := toggle(key, e.enabled, {row.x + row.w - 108 * s, row.y, 48 * s, row_h}, draw = false)
+			if u, has := update_info(e); has {
+				if icon_button(.Refresh, {row.x + row.w - 90 * s, row.y + (row_h - 36 * s) / 2, 36 * s, 36 * s}, concat({"update:", key}), framed = false, draw = false) && !busy {
+					op_start(send(struct {op, instance, project_id, version_id: string} {"apply_update", inst.id, u.project_id, u.version_id}), "Updating", u.project_id)
+				}
+			}
+			enabled := toggle(key, e.enabled, {row.x + row.w - 140 * s, row.y, 48 * s, row_h}, draw = false)
 			if enabled != e.enabled && !busy {
 				send(struct {
 					op, instance, kind, file_name: string,
@@ -532,7 +579,7 @@ tab_content :: proc(r: Rect, inst: Instance, kind: int) {
 		icon := f32(app.icons.cell)
 		draw_icon(g, e.icon_url, row.x + 10 * s, row.y + (row_h - icon) / 2)
 		tx := row.x + icon + 24 * s
-		text_w := row.w - (tx - row.x) - 140 * s
+		text_w := row.w - (tx - row.x) - 180 * s
 		text_color := c.text if e.enabled else c.text_muted
 		draw_text(g, &fonts.strong, fit_text(&fonts.strong, e.title, text_w), tx, row.y + row_h / 2 - fonts.strong.height - 1 * s, text_color)
 		detail := e.version if e.version != "" else e.file_name
@@ -542,7 +589,12 @@ tab_content :: proc(r: Rect, inst: Instance, kind: int) {
 		if v, has := update_for(e); has {
 			draw_text(g, &fonts.body, fit_text(&fonts.body, concat({"  ->  ", v}), text_w * 0.3), tx + dw, row.y + row_h / 2 + 2 * s, c.accent)
 		}
-		enabled := toggle(key, e.enabled, {row.x + row.w - 108 * s, row.y, 48 * s, row_h})
+		if u, has := update_info(e); has {
+			if icon_button(.Refresh, {row.x + row.w - 90 * s, row.y + (row_h - 36 * s) / 2, 36 * s, 36 * s}, concat({"update:", key}), framed = false) && !busy {
+				op_start(send(struct {op, instance, project_id, version_id: string} {"apply_update", inst.id, u.project_id, u.version_id}), "Updating", u.project_id)
+			}
+		}
+		enabled := toggle(key, e.enabled, {row.x + row.w - 140 * s, row.y, 48 * s, row_h})
 		if enabled != e.enabled && !busy {
 			send(struct {
 				op, instance, kind, file_name: string,

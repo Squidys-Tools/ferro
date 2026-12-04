@@ -25,7 +25,16 @@ Content_Entry :: struct {
 }
 
 Update_Info :: struct {
-	file_name, kind, version: string,
+	file_name, kind, version, project_id, version_id: string,
+}
+
+Modpack_Change :: struct {
+	action, path: string,
+}
+
+Modpack_Update :: struct {
+	instance, title, current_version, new_version_id, new_version_number, minecraft, loader: string,
+	changes: [dynamic]Modpack_Change,
 }
 
 Hit :: struct {
@@ -67,6 +76,7 @@ Dialog_Kind :: enum {
 	Delete_Backup, // confirm moving backup `title` of world `project_id` to the Recycle Bin
 	Rename_Skin, // rename the skin whose id is `project_id`
 	Delete_Skin, // confirm deleting the skin whose id is `project_id`
+	Export, // export options for `instance`
 }
 
 Dialog :: struct {
@@ -194,6 +204,9 @@ request_content :: proc(instance: string) {
 	clear(&app.content)
 	clear(&app.updates)
 	app.updates_checked = false
+	app.modpack_update.instance = ""
+	app.modpack_checked = false
+	replace(&app.modpack_for, "")
 	send(struct {op, instance: string} {"list_content", instance})
 }
 
@@ -254,16 +267,40 @@ handle_event :: proc(e: json.Object) {
 		send(struct {op: string} {"list_instances"})
 		if request == app.op.request {
 			duplicating := app.op.label == "Duplicating instance"
+			updated := app.op_project == "modpack-update"
 			app.op.request = 0
-			set_status(concat({"Duplicated as " if duplicating else "Created ", jstr(o, "name")}))
+			if updated {
+				set_status(concat({"Updated ", jstr(o, "name")}))
+				app.modpack_update.instance = ""
+				app.modpack_checked = false
+				replace(&app.content_for, "")
+			} else {
+				set_status(concat({"Duplicated as " if duplicating else "Created ", jstr(o, "name")}))
+			}
 		}
 	case "content":
-		if request == app.op.request {
+		matched := request == app.op.request
+		project := ""
+		label := ""
+		if matched {
+			project = app.op_project
+			label = app.op.label
 			app.op.request = 0
-			clear(&app.updates)
+			set_status("Content updated" if label == "Updating" else "Content installed")
 		}
 		if jstr(e, "instance") != app.content_for {
 			return
+		}
+		if matched {
+			if project == "" {
+				clear(&app.updates)
+			} else {
+				remove := -1
+				for u, i in app.updates {
+					if u.project_id == project {remove = i}
+				}
+				if remove >= 0 {ordered_remove(&app.updates, remove)}
+			}
 		}
 		a := store_reset(&app.content_store)
 		clear(&app.content)
@@ -282,6 +319,28 @@ handle_event :: proc(e: json.Object) {
 		}
 	case "local_content_installed":
 		queue_status(concat({"Installed ", jstr(e, "title"), " as ", jstr(e, "kind")}))
+	case "modpack_update":
+		if request == app.op.request {app.op.request = 0}
+		if jstr(e, "instance") == app.content_for || jstr(e, "instance") == app.modpack_update.instance || app.page == .Instance {
+			app.modpack_checked = true
+			replace(&app.modpack_for, jstr(e, "instance"))
+			app.modpack_update.instance = ""
+			clear(&app.modpack_update.changes)
+			if u, has_update := e["update"].(json.Object); has_update {
+				a := store_reset(&app.modpack_store)
+				app.modpack_update.instance = strings.clone(jstr(e, "instance"), a)
+				app.modpack_update.title = strings.clone(jstr(u, "title"), a)
+				app.modpack_update.current_version = strings.clone(jstr(u, "current_version"), a)
+				app.modpack_update.new_version_id = strings.clone(jstr(u, "new_version_id"), a)
+				app.modpack_update.new_version_number = strings.clone(jstr(u, "new_version_number"), a)
+				app.modpack_update.minecraft = strings.clone(jstr(u, "minecraft"), a)
+				app.modpack_update.loader = strings.clone(jstr(u, "loader"), a)
+				for v in jarr(u, "changes") {
+					co := v.(json.Object) or_continue
+					append(&app.modpack_update.changes, Modpack_Change{strings.clone(jstr(co, "action"), a), strings.clone(jstr(co, "path"), a)})
+				}
+			}
+		}
 	case "updates":
 		if request == app.op.request {app.op.request = 0}
 		if jstr(e, "instance") != app.content_for {
@@ -295,6 +354,8 @@ handle_event :: proc(e: json.Object) {
 				file_name = strings.clone(jstr(o, "file_name"), a),
 				kind = strings.clone(jstr(o, "kind"), a),
 				version = strings.clone(jstr(o, "new_version_number"), a),
+				project_id = strings.clone(jstr(o, "project_id"), a),
+				version_id = strings.clone(jstr(o, "new_version_id"), a),
 			})
 		}
 		app.updates_checked = true

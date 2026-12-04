@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -21,7 +23,7 @@ use crate::saves;
 use crate::servers;
 use crate::skins::{self, SkinEntry, SkinLibrary, SkinModel};
 use crate::modrinth::{Modrinth, SearchFilter, SearchResults, Version};
-use crate::mrpack;
+use crate::mrpack::{self, ExportOptions, ModpackUpdate};
 use crate::paths::Paths;
 use crate::settings::{self, InstanceChanges};
 
@@ -123,6 +125,8 @@ pub struct Core {
     /// Anything that downloads into the shared store or game files holds this for reading; cleanup holds it for
     /// writing, so it never deletes a file that's downloaded but not linked or recorded in a plan yet.
     storage_lock: tokio::sync::RwLock<()>,
+    /// Serialises launch preparation with modpack replacement for each instance.
+    instance_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Set for demo data roots; replaces every network source.
     demo: Option<Catalog>,
 }
@@ -136,6 +140,7 @@ impl Core {
             Err(_) => Config::default(),
         };
         let demo = if config.demo { Some(Catalog::load(&paths)?) } else { None };
+        mrpack::recover_updates(&paths)?;
         Ok(Self {
             paths,
             http: Default::default(),
@@ -145,6 +150,7 @@ impl Core {
             servers_lock: Default::default(),
             skins_lock: Default::default(),
             storage_lock: Default::default(),
+            instance_locks: Default::default(),
             demo,
         })
     }
@@ -155,6 +161,15 @@ impl Core {
 
     fn http(&self) -> &reqwest::Client {
         self.http.get_or_init(crate::download::client)
+    }
+
+    fn instance_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.instance_locks
+            .lock()
+            .expect("instance lock map")
+            .entry(id.to_string())
+            .or_default()
+            .clone()
     }
 
     fn meta(&self) -> Meta<'_> {
@@ -352,7 +367,7 @@ impl Core {
     }
 
     pub async fn launch(&self, instance: &str, account: Option<&str>, server: Option<&str>, verify: Verify, progress: &ProgressFn) -> Result<Launched> {
-        let instance = instance::find(&self.paths, instance)?;
+        let requested = instance::find(&self.paths, instance)?;
         let server = server.map(servers::ServerAddress::parse).transpose()?;
         let client_id = self.msa_client_id();
         let auth = {
@@ -365,11 +380,34 @@ impl Core {
             }
             auth
         };
-        if let Some(cat) = &self.demo {
-            return demo::launch(cat, &instance, server.as_ref(), progress).await;
+        let instance_lock = self.instance_lock(&requested.id);
+        let _instance_guard = instance_lock.lock().await;
+        let instance = instance::find(&self.paths, &requested.id)?;
+        let operation_lock = if instance.config.modpack.is_some() || mrpack::has_update_journal(&instance.dir) {
+            Some(mrpack::lock_instance_operation(&instance)?)
+        } else {
+            None
+        };
+        if operation_lock.is_some() {
+            mrpack::recover_instance_updates(&instance.dir)?;
         }
-        let _storage = self.storage_lock.read().await;
-        launch::launch(self.http(), &self.paths, &instance, &auth, server.as_ref(), verify, progress).await
+        let instance = if operation_lock.is_some() {
+            instance::find(&self.paths, &instance.id)?
+        } else {
+            instance
+        };
+        let mut launched = if let Some(cat) = &self.demo {
+            demo::launch(cat, &instance, server.as_ref(), progress).await?
+        } else {
+            let _storage = self.storage_lock.read().await;
+            launch::launch(self.http(), &self.paths, &instance, &auth, server.as_ref(), verify, progress).await?
+        };
+        let pid = launched.child.id();
+        if let Err(e) = instance::note_launch(&instance, pid) {
+            let _ = launched.child.kill();
+            return Err(e);
+        }
+        Ok(launched)
     }
 }
 
@@ -460,9 +498,27 @@ impl Core {
         Ok(manifest)
     }
 
+    /// Applies one update; dependencies stay dependencies.
+    pub async fn apply_update(&self, instance: &str, project: &str, version: &str, progress: &ProgressFn) -> Result<ContentManifest> {
+        let instance = self.instance(instance)?;
+        let manifest = {
+            let _storage = self.storage_lock.read().await;
+            let _guard = self.content_lock.lock().await;
+            match &self.demo {
+                Some(cat) => demo::install(cat, &self.paths, &instance, project, Some(version))?,
+                None => content::install(self.http(), &self.paths, &instance, Some(project), Some(version), false, progress).await?,
+            }
+        };
+        self.clean_store().await?;
+        Ok(manifest)
+    }
+
     pub async fn import_modpack(&self, path: &std::path::Path, progress: &ProgressFn) -> Result<Instance> {
         let _storage = self.storage_lock.read().await;
-        mrpack::import(self.http(), &self.paths, path, None, self.demo.is_some(), progress).await
+        match &self.demo {
+            Some(cat) => demo::import_modpack(cat, &self.paths, path, progress),
+            None => mrpack::import(self.http(), &self.paths, path, None, false, progress).await,
+        }
     }
 
     /// Copies an instance. Worlds (and their backups) are optional; store-backed content is hard-linked.
@@ -498,11 +554,41 @@ impl Core {
         Ok(instance)
     }
 
-    pub async fn export_modpack(&self, instance: &str, out: &std::path::Path) -> Result<()> {
+    pub async fn export_modpack(&self, instance: &str, out: &std::path::Path, options: ExportOptions) -> Result<()> {
         let instance = self.instance(instance)?;
         let out = out.to_path_buf();
         let _guard = self.content_lock.lock().await;
-        tokio::task::spawn_blocking(move || mrpack::export(&instance, &out)).await?
+        tokio::task::spawn_blocking(move || mrpack::export(&instance, &out, &options)).await?
+    }
+
+    pub async fn check_modpack_update(&self, instance: &str, progress: &ProgressFn) -> Result<Option<ModpackUpdate>> {
+        let instance = self.instance(instance)?;
+        match &self.demo {
+            Some(cat) => demo::check_modpack_update(cat, &instance),
+            None => mrpack::check_update(self.http(), &self.paths, &instance, progress).await,
+        }
+    }
+
+    pub async fn apply_modpack_update(&self, instance: &str, version: &str, progress: &ProgressFn) -> Result<Instance> {
+        let instance = self.instance(instance)?;
+        let instance_lock = self.instance_lock(&instance.id);
+        let _instance_guard = instance_lock.lock().await;
+        if instance::game_is_running(&instance) {
+            anyhow::bail!("close `{}` before updating its modpack", instance.config.name);
+        }
+        let _operation_lock = mrpack::lock_instance_operation(&instance)?;
+        mrpack::recover_instance_updates(&instance.dir)?;
+        let instance = instance::find(&self.paths, &instance.id)?;
+        let updated = {
+            let _storage = self.storage_lock.read().await;
+            let _guard = self.content_lock.lock().await;
+            match &self.demo {
+                Some(cat) => demo::apply_modpack_update(cat, &self.paths, &instance, version, progress)?,
+                None => mrpack::apply_update(self.http(), &self.paths, &instance, version, progress).await?,
+            }
+        };
+        self.clean_store().await?;
+        Ok(updated)
     }
 }
 
@@ -760,10 +846,10 @@ impl Core {
         Ok(instance.config)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn update_checks_are_opt_out() {
@@ -772,5 +858,196 @@ mod tests {
         assert!(config.check_updates);
         let config: Config = toml::from_str("check_updates = false").expect("opted-out config");
         assert!(!config.check_updates);
+    }
+
+    fn plant_pending_rollback(instance: &Instance, rel: &str) -> (PathBuf, PathBuf, Vec<u8>) {
+        let backup = instance.dir.join(".pack-update-test");
+        let journal = instance.dir.join(".pack-update-test.journal");
+        let target = instance.game_dir().join(rel);
+        let original = std::fs::read(&target).unwrap();
+        let backup_file = backup.join("files").join(rel);
+        std::fs::create_dir_all(backup_file.parent().unwrap()).unwrap();
+        std::fs::write(&backup_file, &original).unwrap();
+        std::fs::write(&target, b"partial replacement").unwrap();
+        let journal_json = serde_json::json!({
+            "committed": false,
+            "files": [[rel, true]],
+            "metadata": []
+        });
+        std::fs::write(&journal, serde_json::to_vec(&journal_json).unwrap()).unwrap();
+        (backup, journal, original)
+    }
+
+    fn stop_launched(mut launched: Launched) {
+        let pid = launched.child.id().to_string();
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid, "/T", "/F"])
+            .status();
+        let _ = launched.child.kill();
+        let _ = launched.child.wait();
+    }
+
+    #[tokio::test]
+    async fn modpack_update_recovers_a_pending_journal_before_retrying() {
+        let root = std::env::temp_dir().join(format!(
+            "ferro-update-pending-journal-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        demo::generate(&root, false).unwrap();
+        let core = Core::new(Some(root.clone())).unwrap();
+        let silent: ProgressFn = Arc::new(|_, _, _| {});
+        let update = core
+            .check_modpack_update("kitchen-sink", &silent)
+            .await
+            .unwrap()
+            .expect("kitchen sink is behind");
+        let added_path = update
+            .changes
+            .iter()
+            .find(|c| c.action == mrpack::ChangeAction::Add)
+            .expect("the demo update adds a file")
+            .path
+            .clone();
+        let instance = instance::find(&core.paths, "kitchen-sink").unwrap();
+        let rel = "config/user-added.toml";
+        let (backup, journal, original) = plant_pending_rollback(&instance, rel);
+        use std::os::windows::fs::OpenOptionsExt;
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(instance.game_dir().join(rel))
+            .unwrap();
+
+        let err = core
+            .apply_modpack_update("kitchen-sink", &update.new_version_id, &silent)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains(".pack-update-test"),
+            "the refused retry names the backup: {err:#}"
+        );
+        assert!(journal.exists());
+        assert!(backup.exists());
+
+        drop(locked);
+        let updated = core
+            .apply_modpack_update("kitchen-sink", &update.new_version_id, &silent)
+            .await
+            .unwrap();
+        assert_eq!(updated.config.modpack.as_ref().unwrap().version, update.new_version_number);
+        assert_eq!(
+            std::fs::read(instance.game_dir().join(rel)).unwrap(),
+            original,
+            "the pending rollback is recovered before the retry instead of after it"
+        );
+        assert!(!journal.exists());
+        assert!(!backup.exists());
+        assert!(instance.game_dir().join(&added_path).exists(), "the retry installed its new pack file");
+        let _restarted = Core::new(Some(root.clone())).unwrap();
+        assert!(
+            instance.game_dir().join(&added_path).exists(),
+            "restart recovery leaves the retried update's files intact"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn launch_recovers_a_pending_journal_before_starting() {
+        let root = std::env::temp_dir().join(format!(
+            "ferro-launch-pending-journal-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        demo::generate(&root, false).unwrap();
+        let core = Core::new(Some(root.clone())).unwrap();
+        let silent: ProgressFn = Arc::new(|_, _, _| {});
+        let instance = instance::find(&core.paths, "kitchen-sink").unwrap();
+        let rel = "config/user-added.toml";
+        let (backup, journal, original) = plant_pending_rollback(&instance, rel);
+        use std::os::windows::fs::OpenOptionsExt;
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(instance.game_dir().join(rel))
+            .unwrap();
+
+        let result = core
+            .launch("kitchen-sink", None, None, Verify::Size, &silent)
+            .await;
+        let err = match result {
+            Ok(launched) => {
+                stop_launched(launched);
+                panic!("launch must refuse a pending rollback that cannot be recovered");
+            }
+            Err(err) => err,
+        };
+        assert!(
+            format!("{err:#}").contains(".pack-update-test"),
+            "the refused launch names the backup: {err:#}"
+        );
+        assert!(journal.exists());
+        assert!(backup.exists());
+
+        drop(locked);
+        let launched = core
+            .launch("kitchen-sink", None, None, Verify::Size, &silent)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(instance.game_dir().join(rel)).unwrap(),
+            original,
+            "launching recovers the pending rollback first"
+        );
+        assert!(!journal.exists());
+        assert!(!backup.exists());
+        stop_launched(launched);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn modpack_update_waits_for_launch_preparation_and_sees_the_running_game() {
+        let root = std::env::temp_dir().join(format!(
+            "ferro-launch-update-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        demo::generate(&root, false).unwrap();
+        let core = Arc::new(Core::new(Some(root.clone())).unwrap());
+        let silent: ProgressFn = Arc::new(|_, _, _| {});
+        let update = core
+            .check_modpack_update("kitchen-sink", &silent)
+            .await
+            .unwrap()
+            .expect("kitchen sink is behind");
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_launch = entered.clone();
+        let launch_progress: ProgressFn = Arc::new(move |_, _, _| entered_launch.notify_one());
+        let launch_core = core.clone();
+        let launching = tokio::spawn(async move {
+            launch_core
+                .launch("kitchen-sink", None, None, Verify::Size, &launch_progress)
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        let err = core
+            .apply_modpack_update("kitchen-sink", &update.new_version_id, &silent)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("close `Kitchen Sink` before updating its modpack"),
+            "{err:#}"
+        );
+        let mut launched = tokio::time::timeout(std::time::Duration::from_secs(5), launching)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let pid = launched.child.id().to_string();
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid, "/T", "/F"])
+            .status();
+        let _ = launched.child.kill();
+        let _ = launched.child.wait();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

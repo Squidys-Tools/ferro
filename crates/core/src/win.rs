@@ -20,6 +20,22 @@ pub fn stop_inheriting_std_handles() {
     }
 }
 
+/// The process creation time as a raw Win32 FILETIME value, or None when the process doesn't exist (or can't be
+/// queried). Pairing this with the pid makes a stale pid file safe against pid reuse.
+pub fn process_creation_time(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() { return None; }
+        let mut creation: FILETIME = std::mem::zeroed();
+        let mut ignored: FILETIME = std::mem::zeroed();
+        let ok = GetProcessTimes(process, &mut creation, &mut ignored, &mut ignored, &mut ignored);
+        CloseHandle(process);
+        (ok != 0).then_some(((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
+    }
+}
+
 /// Moves a file or folder to the Recycle Bin, so deleting a world or screenshot can be undone.
 pub fn recycle(path: &std::path::Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
