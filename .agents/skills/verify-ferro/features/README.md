@@ -4,9 +4,9 @@ This folder is the maintained source for verifying what a ferro user can do. Rea
 
 ## Baseline preconditions
 
-- Fresh build: `powershell -File build.ps1`, then `verify.ps1 launch -Run <id>` (add `-Seed` when a feature needs an instance and an account).
+- Fresh build: `powershell -File build.ps1`, then `verify.ps1 launch -Run <id> -Demo`: the offline demo root (15 instances, 4 accounts, fake catalog and launches). Use a real root (no flag or `-Seed`) only when the change touches downloads, real Modrinth/Mojang data or the real JVM, and say which root you used.
 - `verify.ps1 doctor -Run <id>` passes with no WARN, at the default window size (client 1184x792 logical).
-- Network access to Mojang, Fabric/Quilt meta and Modrinth.
+- Real roots only: network access to Mojang, Fabric/Quilt meta and Modrinth.
 - Only drive windows started by this helper; never the user's `%APPDATA%\ferro` launcher.
 
 ## Driving conventions
@@ -30,10 +30,10 @@ Each feature file has an H1, one paragraph on the user-visible behaviour, then f
 
 ## Features
 
-- [Create an instance](./create-instance.md): New instance dialog from Home and Instances, scratch path with name/version/loader, the result on the Instances page and on disk. **Proven end to end on 2026-12-03.**
+- [Create an instance](./create-instance.md): New instance dialog from Home and Instances, scratch path with name/version/loader, the result on the Instances page and on disk. **Proven on a real root and on demo data, 2026-12-03.**
 - [Instance settings](./instance-settings.md): the instance Settings tab: rename, version/loader, memory, save/revert, persisted to `instance.toml`.
-- [Browse and install content](./browse-install.md): Browse page, target instance, kind tabs, Modrinth search, Install, and the Mods tab of the instance.
-- [Launch a game](./launch.md): Launch from Home/Instances/instance page, download progress, game mode (hide/tray), play stats.
+- [Browse and install content](./browse-install.md): Browse page, target instance, kind tabs, Modrinth search, Install with dependencies, and the Mods tab of the instance. **Proven on demo data, 2026-12-03.**
+- [Launch a game](./launch.md): Launch from Home/Instances/instance page, progress, running and closed states, play stats, crash exit, game mode (hide/tray). **Instance-page launch proven on demo data, 2026-12-03.**
 - [Delete an instance](./delete-instance.md): Overview danger zone, confirmation dialog, folder removed.
 - [Logs and crash help](./logs.md): the Logs tab: log picker, problems with fixes (install a missing mod), filters and search, live follow, the crash toast. Uses demo data (`ferro demo`). **Proven on demo data on 2026-12-03.**
 

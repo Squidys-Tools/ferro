@@ -1,6 +1,7 @@
 # Drives ferro-ui.exe for verification: an isolated data dir per run, synthetic input and screenshots.
 #
-#   verify.ps1 launch [-Run <id>] [-Seed]        build must already exist; starts the UI on .verify/<id>/data
+#   verify.ps1 launch [-Run <id>] [-Demo|-Seed]  build must already exist; starts the UI on .verify/<id>/data
+#                                                -Demo: offline demo root (`ferro demo`); -Seed: real network, 1 account + 1 instance
 #   verify.ps1 doctor  -Run <id>                 is this run's UI alive, ours, current and drivable?
 #   verify.ps1 act     -Run <id> [-Click x,y] [-DoubleClick x,y] [-Move x,y] [-Wheel n] [-Type text] [-Key Enter|Escape|Backspace] [-Shot name] [-Wait ms]
 #   verify.ps1 cli     -Run <id> -- <ferro args>  runs ferro.exe --root <run data>
@@ -11,7 +12,7 @@
 param(
   [Parameter(Position = 0, Mandatory)] [ValidateSet("launch", "doctor", "act", "cli", "stop")] [string]$Command,
   [string]$Run = "",
-  [switch]$Seed,
+  [switch]$Seed, [switch]$Demo,
   [object]$Click = "", [object]$DoubleClick = "", [object]$Move = "", [int]$Wheel = 0,
   [string]$Type = "", [ValidateSet("", "Enter", "Escape", "Backspace")] [string]$Key = "",
   [string]$Shot = "", [int]$Wait = 400, [int]$Repeat = 1,
@@ -98,6 +99,13 @@ switch ($Command) {
     }
     $data = Join-Path $dir "data"; $evidence = Join-Path $dir "evidence"
     New-Item -ItemType Directory -Force $evidence | Out-Null
+    if ($Seed -and $Demo) { throw "-Seed and -Demo are exclusive" }
+    if ($Demo) {
+      # `ferro demo` only replaces a folder carrying its own marker, so this can't wipe anything else.
+      $force = if (Test-Path (Join-Path $data ".ferro-demo")) { @("--force") } else { @() }
+      & $cliExe demo $data @force *>&1 | Out-File -Append (Join-Path $dir "seed.log")
+      if ($LASTEXITCODE -ne 0) { throw "ferro demo failed; see $dir\seed.log" }
+    }
     if ($Seed) {
       # Fast, offline-capable seed: an offline account and a vanilla instance (needs network for version metadata).
       & $cliExe --root $data account offline Verifier | Out-File -Append (Join-Path $dir "seed.log")
@@ -142,7 +150,8 @@ switch ($Command) {
       $s = Get-Scale $h
       Write-Output "ok   window: visible=$($W::IsWindowVisible($h)) client=$([int]($cr.R / $s))x$([int]($cr.B / $s)) logical, scale=$s"
     }
-    if (Test-Path $info.data) { Write-Output "ok   data: $($info.data)" } else { Write-Output "FAIL data: $($info.data) missing; the UI is not using this root"; $ok = $false }
+    $demo = (Test-Path (Join-Path $info.data "config.toml")) -and (Select-String -Quiet -Path (Join-Path $info.data "config.toml") -Pattern "^demo = true")
+    if (Test-Path $info.data) { Write-Output "ok   data: $($info.data) ($(if ($demo) { "demo: offline catalog, fake launches" } else { "real: network, real downloads" }))" } else { Write-Output "FAIL data: $($info.data) missing; the UI is not using this root"; $ok = $false }
     $list = & $cliExe --root $info.data list 2>&1
     Write-Output "ok   instances (CLI view of the same root):"; $list | ForEach-Object { Write-Output "       $_" }
     if (-not $ok) { exit 1 }
@@ -188,6 +197,11 @@ switch ($Command) {
     $info = Get-RunInfo $Run
     $p = Get-Process -Id $info.pid -ErrorAction SilentlyContinue
     if ($p -and $p.StartTime.Ticks -eq [long]$info.start_ticks) {
+      # Games it started (real java, or the demo's hidden cmd + ping) are its children: kill those trees first.
+      function Stop-Tree([int]$id) {
+        Get-CimInstance Win32_Process -Filter "ParentProcessId = $id" | ForEach-Object { Stop-Tree $_.ProcessId; Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; Write-Output "stopped child PID $($_.ProcessId) ($($_.Name))" }
+      }
+      Stop-Tree $p.Id
       $p.CloseMainWindow() | Out-Null
       if (-not $p.WaitForExit(5000)) { Stop-Process -Id $p.Id -Force }
       Write-Output "stopped PID $($info.pid)"

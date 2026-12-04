@@ -20,8 +20,8 @@ A user opens the New instance dialog, picks "Start from scratch", names the inst
 
 Preconditions:
 
-- A fresh run with an empty root (`launch` without `-Seed`); doctor passes.
-- Network access (the version list and loader versions come from Mojang/Fabric meta).
+- `launch -Run $r -Demo` (versions and loaders come from the demo catalog; the Home entry below needs an empty root, so use plain `launch` with network for that one). Doctor passes.
+- On a demo root, start from Instances (547,32, then New instance 752,96); Home shows the selected instance instead of the empty-state button.
 
 - **Open from Home.** `& $v act -Run $r -Click 120,474 -Shot 01-type-dialog`. The dialog "Choose a type" appears with "Start from scratch" outlined; the preview reads "New instance".
 - **Choose scratch.** `& $v act -Run $r -Click 938,620 -Shot 02-scratch-form` (Next). The title is "Start from scratch", "Give it a name to continue." shows bottom-left, and Create is dimmed.
@@ -37,4 +37,4 @@ Preconditions:
 - The preview colour in the dialog differs from the card colour afterwards. The tint is seeded from the id, and the preview uses a placeholder id. This is expected.
 - Creation is quick (no game files download until launch), but the toast fades after a few seconds. Shoot within about 2 s if the toast is part of the proof.
 - Typing needs the field focused: click it in the same or an earlier `act`. Text is ASCII only.
-- Verified 2026-12-03 at scale 1.0: all coordinates above were taken from that run's screenshots.
+- Verified 2026-12-03 at scale 1.0, on an empty real root (Home entry) and on a demo root (Instances entry; demo loader version Fabric 0.20.1, same as live). All coordinates above come from those runs' screenshots.

@@ -17,7 +17,7 @@ From an instance's Overview tab, the Danger zone's "Delete" button opens a confi
 
 Preconditions:
 
-- At least one instance (`launch -Seed` gives "Seeded").
+- `launch -Run $r -Demo` (15 instances; "Mod Hoarder" makes the freed-size toast meaningful, "Empty Instance" is the minimal case).
 
 - **Open.** Instances (547,32), double-click the card (155,276); the Overview tab is the default. `-Shot 50-overview`, then `-Click 1067,677 -Shot 51-confirm`. A modal dialog asks for confirmation; find its confirm and cancel buttons in the shot.
 - **Cancel.** Click the dialog's cancel button (or `-Key Escape`). `& $v cli -Run $r list` still shows the instance.

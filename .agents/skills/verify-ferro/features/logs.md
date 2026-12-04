@@ -17,7 +17,7 @@ An instance's Logs tab (second tab, like OneClient) shows its logs: the launcher
 
 ## Driving it with verify.ps1
 
-Preconditions: demo data in the run's data dir **before** `launch` (crash logs, crash reports, a 1,600-line log, and a Crash Test instance that really fails until its missing library is installed): `target\release\ferro.exe demo .verify/<id>/data`, then `launch -Run <id>`. Demo mode is offline by design; this is the one recipe that uses it instead of live services, because real crashes can't be produced on demand.
+Preconditions: `launch -Run <id> -Demo` (the demo root has crash logs, crash reports, a 1,600-line log, and a Crash Test instance that really fails until its missing library is installed). Real crashes can't be produced on demand, so this recipe has no real-root variant.
 
 - **Open.** Instances (547,32), double-click Crash Test (second card, 424,277), Logs tab (119,205), `-Wait 900 -Shot`. Expect the "Missing mod: Loom API" row with "Install Loom API" and 16 lines ending "Exiting with code 1".
 - **Fix and relaunch.** Click "Install Loom API" (about 1075,322), then Launch (1081,135) and `-Wait 3500`: the game output switches to a normal run and follows the bottom; the problem row is gone. Second view: `cli -Run <id> content crash-test` lists Loom API.

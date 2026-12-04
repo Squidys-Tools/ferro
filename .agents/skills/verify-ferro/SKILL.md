@@ -23,13 +23,19 @@ Helper: `.agents/skills/verify-ferro/verify.ps1` (below, `$v`). Every run lives 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1      # once, and after every source change (2-5 min cold)
 $v = ".agents/skills/verify-ferro/verify.ps1"
-& $v launch -Run <run-id>            # e.g. -Run create-1; omit for a timestamp id
-& $v launch -Run <run-id> -Seed      # also creates offline account "Verifier" + vanilla instance "Seeded" via the CLI first
+& $v launch -Run <run-id> -Demo      # DEFAULT: offline demo root (`ferro demo`), e.g. -Run browse-1; omit -Run for a timestamp id
+& $v launch -Run <run-id>            # empty root, real network (Mojang/Fabric/Quilt/Modrinth)
+& $v launch -Run <run-id> -Seed      # real network + offline account "Verifier" + vanilla instance "Seeded"
 ```
 
-`launch` refuses to start if `target\release\ferro-ui.exe` or `ferro.exe` is missing, sets `FERRO_HOME` to the run's `data/` for the child only, starts the UI and waits until (1) it has a main window and (2) the core has created `data/` (proof the DLL loaded and took our root). It prints `run`, `pid`, `scale`, `data`, `evidence`. Ready means usable: the Home page shows "Welcome to ferro" (empty root) or the selected instance (seeded). Take a `-Shot` right away to confirm it. The first screen fetches the Mojang version manifest into `data/meta`, so it needs network.
+`launch` refuses to start if `target\release\ferro-ui.exe` or `ferro.exe` is missing, sets `FERRO_HOME` to the run's `data/` for the child only, starts the UI and waits until (1) it has a main window and (2) the core has created `data/` (proof the DLL loaded and took our root). It prints `run`, `pid`, `scale`, `data`, `evidence`. Ready means usable: the Home page shows the selected instance (demo/seeded) or "Welcome to ferro" (empty root). Take a `-Shot` right away to confirm it.
 
-To seed more (a Fabric instance, a second account), run `launch` once to create the run, `stop -Run <id>`, run `& $v cli -Run <id> ...`, then `launch -Run <id>` again. The UI only reads instances at startup. An empty root needs no migrations. `-Seed` needs network (version metadata) and takes about 5 s.
+**Pick the root:**
+
+- `-Demo` is the default for UI and flow checks. `ferro demo` writes 15 instances (realistic to worst case: 400 mods, 96-character, non-ASCII and one-letter names, a crashing instance, modpacks), 4 offline accounts (default "DemoPlayer"), themes, logs, and a 233-project fake catalog. Its `config.toml` has `demo = true` and `on_launch = "keep_open"`, so the core answers every Mojang/loader/Modrinth query from the catalog, installs small fake jars, and fakes launches: a hidden `cmd` + `ping` that lives about 45 s (instances with a `demo-crash` file, like "Crash Test", exit with code 1 after about 4 s). Nothing touches the network, results are deterministic, and the top bar shows a "Demo data" badge. The badge shifts nothing else.
+- Real roots (no flag, or `-Seed`) are for changes to the network path itself: downloads, Java runtimes, real Modrinth/Mojang responses, a real JVM. They need network, and a first launch downloads about 1 GB.
+
+To seed more (a Fabric instance, a second account), run `launch` once to create the run, `stop -Run <id>`, run `& $v cli -Run <id> ...`, then `launch -Run <id>` again. The UI only reads instances at startup. An empty root needs no migrations. `-Seed` needs network (version metadata) and takes about 5 s. `-Demo` takes about 2 s and regenerates on relaunch with the same `-Run` (it only replaces a folder with its `.ferro-demo` marker), so `launch -Demo` on an existing run resets its data. Relaunch without `-Demo` to keep it (for example after a `stop`/`cli`/`launch` seeding round).
 
 Runs are isolated: each one has its own PID and data dir, so several can run side by side. Never drive a ferro window you didn't launch with this helper (the user's own launcher uses `%APPDATA%\ferro`, which holds real accounts and worlds). The helper always targets the PID recorded in `run.json`.
 
@@ -83,18 +89,18 @@ Put everything for a proof in `evidence/` with an ordered prefix (`00-home.png`,
 - **The action and the result**: a shot before the action (or of the filled-in form) and a shot of the resulting state, not only the end screen. Toasts (bottom-right) disappear after a few seconds, so shoot within about 2 s to catch them.
 - **A second, non-UI view of the side effect**: `& $v cli -Run <id> <cmd> *> $ev/NN-cli.txt` (add `"exit=$LASTEXITCODE"`), plus copies of the files the feature writes. The ones that matter are `data/instances/<id>/instance.toml`, `content.json`, `stats.json`, `logs/game-output.log`, `data/config.toml`, `data/themes/*.json` and `data/accounts.dat` (existence only, it is encrypted).
 - **The real user path**: click the UI. Don't create the state under test with the CLI and then screenshot it. The CLI is for preconditions and for the second view only.
-- **No mocks.** Modrinth, Mojang and Fabric/Quilt meta are live services; when they are down, report the failure instead of faking data. Microsoft sign-in can't be automated (it needs a browser and a Mojang-approved app id), so use offline accounts.
+- **No mocks beyond demo mode.** Demo mode is the core's own boundary: it swaps the network and the JVM for the catalog and a fake process, and the UI, core logic, files and events are real. Say in the report that a demo run doesn't cover downloads, real Modrinth data or a real game. On a real root, Modrinth, Mojang and Fabric/Quilt meta are live; when they are down, report the failure instead of faking data. Microsoft sign-in can't be automated (it needs a browser and a Mojang-approved app id), so use offline accounts.
 
 `$ev = (Get-Content .verify/<id>/run.json | ConvertFrom-Json).evidence`
 
 ## Cleanup
 
 ```powershell
-& $v stop -Run <id>          # closes this run's UI (WM_CLOSE, then kill after 5 s) and any java/javaw whose command line contains this run's data path
+& $v stop -Run <id>          # kills the UI's child process trees (a running game, real or demo), closes the UI (WM_CLOSE, then kill after 5 s), and kills any java/javaw whose command line contains this run's data path
 & $v stop -Run <id> -Purge   # ...and deletes .verify/<id>/data (runtimes, libraries, instances: can be GBs after a launch)
 ```
 
-`stop` only touches the PID in `run.json` (checked against its start time) and games started from this run's data dir. It never kills by process name. Evidence stays in `.verify/<id>/evidence/` and is never removed by the helper; delete old runs by hand when the user is done with them. Run `stop` after every failed attempt too, so no hidden window keeps running.
+`stop` only touches the PID in `run.json` (checked against its start time), that PID's descendants, and java started from this run's data dir. It never kills by process name. Evidence stays in `.verify/<id>/evidence/` and is never removed by the helper; delete old runs by hand when the user is done with them. Run `stop` after every failed attempt too, so no hidden window keeps running.
 
 `cargo clean` (run when a T3 thread settles) wipes `target/` but not `.verify/`.
 

@@ -23,7 +23,7 @@ The Settings tab of an instance page edits that instance's name, Minecraft versi
 
 Preconditions:
 
-- `launch -Seed` (instance "Seeded", vanilla) or an instance created through the UI; doctor passes.
+- `launch -Run $r -Demo`. "Custom Java" (Quilt, 2-8 GB, ZGC args, 1920x1080) exercises every field; "The Extremely Long Instance Name..." and "Ünïcödé Wörld ✨" are the worst cases for the name field. Or use an instance created through the UI. Doctor passes.
 
 - **Open.** `& $v act -Run $r -Click 547,32`, then `-DoubleClick 155,276`, then `-Click 422,205 -Wait 800 -Shot 11-settings`. Name field at 337,286, version arrows 580,378 / 624,378, loader segments Vanilla 130,470 / Fabric 337,470 / Quilt 543,470, loader version arrows 580,562 / 624,562, max memory slider track y=648 (x 28-648), min memory y=724.
 - **Rename.** `-Click 337,286`, then `-Key Backspace -Repeat 30`, then `-Type "Renamed"`. "Unsaved changes" appears next to Save at the bottom.
