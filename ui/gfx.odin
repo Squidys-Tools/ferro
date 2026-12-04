@@ -345,6 +345,11 @@ gfx_frame :: proc(g: ^Gfx, clear_color: Color, sync_interval: u32) {
 	if count > 0 {
 		g.ctx->DrawInstanced(4, u32(count), 0, 0)
 	}
-	g.swapchain->Present(sync_interval, {})
+	if g.swapchain->Present(sync_interval, {}) == DXGI_STATUS_OCCLUDED {
+		win.SetTimer(app.hwnd, OCCLUDED_TIMER, 250, nil)
+	}
 	clear_dynamic_array(&g.quads)
 }
+
+DXGI_STATUS_OCCLUDED :: dxgi.HRESULT(0x087A0001)
+OCCLUDED_TIMER :: 3
