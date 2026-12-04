@@ -26,11 +26,16 @@ pub fn read_manifest(target: &Path) -> Result<Option<InstallManifest>> {
     }
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("couldn't read install manifest {}", path.display()))?;
-    let mut manifest: InstallManifest = serde_json::from_str(&text)
+    let manifest: InstallManifest = serde_json::from_str(&text)
         .with_context(|| format!("install manifest {} is invalid", path.display()))?;
-    manifest
-        .files
-        .retain(|file| validate_archive_path(file).is_ok());
+    for file in &manifest.files {
+        validate_archive_path(file).map_err(|error| {
+            anyhow::anyhow!(
+                "install manifest {} has an unsafe file entry: {error}",
+                path.display()
+            )
+        })?;
+    }
     Ok(Some(manifest))
 }
 
@@ -89,6 +94,20 @@ mod tests {
         let manifest = read_manifest(&root).unwrap().unwrap();
         assert_eq!(manifest.version, "1.2.3");
         assert_eq!(manifest.files, vec!["ferro-ui.exe", "licenses/a.txt"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn manifest_rejects_drive_prefixed_entries() {
+        let root = temp_test_dir("manifest-tampered");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            manifest_path(&root),
+            r#"{"version":"1.0.0","files":["x/C:notes.txt"]}"#,
+        )
+        .unwrap();
+        let error = read_manifest(&root).unwrap_err().to_string();
+        assert!(error.contains("unsafe file entry"), "{error}");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

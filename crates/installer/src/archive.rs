@@ -1,6 +1,6 @@
 //! Tiny uncompressed payload format shared by the build script and the installer.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 pub const MAGIC: &[u8; 8] = b"FRINST01";
 
@@ -81,7 +81,8 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Archive paths are portable relative paths using `/`. Reject anything that could escape the target.
+/// Archive paths are portable relative paths using `/`. Reject anything that could escape the target
+/// or name a Windows device/alias instead of a real file.
 pub fn validate_archive_path(path: &str) -> Result<(), String> {
     if path.is_empty() || path.len() > 240 {
         return Err("payload path is empty or too long".to_string());
@@ -89,24 +90,60 @@ pub fn validate_archive_path(path: &str) -> Result<(), String> {
     if path.contains('\\') {
         return Err(format!("payload path {path:?} uses backslashes"));
     }
-    let as_path = Path::new(path);
-    if as_path.is_absolute()
-        || as_path
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_)))
-    {
-        return Err(format!(
-            "payload path {path:?} is not a plain relative file path"
+    for part in path.split('/') {
+        validate_component(path, part)?;
+    }
+    Ok(())
+}
+
+fn validate_component(path: &str, part: &str) -> Result<(), String> {
+    let invalid =
+        |reason: &str| format!("payload path {path:?} has invalid component {part:?}: {reason}");
+    if part.is_empty() || part == "." || part == ".." {
+        return Err(invalid("not a plain file name"));
+    }
+    if part.ends_with(['.', ' ']) {
+        return Err(invalid(
+            "trailing dots and spaces are not portable on Windows",
         ));
+    }
+    if part
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return Err(invalid("contains a Windows-reserved character"));
+    }
+    let stem = part
+        .split_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(part)
+        .to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || stem
+            .strip_prefix("COM")
+            .is_some_and(|n| n.len() == 1 && matches!(n.as_bytes()[0], b'1'..=b'9'))
+        || stem
+            .strip_prefix("LPT")
+            .is_some_and(|n| n.len() == 1 && matches!(n.as_bytes()[0], b'1'..=b'9'));
+    if device {
+        return Err(invalid("Windows device names are not real files"));
     }
     Ok(())
 }
 
 pub fn target_path(root: &Path, archive_path: &str) -> Result<PathBuf, String> {
     validate_archive_path(archive_path)?;
+    if !root.is_absolute() {
+        return Err(format!("install root {} is not absolute", root.display()));
+    }
     let mut out = root.to_path_buf();
     for part in archive_path.split('/') {
         out.push(part);
+    }
+    if !out.starts_with(root) {
+        return Err(format!(
+            "payload path {archive_path:?} escapes the install root"
+        ));
     }
     Ok(out)
 }
@@ -132,12 +169,21 @@ mod tests {
     }
 
     #[test]
-    fn archive_rejects_traversal() {
+    fn archive_rejects_traversal_and_windows_aliases() {
         for path in [
             "../evil.exe",
             "licenses/../evil.exe",
             "/evil.exe",
             "C:/evil.exe",
+            "x/C:notes.txt",
+            "x/CON",
+            "x/CON.txt",
+            "x/LPT1",
+            "x/a.",
+            "x/a ",
+            "x/a*b",
+            "x/a<b",
+            "x//a.txt",
             "a\\b.exe",
             "",
         ] {
@@ -147,6 +193,21 @@ mod tests {
             );
         }
         assert!(validate_archive_path("licenses/THIRD-PARTY.md").is_ok());
+    }
+
+    #[test]
+    fn target_path_stays_inside_an_absolute_install_root() {
+        let root = Path::new(if cfg!(windows) {
+            "C:\\install"
+        } else {
+            "/install"
+        });
+        assert_eq!(
+            target_path(root, "licenses/a.txt").unwrap(),
+            root.join("licenses").join("a.txt")
+        );
+        assert!(target_path(root, "x/C:notes.txt").is_err());
+        assert!(target_path(Path::new("relative"), "a.txt").is_err());
     }
 
     #[test]

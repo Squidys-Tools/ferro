@@ -8,7 +8,7 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegGetValueW, RegSetValueExW,
 };
 
-use crate::paths::{quiet_uninstall_command, uninstall_command};
+use crate::paths::{quiet_uninstall_command, same_process_path, uninstall_command};
 use crate::util::{string_from_wide, wide};
 
 pub const UNINSTALL_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Ferro";
@@ -131,7 +131,12 @@ fn set_dword(key: HKEY, name: &str, value: u32) -> Result<()> {
     Ok(())
 }
 
-pub fn remove_uninstall_entry() -> Result<()> {
+pub fn remove_uninstall_entry_for_target(target: &Path) -> Result<()> {
+    if !registered_install_location()
+        .is_some_and(|registered| same_process_path(&registered, target))
+    {
+        return Ok(());
+    }
     let subkey = wide(UNINSTALL_SUBKEY);
     let code = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, subkey.as_ptr()) };
     if code != ERROR_SUCCESS && code != 2 {

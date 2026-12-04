@@ -1,12 +1,14 @@
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject, UpdateWindow,
 };
-use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
     BST_CHECKED, ICC_PROGRESS_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx, PBM_SETPOS,
@@ -74,7 +76,29 @@ pub fn run_uninstall(target: PathBuf) -> Result<()> {
     run_window(Mode::Uninstall, target)
 }
 
+struct ComInit;
+
+impl ComInit {
+    fn new() -> Result<Self> {
+        let hr = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
+        if hr < 0 {
+            bail!(
+                "couldn't initialize COM for the installer UI (HRESULT 0x{:08x})",
+                hr as u32
+            );
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for ComInit {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
 fn run_window(mode: Mode, target: PathBuf) -> Result<()> {
+    let _com = ComInit::new()?;
     unsafe {
         let controls = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
