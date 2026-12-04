@@ -39,5 +39,6 @@ Each feature file has an H1, one paragraph on the user-visible behaviour, then f
 - [Servers](./servers.md): the instance Servers tab: `servers.dat` entries, live status, add/edit/remove, and direct server launch. Uses demo data. **Proven on demo data, 2026-12-04.**
 - [Instance management](./instance-management.md): duplicate instances, instance groups, persisted sorting, and drag/drop of `.mrpack` or local content files. **Proven on demo data, 2026-12-04.**
 - [Logs and crash help](./logs.md): the Logs tab: log picker, problems with fixes (install a missing mod), filters and search, live follow, the crash toast. Uses demo data (`ferro demo`). **Proven on demo data on 2026-12-03.**
+- [Window resizing](./resize.md): live layout while resizing from every edge, correct small/large/maximized layouts, minimize/restore and game-mode GPU restart. **Edge timings and window states proven on demo data, 2026-12-04.**
 
 Not mapped yet: modpack install/export, content updates, Accounts and Skins settings, Appearance and the theme editor, Storage cleanup, the account avatar menu's quick settings.

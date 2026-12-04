@@ -107,6 +107,7 @@ App :: struct {
 app: App
 
 TRAY_MESSAGE :: win.WM_APP + 1
+WVR_VALIDRECTS :: 0x0400
 
 replace :: proc(dst: ^string, src: string) {
 	delete(dst^)
@@ -309,7 +310,10 @@ wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lp
 		params.rgrc[0].top = top
 		// A maximised window extends past the screen by the frame thickness.
 		if win.IsZoomed(hwnd) {params.rgrc[0].top += frame_thickness(hwnd)}
-		return 0
+		// Direct3D repaints the whole client area on WM_SIZE, so none of the old bits are worth copying.
+		params.rgrc[1] = {}
+		params.rgrc[2] = {}
+		return WVR_VALIDRECTS
 	case win.WM_NCHITTEST:
 		hit := win.DefWindowProcW(hwnd, msg, wparam, lparam)
 		if hit != win.HTCLIENT {
@@ -338,9 +342,15 @@ wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lp
 		info.ptMinTrackSize = {i32(900 * ui.scale), i32(620 * ui.scale)}
 		return 0
 	case win.WM_SIZE:
-		gfx_resize(&app.gfx, u32(win.LOWORD(lparam)), u32(win.HIWORD(lparam)))
-		app.dirty = true
-		if app.gfx.rtv != nil {frame()} // keep painting during interactive resize
+		width, height := u32(win.LOWORD(lparam)), u32(win.HIWORD(lparam))
+		gfx_resize(&app.gfx, width, height)
+		if width != 0 && height != 0 {
+			app.dirty = true
+			if app.gfx.rtv != nil {
+				app.dirty = false
+				frame(0) // keep painting during interactive resize without waiting for a vblank
+			}
+		}
 		return 0
 	case win.WM_MOUSEMOVE:
 		ui.mouse = {f32(win.GET_X_LPARAM(lparam)), f32(win.GET_Y_LPARAM(lparam))}
@@ -424,10 +434,11 @@ wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lp
 	case win.WM_ERASEBKGND:
 		return 1
 	case win.WM_PAINT:
+		// The swapchain owns the pixels, so paint messages only validate the region; every real state change
+		// already marks the next frame dirty.
 		ps: win.PAINTSTRUCT
 		win.BeginPaint(hwnd, &ps)
 		win.EndPaint(hwnd, &ps)
-		app.dirty = true
 		return 0
 	case win.WM_DESTROY:
 		if app.game_mode {tray_icon(false)}
@@ -475,6 +486,7 @@ main :: proc() {
 		app.core_error = err
 	}
 
+	app.dirty = true
 	win.ShowWindow(app.hwnd, win.SW_SHOWDEFAULT)
 	// Idle costs nothing: the loop sleeps until input, a core event or a theme file change.
 	for {

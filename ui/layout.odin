@@ -114,7 +114,7 @@ advance_status_queue :: proc() {
 	delete(next)
 }
 
-frame :: proc() {
+frame :: proc(sync_interval: u32 = 1) {
 	if app.game_mode {
 		return
 	}
@@ -183,7 +183,7 @@ frame :: proc() {
 
 	icons_flush()
 	thumbs_flush()
-	gfx_frame(g, c.canvas)
+	gfx_frame(g, c.canvas, sync_interval)
 	ui_end_frame()
 	if ui.clicked {app.dirty = true}
 }

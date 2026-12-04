@@ -52,7 +52,7 @@ Minecraft launcher: Rust core + Odin UI, Windows-only for now. Scope: vanilla, F
 - UI screenshots / synthetic input: `powershell -File scripts/ui-shot.ps1 -ProcId <pid> [-Click "x,y"] [-Move "x,y"] [-Wheel -3] [-Type "text"] [-Out file.png]` (client-area coordinates; uses PrintWindow so it works without focus). Screenshots include the invisible resize frame: client x ≈ screenshot x - 7, y = screenshot y (no system title bar). `-Type` text starting with `-` needs a leading space (PowerShell reads it as a parameter).
 
 ## Notes
-- Known issue (to fix later): resizing the window is laggy (worst from the top edge; title-bar dragging is fine). Likely suspects: `WM_SIZE` resizes the swapchain and redraws synchronously on every step (`ResizeBuffers` + a full frame + `Present`), and a top-edge resize also moves the window each step.
+- Resize path: the swapchain is deliberately blt-model (`DXGI_SWAP_EFFECT_DISCARD`) because flip-model buffer rebinding stalled resizes. `WM_SIZE` resizes it and presents immediately with sync interval 0; ordinary frames still use interval 1. `WM_PAINT` only validates the region because state changes mark frames dirty, and `WM_NCCALCSIZE` returns empty `WVR_VALIDRECTS` so Windows does not copy stale client bits.
 - Rust toolchain is `x86_64-pc-windows-gnu`; Odin links with MSVC Build Tools 2022.
 - Dynamic CDS (`class_data_sharing`) is off by default: creating the archive at JVM exit hung Mojang's Java 25 runtime. The base CDS archive is generated per runtime (`-Xshare:dump`, lands in `bin/server/`).
 - Quilt's meta API is unordered and lists loaders that can't run new versions; versions are sorted newest-first in `meta::loader_versions`.

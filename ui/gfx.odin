@@ -80,13 +80,15 @@ gfx_init :: proc(g: ^Gfx, hwnd: win.HWND) -> (ok: bool) {
 	adapter->GetParent(dxgi.IFactory2_UUID, (^rawptr)(&factory))
 	defer factory->Release()
 
+	// A blt-model swapchain costs one copy per frame, but unlike a flip swapchain it does not unbind and
+	// rebind its buffers with DWM on every resize step.
 	desc := dxgi.SWAP_CHAIN_DESC1 {
 		Format      = .B8G8R8A8_UNORM,
 		SampleDesc  = {Count = 1},
 		BufferUsage = {.RENDER_TARGET_OUTPUT},
 		BufferCount = 2,
-		Scaling     = .NONE,
-		SwapEffect  = .FLIP_DISCARD,
+		Scaling     = .STRETCH,
+		SwapEffect  = .DISCARD,
 		AlphaMode   = .IGNORE,
 	}
 	if failed(factory->CreateSwapChainForHwnd((^dxgi.IUnknown)(g.device), hwnd, &desc, nil, nil, &g.swapchain)) {
@@ -294,7 +296,7 @@ gfx_set_atlas :: proc(g: ^Gfx, pixels: []u8, width, height: u32) {
 	texture->Release()
 }
 
-gfx_frame :: proc(g: ^Gfx, clear_color: Color) {
+gfx_frame :: proc(g: ^Gfx, clear_color: Color, sync_interval: u32) {
 	if g.rtv == nil || g.device == nil {
 		return
 	}
@@ -343,6 +345,11 @@ gfx_frame :: proc(g: ^Gfx, clear_color: Color) {
 	if count > 0 {
 		g.ctx->DrawInstanced(4, u32(count), 0, 0)
 	}
-	g.swapchain->Present(1, {})
+	if g.swapchain->Present(sync_interval, {}) == DXGI_STATUS_OCCLUDED {
+		win.SetTimer(app.hwnd, OCCLUDED_TIMER, 250, nil)
+	}
 	clear_dynamic_array(&g.quads)
 }
+
+DXGI_STATUS_OCCLUDED :: dxgi.HRESULT(0x087A0001)
+OCCLUDED_TIMER :: 3
