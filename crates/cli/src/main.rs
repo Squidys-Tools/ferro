@@ -110,6 +110,15 @@ enum Cmd {
     },
     /// Remove unused mods, libraries, assets and Java runtimes.
     Clean,
+    /// Write an offline demo data folder (fake instances, content, catalog, logs) for testing.
+    Demo {
+        /// Folder to create; only an existing demo folder can be replaced.
+        #[arg(default_value = ".dev-data/demo")]
+        dir: PathBuf,
+        /// Replace existing demo data.
+        #[arg(long)]
+        force: bool,
+    },
     /// Show or change an instance's settings.
     Settings {
         instance: String,
@@ -280,8 +289,16 @@ fn progress_bar() -> ProgressFn {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Runs before opening a core, which would create the default data folder.
+    if let Cmd::Demo { dir, force } = &cli.command {
+        let s = ferro_core::demo::generate(dir, *force)?;
+        println!("demo data in {}: {} instances, {} catalog projects, {} accounts", s.root.display(), s.instances, s.projects, s.accounts);
+        println!("use it with: --root \"{}\" (CLI) or FERRO_HOME=\"{}\" (UI)", s.root.display(), s.root.display());
+        return Ok(());
+    }
     let core = Core::new(cli.root)?;
     match cli.command {
+        Cmd::Demo { .. } => unreachable!("handled above"),
         Cmd::Versions { snapshots } => {
             for v in core.versions(snapshots).await? {
                 println!("{:<24} {}", v.id, v.kind);

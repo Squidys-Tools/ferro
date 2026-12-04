@@ -5,10 +5,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::{self, Account, AccountStore, DeviceCode};
 use crate::content::{self, ContentKind, ContentManifest, Update};
+use crate::demo::{self, Catalog};
 use crate::download::{ProgressFn, Verify};
 use crate::instance::{self, Instance, InstanceConfig, Loader, LoaderKind};
 use crate::launch::{self, Launched};
-use crate::meta::{LoaderVersion, Meta};
+use crate::meta::{LoaderVersion, Manifest, Meta};
 use crate::gc::{self, CleanReport};
 use crate::icons;
 use crate::modrinth::{Modrinth, SearchFilter, SearchResults, Version};
@@ -30,6 +31,9 @@ pub struct Config {
     pub on_launch: OnLaunch,
     /// Panel and dialog transition length in milliseconds (0 = instant).
     pub animation_ms: u32,
+    /// Demo data root (`ferro demo`): Modrinth, Mojang and loader queries come from `demo/catalog.json`, installs
+    /// write fake files, and launches start a short-lived stand-in process instead of the game.
+    pub demo: bool,
 }
 
 /// What the launcher window does once the game is running.
@@ -73,16 +77,19 @@ pub struct Core {
     /// Anything that downloads into the shared store or game files holds this for reading; cleanup holds it for
     /// writing, so it never deletes a file that's downloaded but not linked or recorded in a plan yet.
     storage_lock: tokio::sync::RwLock<()>,
+    /// Set for demo data roots; replaces every network source.
+    demo: Option<Catalog>,
 }
 
 impl Core {
     pub fn new(root: Option<PathBuf>) -> Result<Self> {
         let paths = Paths::resolve(root)?;
         std::fs::create_dir_all(&paths.root).with_context(|| format!("creating {}", paths.root.display()))?;
-        let config = match std::fs::read_to_string(paths.config()) {
+        let config: Config = match std::fs::read_to_string(paths.config()) {
             Ok(text) => toml::from_str(&text).context("parsing config.toml")?,
             Err(_) => Config::default(),
         };
+        let demo = if config.demo { Some(Catalog::load(&paths)?) } else { None };
         Ok(Self {
             paths,
             http: crate::download::client(),
@@ -90,11 +97,30 @@ impl Core {
             accounts_lock: Default::default(),
             content_lock: Default::default(),
             storage_lock: Default::default(),
+            demo,
         })
+    }
+
+    pub fn is_demo(&self) -> bool {
+        self.demo.is_some()
     }
 
     fn meta(&self) -> Meta<'_> {
         Meta { http: &self.http, paths: &self.paths }
+    }
+
+    async fn manifest(&self) -> Result<Manifest> {
+        match &self.demo {
+            Some(cat) => Ok(cat.manifest()),
+            None => self.meta().manifest(false).await,
+        }
+    }
+
+    async fn latest_loader(&self, kind: LoaderKind, minecraft: &str) -> Result<String> {
+        match &self.demo {
+            Some(cat) => demo::newest_stable(&cat.loader_versions(kind, minecraft)).with_context(|| format!("{} has no loader for Minecraft {minecraft}", kind.as_str())),
+            None => self.meta().latest_loader(kind, minecraft).await,
+        }
     }
 
     pub fn msa_client_id(&self) -> Option<String> {
@@ -114,7 +140,7 @@ impl Core {
     }
 
     pub async fn versions(&self, snapshots: bool) -> Result<Vec<VersionSummary>> {
-        let manifest = self.meta().manifest(false).await?;
+        let manifest = self.manifest().await?;
         Ok(manifest
             .versions
             .into_iter()
@@ -124,7 +150,10 @@ impl Core {
     }
 
     pub async fn loader_versions(&self, kind: LoaderKind, minecraft: &str) -> Result<Vec<LoaderVersion>> {
-        self.meta().loader_versions(kind, minecraft).await
+        match &self.demo {
+            Some(cat) => Ok(cat.loader_versions(kind, minecraft)),
+            None => self.meta().loader_versions(kind, minecraft).await,
+        }
     }
 
     /// Creates an instance. `minecraft` may be `latest`/`snapshot`; a missing loader version picks the newest stable one.
@@ -135,14 +164,14 @@ impl Core {
         loader: Option<LoaderKind>,
         loader_version: Option<String>,
     ) -> Result<Instance> {
-        let manifest = self.meta().manifest(false).await?;
+        let manifest = self.manifest().await?;
         let minecraft = manifest.find(minecraft)?.id.clone();
         let loader = match loader {
             None => Loader::Vanilla,
             Some(kind) => {
                 let version = match loader_version {
                     Some(v) => v,
-                    None => self.meta().latest_loader(kind, &minecraft).await?,
+                    None => self.latest_loader(kind, &minecraft).await?,
                 };
                 kind.with_version(version)
             }
@@ -229,6 +258,9 @@ impl Core {
             }
             auth
         };
+        if self.demo.is_some() {
+            return demo::launch(&instance, progress).await;
+        }
         let _storage = self.storage_lock.read().await;
         launch::launch(&self.http, &self.paths, &instance, &auth, verify, progress).await
     }
@@ -250,6 +282,9 @@ impl Core {
             (SearchKind::Shader, _) => ("shader", &[]),
         };
         let game_version = instance.as_ref().filter(|_| kind != SearchKind::Modpack).map(|i| i.config.minecraft.as_str());
+        if let Some(cat) = &self.demo {
+            return Ok(cat.search(query, project_type, game_version, loaders, offset, 20));
+        }
         let filter = SearchFilter { project_type, game_version, loaders };
         Modrinth { http: &self.http }.search(query, &filter, offset, 20).await
     }
@@ -257,6 +292,11 @@ impl Core {
     pub async fn content(&self, instance: &str) -> Result<ContentManifest> {
         let instance = self.instance(instance)?;
         let _guard = self.content_lock.lock().await;
+        if self.demo.is_some() {
+            let manifest = content::sync_local(&instance)?;
+            content::save(&instance, &manifest)?;
+            return Ok(manifest);
+        }
         content::sync(&self.http, &instance).await
     }
 
@@ -265,7 +305,10 @@ impl Core {
         let manifest = {
             let _storage = self.storage_lock.read().await;
             let _guard = self.content_lock.lock().await;
-            content::install(&self.http, &self.paths, &instance, Some(project), version, true, progress).await?
+            match &self.demo {
+                Some(cat) => demo::install(cat, &self.paths, &instance, project, version)?,
+                None => content::install(&self.http, &self.paths, &instance, Some(project), version, true, progress).await?,
+            }
         };
         self.clean_store().await?;
         Ok(manifest)
@@ -290,7 +333,10 @@ impl Core {
     pub async fn check_updates(&self, instance: &str) -> Result<Vec<Update>> {
         let instance = self.instance(instance)?;
         let _guard = self.content_lock.lock().await;
-        content::check_updates(&self.http, &instance).await
+        match &self.demo {
+            Some(cat) => demo::check_updates(cat, &instance),
+            None => content::check_updates(&self.http, &instance).await,
+        }
     }
 
     pub async fn apply_updates(&self, instance: &str, progress: &ProgressFn) -> Result<ContentManifest> {
@@ -298,7 +344,10 @@ impl Core {
         let manifest = {
             let _storage = self.storage_lock.read().await;
             let _guard = self.content_lock.lock().await;
-            content::apply_updates(&self.http, &self.paths, &instance, progress).await?
+            match &self.demo {
+                Some(cat) => demo::apply_updates(cat, &self.paths, &instance, progress)?,
+                None => content::apply_updates(&self.http, &self.paths, &instance, progress).await?,
+            }
         };
         self.clean_store().await?;
         Ok(manifest)
@@ -312,7 +361,10 @@ impl Core {
     pub async fn install_modpack(&self, project: &str, version: Option<&str>, progress: &ProgressFn) -> Result<Instance> {
         let instance = {
             let _storage = self.storage_lock.read().await;
-            mrpack::install_from_modrinth(&self.http, &self.paths, project, version, progress).await?
+            match &self.demo {
+                Some(cat) => demo::install_modpack(cat, &self.paths, project, version, progress)?,
+                None => mrpack::install_from_modrinth(&self.http, &self.paths, project, version, progress).await?,
+            }
         };
         // The downloaded .mrpack itself is no longer needed.
         self.clean_store().await?;
@@ -372,6 +424,12 @@ impl Core {
 
     /// Versions of a project, newest first. With an instance, only versions that run in it.
     pub async fn project_versions(&self, project: &str, instance: Option<&str>) -> Result<Vec<Version>> {
+        if let Some(cat) = &self.demo {
+            let Some(instance) = instance.map(|i| self.instance(i)).transpose()? else { return cat.versions(project, &[], None) };
+            let p = cat.project(project)?;
+            let loaders = ContentKind::from_project_type(&p.hit.project_type).map_or(&[][..], |k| k.loaders(&instance.config.loader));
+            return cat.versions(project, loaders, Some(&instance.config.minecraft));
+        }
         let mr = Modrinth { http: &self.http };
         let Some(instance) = instance.map(|i| self.instance(i)).transpose()? else {
             return mr.project_versions(project, &[], &[]).await;
@@ -401,7 +459,7 @@ impl Core {
         let mut instance = self.instance(id)?;
         let mut config = instance.config.clone();
         if let Some(minecraft) = &changes.minecraft {
-            config.minecraft = self.meta().manifest(false).await?.find(minecraft)?.id.clone();
+            config.minecraft = self.manifest().await?.find(minecraft)?.id.clone();
         }
         let minecraft_changed = config.minecraft != instance.config.minecraft;
         let wanted = match &changes.loader {
@@ -412,7 +470,7 @@ impl Core {
             config.loader = match wanted {
                 None => Loader::Vanilla,
                 Some((kind, requested)) => {
-                    let available = self.meta().loader_versions(kind, &config.minecraft).await?;
+                    let available = self.loader_versions(kind, &config.minecraft).await?;
                     let explicit = changes.loader.as_ref().and_then(|c| c.version.clone());
                     let version = match requested {
                         Some(v) if available.iter().any(|a| a.version == v) => v,

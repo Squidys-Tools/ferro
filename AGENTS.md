@@ -32,8 +32,15 @@ Minecraft launcher: Rust core + Odin UI, Windows-only for now. Scope: vanilla, F
   - Dialogs (version picker, delete confirmation) set `ui.modal`; `interact` ignores everything not drawn with `ui.in_modal`, including press state, so same-label buttons underneath can't steal clicks.
   - Game mode (`on_launch = hide`): on `launched` the UI hides the window, releases the D3D device (`gfx_shutdown`) and trims its working set; a tray icon or `game_exited` restores it.
 
+## Demo data (use this for UI and flow testing)
+- `ferro demo [dir] [--force]` (default `.dev-data/demo`) writes a complete offline data root; `scripts/demo.ps1` (t3.json "Run (demo data)") rebuilds, regenerates and opens the UI on it. Test UI changes against it rather than real data; the top bar shows a "Demo data" badge.
+- Contents (`crates/core/src/demo.rs`): 15 instances from realistic to worst case (Survival Plus with updates and disabled mods, Mod Hoarder with 130+ mods, Kitchen Sink and Skyblock modpacks with icons, Crash Test with a missing dependency + crash report, Empty Instance, a 96-character name, a non-ASCII name, a one-letter name, a snapshot, 1.8.9, custom Java/memory/window settings), play stats, game logs and `latest.log`, crash reports, worlds with icons, screenshots, 4 offline accounts, and themes (ink, neon, worst-case contrast/extremes, a photo background, a broken JSON file).
+- `config.toml` gets `demo = true`: the core then answers Mojang versions, loader versions, Modrinth search/versions/installs/updates/modpacks from `demo/catalog.json` (233 fake projects, icons pre-cached under `cache/icons`), writes fake files, and launches a hidden `cmd` process instead of the game (about 45 s; instances with a `demo-crash` file exit with code 1). Nothing touches the network.
+- Regenerating only replaces a folder containing the `.ferro-demo` marker, so it can never wipe real data. Generated content is deterministic (names hash to the same choices every run).
+- When adding a feature, extend the generator so the demo root exercises it (e.g. the log viewer reads the demo logs and crash reports).
+
 ## Commands
-- `t3.json` exposes Run (dev data) / Build / Test / Lint / Rebuild icons as T3 Code actions; `scripts/dev.ps1` builds and opens the UI on `.dev-data`. "Clean build output" (`cargo clean`, which also removes the Odin exe in `target/`) runs when a thread with its own worktree settles.
+- `t3.json` exposes Run (dev data) / Run (demo data) / Build / Test / Lint / Rebuild icons as T3 Code actions; `scripts/dev.ps1` builds and opens the UI on `.dev-data`. "Clean build output" (`cargo clean`, which also removes the Odin exe in `target/`) runs when a thread with its own worktree settles.
 - Build everything: `powershell -File build.ps1` (Odin lives at `%LOCALAPPDATA%\Programs\odin\odin.exe` if not on PATH).
 - Tests: `cargo test --workspace`; lint: `cargo clippy --workspace`.
 - Odin UI only: `odin build ui -out:target/release/ferro-ui.exe -subsystem:windows -o:speed` (needs `ferro.dll` next to the exe).

@@ -2,6 +2,7 @@ pub mod api;
 pub mod auth;
 pub mod content;
 pub mod core;
+pub mod demo;
 pub mod download;
 pub mod gc;
 pub mod icons;

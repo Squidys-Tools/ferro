@@ -249,7 +249,7 @@ pub enum Event {
     Launched { request: u64, pid: u32, timings: Timings },
     GameExited { request: u64, code: Option<i32> },
     /// `themes_dir` is where user theme files live (created if missing).
-    Config { request: u64, theme: Option<String>, on_launch: OnLaunch, animation_ms: u32, themes_dir: PathBuf, root: PathBuf },
+    Config { request: u64, theme: Option<String>, on_launch: OnLaunch, animation_ms: u32, themes_dir: PathBuf, root: PathBuf, demo: bool },
     /// `rgba` is base64 of `width` x `height` RGBA8 pixels.
     Image { request: u64, path: PathBuf, width: u32, height: u32, rgba: String },
     SearchResults { request: u64, hits: Vec<SearchHit>, offset: u32, total_hits: u32 },
@@ -536,7 +536,7 @@ fn emit_config(sink: &Sink, core: &Core, request: u64, config: crate::core::Conf
     let themes_dir = core.paths.root.join("themes");
     let _ = std::fs::create_dir_all(&themes_dir);
     let root = std::path::absolute(&core.paths.root).unwrap_or_else(|_| core.paths.root.clone());
-    sink.emit(Event::Config { request, theme: config.theme, on_launch: config.on_launch, animation_ms: config.animation_ms, themes_dir, root });
+    sink.emit(Event::Config { request, theme: config.theme, on_launch: config.on_launch, animation_ms: config.animation_ms, themes_dir, root, demo: core.is_demo() });
 }
 
 fn emit_content(sink: &Sink, request: u64, instance: String, manifest: &ContentManifest) {

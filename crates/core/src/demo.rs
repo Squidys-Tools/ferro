@@ -1,0 +1,1073 @@
+//! Demo data: a complete, offline data root for testing the launcher (by people and by agents) without touching
+//! real data or the network.
+//!
+//! `generate` writes instances (from realistic to worst-case), content, play stats, logs and crash reports, worlds,
+//! screenshots, offline accounts, themes and a fake Modrinth catalog with pre-cached icons. A root whose
+//! `config.toml` says `demo = true` then answers Modrinth, Mojang and loader queries from `demo/catalog.json`,
+//! installs fake files, and "launches" a short-lived hidden process instead of the game.
+
+use std::collections::{HashMap, HashSet};
+use std::io::Cursor;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha1::{Digest, Sha1};
+
+use crate::auth::{self, AccountStore};
+use crate::content::{self, ContentEntry, ContentKind, ContentManifest, Update, link_from_store, store_path};
+use crate::core::{Config, OnLaunch};
+use crate::download::ProgressFn;
+use crate::instance::{self, Instance, InstanceConfig, JavaSettings, Loader, LoaderKind, ModpackInfo, Resolution};
+use crate::launch::{Launched, Timings};
+use crate::meta::{Latest, LoaderVersion, Manifest, ManifestEntry, read_json, write_json};
+use crate::modrinth::{Dependency, DependencyType, Hashes, SearchHit, SearchResults, Version, VersionFile};
+use crate::paths::Paths;
+
+/// Present in every generated root; `generate` refuses to replace a folder without it.
+pub const MARKER: &str = ".ferro-demo";
+/// Marks an instance whose fake launch exits with an error.
+const CRASH_MARKER: &str = "demo-crash";
+/// `.invalid` never resolves, so nothing here can reach the network even if a demo URL leaks out.
+const HOST: &str = "https://demo.ferro.invalid";
+const GAME_VERSIONS: [&str; 6] = ["26.3", "26.2", "26.1.2", "1.21.11", "1.21.1", "1.20.1"];
+const DAY: u64 = 86_400;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Catalog {
+    pub minecraft: Vec<ManifestEntry>,
+    pub latest: Latest,
+    /// Loader versions by loader id (`fabric`, `quilt`), newest first.
+    pub loaders: HashMap<String, Vec<LoaderVersion>>,
+    pub projects: Vec<CatalogProject>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogProject {
+    #[serde(flatten)]
+    pub hit: SearchHit,
+    /// Newest first.
+    pub versions: Vec<Version>,
+}
+
+pub fn catalog_path(paths: &Paths) -> PathBuf {
+    paths.root.join("demo").join("catalog.json")
+}
+
+impl Catalog {
+    pub fn load(paths: &Paths) -> Result<Self> {
+        read_json(&catalog_path(paths)).context("demo mode is on but demo/catalog.json is missing; run `ferro demo` again")
+    }
+
+    pub fn manifest(&self) -> Manifest {
+        Manifest { latest: self.latest.clone(), versions: self.minecraft.clone() }
+    }
+
+    /// Loaders only exist for Minecraft 1.14 and later, like the real ones.
+    pub fn loader_versions(&self, kind: LoaderKind, minecraft: &str) -> Vec<LoaderVersion> {
+        let old = minecraft.strip_prefix("1.").and_then(|r| r.split('.').next()).and_then(|m| m.parse::<u32>().ok()).is_some_and(|m| m < 14);
+        if old { vec![] } else { self.loaders.get(kind.as_str()).cloned().unwrap_or_default() }
+    }
+
+    pub fn project(&self, id_or_slug: &str) -> Result<&CatalogProject> {
+        self.projects
+            .iter()
+            .find(|p| p.hit.project_id == id_or_slug || p.hit.slug == id_or_slug)
+            .ok_or_else(|| anyhow!("no demo project `{id_or_slug}`"))
+    }
+
+    pub fn search(&self, query: &str, project_type: &str, game_version: Option<&str>, loaders: &[&str], offset: u32, limit: u32) -> SearchResults {
+        let q = query.trim().to_lowercase();
+        let mut hits: Vec<&CatalogProject> = self
+            .projects
+            .iter()
+            .filter(|p| p.hit.project_type == project_type)
+            .filter(|p| q.is_empty() || [&p.hit.title, &p.hit.description, &p.hit.author].iter().any(|s| s.to_lowercase().contains(&q)))
+            .filter(|p| !compatible(p, loaders, game_version).is_empty())
+            .collect();
+        hits.sort_by_key(|p| (!q.is_empty() && !p.hit.title.to_lowercase().starts_with(&q), std::cmp::Reverse(p.hit.downloads)));
+        let total_hits = hits.len() as u32;
+        let hits = hits.into_iter().skip(offset as usize).take(limit as usize).map(|p| p.hit.clone()).collect();
+        SearchResults { hits, offset, limit, total_hits }
+    }
+
+    pub fn versions(&self, project: &str, loaders: &[&str], game_version: Option<&str>) -> Result<Vec<Version>> {
+        Ok(compatible(self.project(project)?, loaders, game_version).into_iter().cloned().collect())
+    }
+}
+
+/// Versions that run with any of `loaders` (empty = any) on `game_version` (None = any), newest first.
+fn compatible<'a>(p: &'a CatalogProject, loaders: &[&str], game_version: Option<&str>) -> Vec<&'a Version> {
+    p.versions
+        .iter()
+        .filter(|v| loaders.is_empty() || v.loaders.iter().any(|l| loaders.contains(&l.as_str())))
+        .filter(|v| game_version.is_none_or(|g| v.game_versions.iter().any(|x| x == g)))
+        .collect()
+}
+
+/// Newest release, or newest of anything when there's no release.
+fn pick<'a>(versions: &[&'a Version]) -> Option<&'a Version> {
+    versions.iter().find(|v| v.version_type == "release").or(versions.first()).copied()
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Demo-mode operations (the core calls these instead of the network)
+
+/// Installs a project (or a specific version) and its required dependencies from the catalog.
+pub fn install(cat: &Catalog, paths: &Paths, instance: &Instance, project: &str, version: Option<&str>) -> Result<ContentManifest> {
+    let mut manifest = content::sync_local(instance)?;
+    add(cat, paths, instance, &mut manifest, project, version, false)?;
+    finish(instance, manifest)
+}
+
+fn add(cat: &Catalog, paths: &Paths, instance: &Instance, manifest: &mut ContentManifest, project: &str, version: Option<&str>, dependency: bool) -> Result<()> {
+    let p = cat.project(project)?;
+    let kind = ContentKind::from_project_type(&p.hit.project_type)
+        .ok_or_else(|| anyhow!("{} is a {}, not something that installs into an instance", p.hit.title, p.hit.project_type))?;
+    if kind == ContentKind::Mod && instance.config.loader == Loader::Vanilla {
+        bail!("{} is a mod; vanilla instances can't load mods (create a Fabric or Quilt instance)", p.hit.title);
+    }
+    let existing = manifest.entries.iter().position(|e| e.project_id.as_deref() == Some(p.hit.project_id.as_str()));
+    if dependency && existing.is_some() {
+        return Ok(());
+    }
+    let v = match version {
+        Some(id) => p.versions.iter().find(|v| v.id == id).ok_or_else(|| anyhow!("{} has no version {id}", p.hit.title))?,
+        None => pick(&compatible(p, kind.loaders(&instance.config.loader), Some(&instance.config.minecraft)))
+            .ok_or_else(|| anyhow!("{} has no version for Minecraft {} with this loader", p.hit.title, instance.config.minecraft))?,
+    };
+    let game = instance.game_dir();
+    let (dependency, enabled) = match existing {
+        Some(i) => {
+            let old = manifest.entries.remove(i);
+            let _ = std::fs::remove_file(old.path(&game));
+            (old.dependency, old.enabled)
+        }
+        None => (dependency, true),
+    };
+    let file = v.primary_file().context("demo version without a file")?;
+    let store = store_path(paths, &file.hashes.sha1);
+    if !store.exists() {
+        std::fs::create_dir_all(store.parent().expect("store path has a parent"))?;
+        std::fs::write(&store, fake_file(&p.hit.slug, &v.version_number))?;
+    }
+    let requires: Vec<String> = v.dependencies.iter().filter(|d| d.dependency_type == DependencyType::Required).filter_map(|d| d.project_id.clone()).collect();
+    let entry = ContentEntry {
+        file_name: file.filename.clone(),
+        kind,
+        title: p.hit.title.clone(),
+        project_id: Some(p.hit.project_id.clone()),
+        version_id: Some(v.id.clone()),
+        version_number: Some(v.version_number.clone()),
+        sha1: file.hashes.sha1.clone(),
+        sha512: None,
+        size: file.size,
+        url: Some(file.url.clone()),
+        enabled,
+        dependency,
+        requires: requires.clone(),
+        identified: true,
+        icon_url: Some(p.hit.icon_url.clone().unwrap_or_default()),
+    };
+    link_from_store(&store, &entry.path(&game))?;
+    manifest.entries.push(entry);
+    for dep in requires {
+        add(cat, paths, instance, manifest, &dep, None, true)?;
+    }
+    Ok(())
+}
+
+fn finish(instance: &Instance, mut manifest: ContentManifest) -> Result<ContentManifest> {
+    manifest.entries.sort_by_key(|e| (e.kind as u8, e.title.to_lowercase()));
+    content::save(instance, &manifest)?;
+    Ok(manifest)
+}
+
+pub fn check_updates(cat: &Catalog, instance: &Instance) -> Result<Vec<Update>> {
+    let manifest = content::sync_local(instance)?;
+    let mut updates = Vec::new();
+    for e in &manifest.entries {
+        let Some(p) = e.project_id.as_deref().and_then(|id| cat.project(id).ok()) else { continue };
+        let newest = pick(&compatible(p, e.kind.loaders(&instance.config.loader), Some(&instance.config.minecraft)));
+        if let Some(v) = newest.filter(|v| Some(&v.id) != e.version_id.as_ref()) {
+            updates.push(Update {
+                file_name: e.file_name.clone(),
+                title: e.title.clone(),
+                kind: e.kind,
+                project_id: p.hit.project_id.clone(),
+                current: e.version_number.clone(),
+                new_version_id: v.id.clone(),
+                new_version_number: v.version_number.clone(),
+            });
+        }
+    }
+    Ok(updates)
+}
+
+pub fn apply_updates(cat: &Catalog, paths: &Paths, instance: &Instance, progress: &ProgressFn) -> Result<ContentManifest> {
+    let updates = check_updates(cat, instance)?;
+    let mut manifest = content::sync_local(instance)?;
+    let total = updates.len() as u64;
+    for (i, u) in updates.iter().enumerate() {
+        progress("updating", i as u64, total);
+        add(cat, paths, instance, &mut manifest, &u.project_id, Some(&u.new_version_id), false)?;
+    }
+    progress("updating", total, total);
+    finish(instance, manifest)
+}
+
+/// A modpack from the catalog becomes a new instance with its mods.
+pub fn install_modpack(cat: &Catalog, paths: &Paths, project: &str, version: Option<&str>, progress: &ProgressFn) -> Result<Instance> {
+    let p = cat.project(project)?;
+    if p.hit.project_type != "modpack" {
+        bail!("{} is a {}, not a modpack", p.hit.title, p.hit.project_type);
+    }
+    let v = match version {
+        Some(id) => p.versions.iter().find(|v| v.id == id).ok_or_else(|| anyhow!("{} has no version {id}", p.hit.title))?,
+        None => pick(&p.versions.iter().collect::<Vec<_>>()).context("modpack has no versions")?,
+    };
+    let minecraft = v.game_versions.first().cloned().context("modpack without a Minecraft version")?;
+    let kind = if v.loaders.iter().any(|l| l == "quilt") { LoaderKind::Quilt } else { LoaderKind::Fabric };
+    let loader_version = newest_stable(&cat.loader_versions(kind, &minecraft)).context("no loader for this Minecraft version")?;
+    let config = InstanceConfig {
+        name: p.hit.title.clone(),
+        minecraft,
+        loader: kind.with_version(loader_version),
+        java: JavaSettings::default(),
+        window: None,
+        modpack: Some(ModpackInfo {
+            name: p.hit.title.clone(),
+            version: v.version_number.clone(),
+            project_id: Some(p.hit.project_id.clone()),
+            version_id: Some(v.id.clone()),
+            icon_url: p.hit.icon_url.clone(),
+        }),
+    };
+    let instance = instance::create(paths, config)?;
+    // Packs are built from generated mod lists; keep the ones that actually run on the pack's version and loader.
+    let loaders = ContentKind::Mod.loaders(&instance.config.loader);
+    let mods: Vec<String> = v
+        .dependencies
+        .iter()
+        .filter_map(|d| d.project_id.clone())
+        .filter(|m| cat.project(m).is_ok_and(|p| !compatible(p, loaders, Some(&instance.config.minecraft)).is_empty()))
+        .collect();
+    let mut manifest = ContentManifest::default();
+    for (i, m) in mods.iter().enumerate() {
+        progress("modpack files", i as u64, mods.len() as u64);
+        add(cat, paths, &instance, &mut manifest, m, None, false)?;
+    }
+    progress("modpack files", mods.len() as u64, mods.len() as u64);
+    finish(&instance, manifest)?;
+    Ok(instance)
+}
+
+pub fn newest_stable(versions: &[LoaderVersion]) -> Option<String> {
+    versions.iter().find(|v| v.stable).or(versions.first()).map(|v| v.version.clone())
+}
+
+/// Pretends to prepare and start the game: progress events, a game log, and a hidden process that stays up for
+/// a while (or exits with code 1 for instances marked to crash).
+pub async fn launch(instance: &Instance, progress: &ProgressFn) -> Result<Launched> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let start = Instant::now();
+    for (stage, total) in [("checking files", 60u64), ("libraries", 12), ("assets", 30)] {
+        for done in 0..=total {
+            progress(stage, done, total);
+            tokio::time::sleep(Duration::from_millis(12)).await;
+        }
+    }
+    let crash = instance.dir.join(CRASH_MARKER).exists();
+    let log_path = instance.log_path();
+    std::fs::create_dir_all(log_path.parent().expect("log has a parent"))?;
+    let lines = if crash { crash_log(instance) } else { game_log(instance, &content::list(instance), now()) };
+    std::fs::write(&log_path, lines.join("\n") + "\n")?;
+    let script = if crash { "ping -n 4 127.0.0.1 >nul & exit /b 1" } else { "ping -n 46 127.0.0.1 >nul" };
+    let spawn = Instant::now();
+    let child = Command::new("cmd")
+        .args(["/d", "/c", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .context("starting the demo game process")?;
+    let prepare_ms = (spawn - start).as_millis() as u64;
+    Ok(Launched { child, timings: Timings { fast_path: false, prepare_ms, spawn_ms: spawn.elapsed().as_millis() as u64 } })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Generation
+
+pub struct Summary {
+    pub root: PathBuf,
+    pub instances: usize,
+    pub projects: usize,
+    pub accounts: usize,
+}
+
+/// Writes a fresh demo root at `root`. An existing folder is only replaced when it carries the demo marker and
+/// `force` is set, so this can never wipe real data.
+pub fn generate(root: &Path, force: bool) -> Result<Summary> {
+    let root = std::path::absolute(root)?;
+    if root.exists() && std::fs::read_dir(&root)?.next().is_some() {
+        if !root.join(MARKER).exists() {
+            bail!("{} isn't empty and isn't a demo folder; refusing to touch it", root.display());
+        }
+        if !force {
+            bail!("{} already has demo data; pass --force to regenerate it", root.display());
+        }
+        std::fs::remove_dir_all(&root).with_context(|| format!("removing {} (is the launcher still using it?)", root.display()))?;
+    }
+    std::fs::create_dir_all(&root)?;
+    std::fs::write(root.join(MARKER), "Generated by `ferro demo`. Safe to delete or regenerate.\n")?;
+    let paths = Paths { root: root.clone() };
+
+    let cat = build_catalog();
+    write_json(&catalog_path(&paths), &cat)?;
+    for p in &cat.projects {
+        if let Some(url) = &p.hit.icon_url {
+            cache_icon(&paths, url, &icon_png(seed(&p.hit.slug), 96))?;
+        }
+    }
+
+    let config = Config { demo: true, on_launch: OnLaunch::KeepOpen, ..Config::default() };
+    std::fs::write(paths.config(), toml::to_string_pretty(&config)?)?;
+
+    let names = ["DemoPlayer", "Alex_Builds", "x", "Sixteen_Chars_16"];
+    let accounts: Vec<auth::Account> = names.iter().map(|n| auth::offline(n)).collect();
+    let store = AccountStore { default: Some(accounts[0].uuid.clone()), accounts };
+    store.save(&paths)?;
+
+    let instances = generate_instances(&paths, &cat)?;
+    generate_themes(&paths)?;
+    Ok(Summary { root, instances, projects: cat.projects.len(), accounts: names.len() })
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+fn seed(s: &str) -> u64 {
+    // FNV-1a, so the same name always gives the same "random" choices.
+    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
+}
+
+fn slugify(title: &str) -> String {
+    let mut out = String::new();
+    for c in title.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let out = out.trim_end_matches('-').to_string();
+    if out.is_empty() { format!("project-{:x}", seed(title) % 0xffff) } else { out }
+}
+
+fn fake_file(slug: &str, version: &str) -> Vec<u8> {
+    format!("ferro demo file\nproject: {slug}\nversion: {version}\n").into_bytes()
+}
+
+fn sha1_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha1::digest(bytes))
+}
+
+struct Spec {
+    title: String,
+    project_type: &'static str,
+    description: String,
+    requires: Vec<String>,
+}
+
+const AUTHORS: [&str; 14] = [
+    "moddev42", "ferriswheel", "cobblecraft", "Lumen", "pixelpine", "quietfox", "Ana_Builds", "redstoneRay", "greyhaven", "TheOakTeam",
+    "mint", "Kestrel Studios", "voxelvera", "an-author-with-a-really-long-handle-for-testing",
+];
+
+const MODS: [(&str, &str); 44] = [
+    ("Swiftlight", "A rendering engine replacement that makes chunk rendering several times faster."),
+    ("Ferrite Render", "Memory and rendering optimisations for low-end machines."),
+    ("Calm Chunks", "Smoother chunk loading with fewer stutters when you fly fast."),
+    ("Better Sprint", "Toggle sprint, sprint while eating, and a configurable sprint key."),
+    ("Quiet Nights", "Tones down cave noises and ambient sounds at night."),
+    ("Hopper Tuner", "Faster, cheaper hoppers for big storage systems."),
+    ("Clear Skies", "Removes the horizon fog line and cleans up the sky renderer."),
+    ("Pocket Map", "A light minimap with waypoints and death markers."),
+    ("Tidy Inventory", "Sort chests and your inventory with a middle click."),
+    ("Mob Nameplates", "Health bars and names above mobs."),
+    ("Starlit Sky", "Prettier stars, constellations and a moon with phases."),
+    ("Deep Caves Expanded", "Larger, deeper cave systems with new underground biomes."),
+    ("Crop Rotation", "Right-click to harvest and replant crops."),
+    ("Smooth Zoom", "A spyglass-style zoom key with smooth scrolling."),
+    ("Item Tooltips+", "Durability, food values and enchantment descriptions in tooltips."),
+    ("Sound Physics Lite", "Simple echo and muffling depending on the space around you."),
+    ("Redstone Lens", "Shows signal strength and update order on redstone dust."),
+    ("Fast Leaves", "Culls hidden leaf faces for a big frame-rate boost in forests."),
+    ("Lazy Entities", "Ticks far-away entities less often."),
+    ("Biome Compass", "A compass that points to the nearest biome you pick."),
+    ("Villager Ledger", "Remembers every villager's trades."),
+    ("Chat Heads Mini", "Player heads next to chat messages."),
+    ("Armor HUD", "Your armour and its durability on screen."),
+    ("Waystones Lite", "Craftable waystones to teleport between."),
+    ("Copper Age", "More copper blocks, tools and oxidisation."),
+    ("Cozy Furniture", "Chairs, tables, lamps and shelves."),
+    ("Fishing Tales", "Dozens of new fish and a fishing journal."),
+    ("Torch Hit", "Set mobs on fire by hitting them with a torch in your off hand."),
+    ("Better Signs", "Edit signs after placing them and copy their text."),
+    ("Clean F3", "A tidier debug screen you can configure."),
+    ("Elytra Trails", "Cosmetic particle trails while gliding."),
+    ("Ore Glow", "Ores faintly glow in the dark."),
+    ("Recipe Book Plus", "Search and favourites for the recipe book."),
+    ("Snowy Pines", "Snow-covered spruce forests and frozen lakes."),
+    ("Ambient Birds", "Birds that fly around forests and plains."),
+    ("Packet Saver", "Reduces network traffic on servers."),
+    ("Mod List Menu", "Adds a list of installed mods to the title screen."),
+    ("Server Pinger", "Pings servers in the background so the list loads instantly."),
+    ("Durability Alert", "Warns you before a tool breaks."),
+    ("Coordinates HUD", "Coordinates, direction and biome in a corner of the screen."),
+    ("Light Overlay", "Shows where mobs can spawn."),
+    ("Bundle Preview", "Hover a bundle to see what's inside."),
+    ("Shulker Peek", "Shows the contents of shulker boxes in tooltips."),
+    ("Horse Stats", "Speed, jump height and health of horses at a glance."),
+];
+
+const PREFIXES: [&str; 10] = ["Tiny", "Better", "Smooth", "Lazy", "Quick", "Clear", "Cozy", "Deep", "Bright", "Silent"];
+const NOUNS: [&str; 15] = ["Chests", "Lanterns", "Bees", "Rails", "Maps", "Boats", "Doors", "Clouds", "Fog", "Particles", "Beds", "Farms", "Rivers", "Bridges", "Ladders"];
+
+const PACKS: [(&str, &str); 14] = [
+    ("Faithful Remix 32x", "The vanilla look at twice the resolution."),
+    ("Soft Vanilla", "Gentler colours for every block."),
+    ("Dark UI", "Dark menus, inventories and tooltips."),
+    ("Clear Glass", "Connected, borderless glass."),
+    ("Low Fire", "Lowers the fire overlay so you can see."),
+    ("Fresh Animations Lite", "Livelier mob animations."),
+    ("Better Leaves Pack", "Bushy leaves for every tree type."),
+    ("Crisp Fonts", "A sharper font for high-DPI screens."),
+    ("Short Swords", "Smaller held items."),
+    ("Quiet Menus", "Removes menu button click sounds."),
+    ("Pastel Ores", "Colour-coded ores that are easy to spot."),
+    ("Retro 8x", "Everything at 8x8."),
+    ("Night Mode", "Darker nights with brighter torches."),
+    ("Vanilla Tweaks Bundle", "A curated set of small fixes to vanilla textures."),
+];
+
+const SHADERS: [(&str, &str); 9] = [
+    ("Solar Shaders", "Realistic light, soft shadows and volumetric clouds."),
+    ("Mellow", "Warm, soft lighting that runs on laptops."),
+    ("Prism Lite", "Waving plants, water reflections and a light performance cost."),
+    ("Nocturne", "Moody nights and fog."),
+    ("Crystal Water", "Only changes water, nothing else."),
+    ("Toon Ink", "Cel-shaded outlines."),
+    ("Dawn", "Long golden hours."),
+    ("Potato Shaders", "Barely any cost; just nicer shadows."),
+    ("Overcast", "Grey skies and rain."),
+];
+
+const MODPACKS: [(&str, &str); 9] = [
+    ("Skyblock Remastered", "Start on an island in the sky with quests and a custom progression."),
+    ("Optimised Vanilla", "Vanilla, but faster: performance mods only."),
+    ("Cozy Village Life", "Farming, furniture and friendly villagers."),
+    ("Deep Dark Expedition", "Cave exploration with new biomes and bosses."),
+    ("Redstone Lab", "Tools for redstone engineers."),
+    ("Pocket Adventures", "A small pack for adventuring with friends."),
+    ("Speedrun Kit", "Practice tools for speedrunners."),
+    ("Builder's Toolbox", "Building helpers and decoration blocks."),
+    ("Kitchen Sink", "Everything at once, for testing big packs."),
+];
+
+fn specs() -> Vec<Spec> {
+    let mut out = Vec::new();
+    let lib = |title: &str, description: &str| Spec { title: title.into(), project_type: "mod", description: description.into(), requires: vec![] };
+    out.push(lib("Loom API", "Core library most mods need."));
+    out.push(lib("Config Screens", "Settings screens for other mods."));
+    out.push(lib("Kotlin for Loom", "Lets mods written in Kotlin run."));
+    for (i, (title, description)) in MODS.iter().enumerate() {
+        let mut requires = vec!["loom-api".to_string()];
+        if i % 3 == 0 {
+            requires.push("config-screens".into());
+        }
+        if i % 11 == 5 {
+            requires.push("kotlin-for-loom".into());
+        }
+        out.push(Spec { title: (*title).into(), project_type: "mod", description: (*description).into(), requires });
+    }
+    for p in PREFIXES {
+        for n in NOUNS {
+            out.push(Spec {
+                title: format!("{p} {n}"),
+                project_type: "mod",
+                description: format!("{} {} for anyone who wants their {} a little {}.", p, n.to_lowercase(), n.to_lowercase(), p.to_lowercase()),
+                requires: vec!["loom-api".into()],
+            });
+        }
+    }
+    // Worst cases for layout: a very long title and description, a one-letter title, non-ASCII, no description.
+    out.push(Spec {
+        title: "An Extraordinarily Long Mod Name That Definitely Will Not Fit On A Single Card Line".into(),
+        project_type: "mod",
+        description: "This description goes on and on so that every place it's shown has to wrap or cut it: it mentions performance, rendering, chunk loading, entity culling, memory use, the title screen, configuration files and more besides, and still keeps going well past two lines.".into(),
+        requires: vec!["loom-api".into()],
+    });
+    out.push(Spec { title: "X".into(), project_type: "mod", description: "A one-letter mod.".into(), requires: vec![] });
+    out.push(Spec { title: "Überwelt Ünïcode ✨".into(), project_type: "mod", description: "Accents, umlauts and an emoji in the name.".into(), requires: vec![] });
+    out.push(Spec { title: "No Description".into(), project_type: "mod", description: String::new(), requires: vec![] });
+    for (t, d) in PACKS {
+        out.push(Spec { title: t.into(), project_type: "resourcepack", description: d.into(), requires: vec![] });
+    }
+    for (t, d) in SHADERS {
+        out.push(Spec { title: t.into(), project_type: "shader", description: d.into(), requires: vec![] });
+    }
+    let mod_slugs: Vec<String> = out.iter().filter(|s| s.project_type == "mod").map(|s| slugify(&s.title)).collect();
+    for (i, (t, d)) in MODPACKS.iter().enumerate() {
+        let count = if *t == "Kitchen Sink" { 90 } else { 8 + (seed(t) % 18) as usize };
+        let start = (seed(t) as usize) % mod_slugs.len();
+        let requires = (0..count).map(|k| mod_slugs[(start + k * 7 + i) % mod_slugs.len()].clone()).collect::<HashSet<_>>().into_iter().collect();
+        out.push(Spec { title: (*t).into(), project_type: "modpack", description: (*d).into(), requires });
+    }
+    out
+}
+
+fn build_catalog() -> Catalog {
+    let mut projects = Vec::new();
+    for spec in specs() {
+        let slug = slugify(&spec.title);
+        let h = seed(&slug);
+        // Downloads spread over several orders of magnitude, like the real thing.
+        let downloads = 10f64.powf(2.0 + (h % 650) as f64 / 100.0) as u64;
+        let hit = SearchHit {
+            project_id: slug.clone(),
+            slug: slug.clone(),
+            title: spec.title.clone(),
+            description: spec.description.clone(),
+            author: AUTHORS[(h % AUTHORS.len() as u64) as usize].to_string(),
+            downloads,
+            project_type: spec.project_type.to_string(),
+            icon_url: Some(format!("{HOST}/icons/{slug}.png")),
+        };
+        let versions = build_versions(&slug, &spec, h);
+        projects.push(CatalogProject { hit, versions });
+    }
+
+    let releases = [
+        "26.3", "26.2", "26.1.2", "26.1.1", "26.1", "1.21.11", "1.21.10", "1.21.8", "1.21.5", "1.21.4", "1.21.1", "1.21", "1.20.6", "1.20.4", "1.20.1",
+        "1.19.4", "1.19.2", "1.18.2", "1.17.1", "1.16.5", "1.12.2", "1.8.9", "1.7.10",
+    ];
+    let mut minecraft = vec![entry("26.4-snapshot-2", "snapshot", 0), entry("26.4-snapshot-1", "snapshot", 6)];
+    minecraft.extend(releases.iter().enumerate().map(|(i, id)| entry(id, "release", 14 + i as u64 * 40)));
+    minecraft.push(entry("b1.7.3", "old_beta", 5000));
+    let stable = |v: &str, s: bool| LoaderVersion { version: v.into(), stable: s };
+    let loaders = HashMap::from([
+        ("fabric".to_string(), vec![stable("0.20.2-beta.1", false), stable("0.20.1", true), stable("0.20.0", true), stable("0.19.2", true)]),
+        ("quilt".to_string(), vec![stable("0.31.0-beta.2", false), stable("0.30.2", true), stable("0.30.1", true)]),
+    ]);
+    Catalog { minecraft, latest: Latest { release: "26.3".into(), snapshot: "26.4-snapshot-2".into() }, loaders, projects }
+}
+
+fn entry(id: &str, kind: &str, days_ago: u64) -> ManifestEntry {
+    ManifestEntry {
+        id: id.into(),
+        kind: kind.into(),
+        url: format!("{HOST}/versions/{id}.json"),
+        sha1: sha1_hex(id.as_bytes()),
+        release_time: date(days_ago),
+    }
+}
+
+/// An ISO date `days_ago` days before 2026-12-01.
+fn date(days_ago: u64) -> String {
+    let base = 1_796_083_200u64; // 2026-12-01T00:00:00Z
+    let t = base.saturating_sub(days_ago * DAY);
+    let days = t / DAY;
+    // Civil-from-days (Howard Hinnant), good for any date after 1970.
+    let z = days as i64 + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{}-{m:02}-{d:02}T12:00:00Z", if m <= 2 { y + 1 } else { y })
+}
+
+fn build_versions(slug: &str, spec: &Spec, h: u64) -> Vec<Version> {
+    // Libraries run everywhere, since so much depends on them.
+    let libraries = ["loom-api", "config-screens", "kotlin-for-loom"];
+    let (loaders, ext): (Vec<&str>, &str) = match spec.project_type {
+        "resourcepack" => (vec!["minecraft"], "zip"),
+        "shader" => (vec!["iris", "optifine"], "zip"),
+        "modpack" => (if h.is_multiple_of(3) { vec!["quilt"] } else { vec!["fabric"] }, "mrpack"),
+        _ if libraries.contains(&slug) => (vec!["fabric", "quilt"], "jar"),
+        _ if h.is_multiple_of(7) => (vec!["quilt"], "jar"),
+        _ if h.is_multiple_of(3) => (vec!["fabric", "quilt"], "jar"),
+        _ => (vec!["fabric"], "jar"),
+    };
+    // Most projects support the newest Minecraft; a quarter stop one version short, so filters have work to do.
+    let first = if h.is_multiple_of(4) && !libraries.contains(&slug) { 1 } else { 0 };
+    let span = if libraries.contains(&slug) { GAME_VERSIONS.len() } else { 2 + (h % 4) as usize };
+    let major = 1 + h % 4;
+    let mut minor = 2 + span as u64 * 2;
+    let mut versions = Vec::new();
+    let mut age = h % 20;
+    for (gi, gv) in GAME_VERSIONS.iter().enumerate().skip(first).take(span) {
+        // The newest Minecraft version gets two releases, so instances holding the older one see an update.
+        let count = if gi == first { 2 } else { 1 };
+        for k in 0..count {
+            let number = format!("{major}.{minor}.{}+{gv}", (h >> 8) % 5 + (count - k) as u64);
+            minor -= 1;
+            let filename = format!("{slug}-{number}.{ext}");
+            let bytes = fake_file(slug, &number);
+            let version_type = if gi == first && k == 0 && h.is_multiple_of(5) { "beta" } else { "release" };
+            versions.push(Version {
+                id: format!("{slug}-{number}"),
+                project_id: slug.to_string(),
+                name: number.clone(),
+                version_number: number,
+                version_type: version_type.into(),
+                game_versions: vec![gv.to_string()],
+                loaders: loaders.iter().map(|l| l.to_string()).collect(),
+                files: vec![VersionFile {
+                    url: format!("{HOST}/files/{filename}"),
+                    filename,
+                    primary: true,
+                    size: bytes.len() as u64,
+                    hashes: Hashes { sha1: sha1_hex(&bytes), sha512: None },
+                }],
+                dependencies: spec
+                    .requires
+                    .iter()
+                    .map(|r| Dependency { version_id: None, project_id: Some(r.clone()), dependency_type: DependencyType::Required })
+                    .collect(),
+                date_published: date(age),
+            });
+            age += 9 + h % 30;
+        }
+    }
+    versions
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Instances
+
+struct Plan<'a> {
+    name: &'a str,
+    minecraft: &'a str,
+    loader: Option<LoaderKind>,
+    /// Projects to install; `older` ones get their previous version, so updates show up.
+    content: Vec<String>,
+    older: usize,
+    disabled: usize,
+    /// (days since last played, total hours, sessions); None = never played.
+    played: Option<(u64, f64, u32)>,
+    modpack: Option<&'a str>,
+}
+
+fn generate_instances(paths: &Paths, cat: &Catalog) -> Result<usize> {
+    let mods_for = |loader: LoaderKind, minecraft: &str, skip: usize, count: usize| -> Vec<String> {
+        cat.projects
+            .iter()
+            .filter(|p| p.hit.project_type == "mod" && !["loom-api", "config-screens", "kotlin-for-loom"].contains(&p.hit.slug.as_str()))
+            .filter(|p| !compatible(p, ContentKind::Mod.loaders(&loader.with_version(String::new())), Some(minecraft)).is_empty())
+            .skip(skip)
+            .take(count)
+            .map(|p| p.hit.slug.clone())
+            .collect()
+    };
+    let of_type = |t: &str, count: usize| -> Vec<String> {
+        cat.projects.iter().filter(|p| p.hit.project_type == t).take(count).map(|p| p.hit.slug.clone()).collect()
+    };
+    let long_name = "The Extremely Long Instance Name That Keeps Going To Test Truncation Everywhere In The Launcher";
+    let mut plans = vec![
+        Plan { name: "Survival Plus", minecraft: "26.3", loader: Some(LoaderKind::Fabric), content: [mods_for(LoaderKind::Fabric, "26.3", 0, 38), of_type("resourcepack", 2)].concat(), older: 6, disabled: 3, played: Some((0, 37.4, 64)), modpack: None },
+        Plan { name: "Creative Builds", minecraft: "26.3", loader: None, content: of_type("resourcepack", 4), older: 1, disabled: 1, played: Some((1, 12.1, 20)), modpack: None },
+        Plan { name: "Speedrun Practice", minecraft: "1.21.11", loader: Some(LoaderKind::Fabric), content: mods_for(LoaderKind::Fabric, "1.21.11", 3, 6), older: 0, disabled: 0, played: Some((12, 3.2, 41)), modpack: None },
+        Plan { name: "Shader Showcase", minecraft: "26.3", loader: Some(LoaderKind::Fabric), content: [mods_for(LoaderKind::Fabric, "26.3", 0, 3), of_type("shader", 7)].concat(), older: 2, disabled: 2, played: Some((4, 6.8, 9)), modpack: None },
+        Plan { name: "Crash Test", minecraft: "26.3", loader: Some(LoaderKind::Fabric), content: mods_for(LoaderKind::Fabric, "26.3", 10, 5), older: 0, disabled: 0, played: Some((2, 0.1, 5)), modpack: None },
+        Plan { name: "Empty Instance", minecraft: "26.3", loader: None, content: vec![], older: 0, disabled: 0, played: None, modpack: None },
+        Plan { name: long_name, minecraft: "26.2", loader: Some(LoaderKind::Quilt), content: mods_for(LoaderKind::Quilt, "26.2", 0, 9), older: 1, disabled: 0, played: Some((40, 1.5, 3)), modpack: None },
+        Plan { name: "Ünïcödé Wörld ✨", minecraft: "1.20.1", loader: None, content: vec![], older: 0, disabled: 0, played: Some((200, 22.0, 30)), modpack: None },
+        Plan { name: "Mod Hoarder", minecraft: "26.3", loader: Some(LoaderKind::Fabric), content: mods_for(LoaderKind::Fabric, "26.3", 0, 400), older: 25, disabled: 12, played: Some((95, 412.0, 380)), modpack: None },
+        Plan { name: "Old School", minecraft: "1.8.9", loader: None, content: vec![], older: 0, disabled: 0, played: Some((730, 150.0, 210)), modpack: None },
+        Plan { name: "Snapshot Testing", minecraft: "26.4-snapshot-2", loader: None, content: vec![], older: 0, disabled: 0, played: Some((0, 0.4, 1)), modpack: None },
+        Plan { name: "Custom Java", minecraft: "26.3", loader: Some(LoaderKind::Quilt), content: mods_for(LoaderKind::Quilt, "26.3", 5, 4), older: 0, disabled: 0, played: Some((7, 2.0, 4)), modpack: None },
+        Plan { name: "A", minecraft: "26.3", loader: None, content: vec![], older: 0, disabled: 0, played: None, modpack: None },
+        Plan { name: "", minecraft: "", loader: None, content: vec![], older: 0, disabled: 0, played: Some((3, 18.5, 27)), modpack: Some("skyblock-remastered") },
+        Plan { name: "", minecraft: "", loader: None, content: vec![], older: 0, disabled: 0, played: None, modpack: Some("kitchen-sink") },
+    ];
+    let count = plans.len();
+    let silent: ProgressFn = std::sync::Arc::new(|_, _, _| {});
+    for plan in plans.drain(..) {
+        let instance = match plan.modpack {
+            Some(pack) => install_modpack(cat, paths, pack, None, &silent)?,
+            None => {
+                let loader = match plan.loader {
+                    None => Loader::Vanilla,
+                    Some(kind) => kind.with_version(newest_stable(&cat.loader_versions(kind, plan.minecraft)).context("demo loader")?),
+                };
+                let config = InstanceConfig { name: plan.name.into(), minecraft: plan.minecraft.into(), loader, java: JavaSettings::default(), window: None, modpack: None };
+                instance::create(paths, config)?
+            }
+        };
+        let mut manifest = content::sync_local(&instance)?;
+        let loaders_for = |kind: ContentKind| kind.loaders(&instance.config.loader);
+        for (i, slug) in plan.content.iter().enumerate() {
+            let p = cat.project(slug)?;
+            let kind = ContentKind::from_project_type(&p.hit.project_type).context("demo content kind")?;
+            let options = compatible(p, loaders_for(kind), Some(&instance.config.minecraft));
+            let version = if i < plan.older { options.get(1).map(|v| v.id.as_str()) } else { None };
+            if options.is_empty() {
+                continue;
+            }
+            add(cat, paths, &instance, &mut manifest, slug, version, false)?;
+        }
+        let manifest = finish(&instance, manifest)?;
+        let disable: Vec<(ContentKind, String)> =
+            manifest.entries.iter().filter(|e| !e.dependency).rev().take(plan.disabled).map(|e| (e.kind, e.file_name.clone())).collect();
+        for (kind, file) in disable {
+            content::set_enabled(&instance, kind, &file, false)?;
+        }
+        if let Some((days, hours, sessions)) = plan.played {
+            instance.update_stats(|s| {
+                s.last_played = now() - days * DAY - 3600;
+                s.play_seconds = (hours * 3600.0) as u64;
+                s.sessions = sessions;
+            })?;
+        }
+        extras(&instance, plan.played.is_some())?;
+    }
+    Ok(count)
+}
+
+/// Per-instance details: settings, logs, crash reports, worlds and screenshots.
+fn extras(instance: &Instance, played: bool) -> Result<()> {
+    let mut instance = instance.clone();
+    let game = instance.game_dir();
+    let name = instance.config.name.clone();
+    match name.as_str() {
+        "Custom Java" => {
+            instance.config.java = JavaSettings {
+                path: Some(PathBuf::from(r"C:\Program Files\Java\jdk-25\bin\javaw.exe")),
+                memory_min_mb: 2048,
+                memory_max_mb: 8192,
+                extra_args: vec!["-XX:+UseZGC".into(), "-XX:+ZGenerational".into()],
+                class_data_sharing: false,
+            };
+            instance.config.window = Some(Resolution { width: 1920, height: 1080 });
+            instance.save()?;
+        }
+        "Crash Test" => {
+            // Its required library is missing, matching the crash in its log.
+            let manifest = content::list(&instance);
+            if let Some(lib) = manifest.entries.iter().find(|e| e.project_id.as_deref() == Some("loom-api")) {
+                content::remove(&instance, lib.kind, &lib.file_name).ok();
+                let _ = std::fs::remove_file(lib.path(&game));
+            }
+            std::fs::write(instance.dir.join(CRASH_MARKER), "The demo launch of this instance exits with code 1.\n")?;
+            write_lines(&instance.log_path(), &crash_log(&instance))?;
+            write_lines(&game.join("crash-reports").join("crash-2026-11-29_18.44.10-client.txt"), &crash_report(&instance, "npe"))?;
+        }
+        "Mod Hoarder" => {
+            write_lines(&game.join("crash-reports").join("crash-2026-09-02_22.10.51-client.txt"), &crash_report(&instance, "oom"))?;
+        }
+        _ => {}
+    }
+    if played && !instance.dir.join(CRASH_MARKER).exists() {
+        write_lines(&instance.log_path(), &game_log(&instance, &content::list(&instance), now() - 3600))?;
+        write_lines(&game.join("logs").join("latest.log"), &game_log(&instance, &content::list(&instance), now() - 3600))?;
+    }
+    if played {
+        let h = seed(&name);
+        let worlds = ["New World", "Survival Base", "Creative Flat", "Hardcore Attempt 3", "Map Test (1)"];
+        for w in worlds.iter().take(1 + (h % worlds.len() as u64) as usize) {
+            let dir = game.join("saves").join(w);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("level.dat"), format!("ferro demo world: {w}\n"))?;
+            std::fs::write(dir.join("icon.png"), landscape_png(seed(w), 64, 64))?;
+        }
+        for i in 0..(h % 7) {
+            let shot = game.join("screenshots").join(format!("2026-11-{:02}_2{}.1{}.0{}.png", 1 + (h + i) % 28, i % 4, i % 6, i % 10));
+            std::fs::create_dir_all(shot.parent().expect("has parent"))?;
+            std::fs::write(shot, landscape_png(h.wrapping_add(i * 7919), 480, 270))?;
+        }
+    }
+    Ok(())
+}
+
+fn write_lines(path: &Path, lines: &[String]) -> Result<()> {
+    std::fs::create_dir_all(path.parent().expect("file has a parent"))?;
+    std::fs::write(path, lines.join("\n") + "\n")?;
+    Ok(())
+}
+
+fn clock(start: u64, offset: u64) -> String {
+    let t = (start + offset) % DAY;
+    format!("{:02}:{:02}:{:02}", t / 3600, t % 3600 / 60, t % 60)
+}
+
+fn loader_line(instance: &Instance) -> String {
+    match instance.config.loader.kind_and_version() {
+        Some((LoaderKind::Fabric, v)) => format!("Loading Minecraft {} with Fabric Loader {v}", instance.config.minecraft),
+        Some((LoaderKind::Quilt, v)) => format!("Loading Minecraft {} with Quilt Loader {v}", instance.config.minecraft),
+        None => format!("Starting Minecraft {}", instance.config.minecraft),
+    }
+}
+
+fn game_log(instance: &Instance, manifest: &ContentManifest, start: u64) -> Vec<String> {
+    let t = |s: u64| clock(start, s);
+    let mods: Vec<&ContentEntry> = manifest.entries.iter().filter(|e| e.kind == ContentKind::Mod && e.enabled).collect();
+    let mut out = vec![format!("[{}] [main/INFO]: {}", t(0), loader_line(instance))];
+    if !mods.is_empty() {
+        out.push(format!("[{}] [main/INFO]: Loading {} mods:", t(0), mods.len()));
+        out.extend(mods.iter().map(|m| format!("\t- {} {}", m.project_id.as_deref().unwrap_or("?"), m.version_number.as_deref().unwrap_or("?"))));
+    }
+    out.extend([
+        format!("[{}] [Render thread/INFO]: Environment: Environment[sessionHost=https://sessionserver.mojang.com, name=PROD]", t(2)),
+        format!("[{}] [Render thread/INFO]: Setting user: DemoPlayer", t(2)),
+        format!("[{}] [Render thread/INFO]: Backend library: LWJGL version 3.3.3+5", t(3)),
+        format!("[{}] [Render thread/WARN]: Missing sound for event: minecraft:item.goat_horn.play", t(5)),
+        format!("[{}] [Render thread/INFO]: Reloading ResourceManager: vanilla, file/Soft Vanilla.zip", t(6)),
+        format!("[{}] [Render thread/WARN]: Shader rendertype_entity_translucent_emissive could not find sampler named Sampler2", t(8)),
+        format!("[{}] [Render thread/INFO]: Sound engine started", t(9)),
+        format!("[{}] [Server thread/INFO]: Starting integrated minecraft server version {}", t(31), instance.config.minecraft),
+        format!("[{}] [Server thread/INFO]: Preparing level \"New World\"", t(32)),
+        format!("[{}] [Server thread/WARN]: Can't keep up! Is the server overloaded? Running 2043ms or 40 ticks behind", t(40)),
+        format!("[{}] [Render thread/INFO]: [CHAT] DemoPlayer joined the game", t(41)),
+        format!("[{}] [Render thread/ERROR]: Failed to load texture: modid:textures/item/missing.png", t(97)),
+        format!("[{}] [Render thread/INFO]: Stopping!", t(3600)),
+    ]);
+    out
+}
+
+fn crash_log(instance: &Instance) -> Vec<String> {
+    let start = now() - 2 * DAY;
+    let t = |s: u64| clock(start, s);
+    vec![
+        format!("[{}] [main/INFO]: {}", t(0), loader_line(instance)),
+        format!("[{}] [main/ERROR]: Incompatible mods found!", t(1)),
+        "net.fabricmc.loader.impl.FormattedException: Some of your mods are incompatible with the game or each other!".into(),
+        "A potential solution has been determined, this may resolve your problem:".into(),
+        "\t - Install loom-api, version 2.0.0 or later.".into(),
+        "More details:".into(),
+        "\t - Mod 'Calm Chunks' (calm-chunks) requires version 2.0.0 or later of mod 'Loom API' (loom-api), which is missing!".into(),
+        "\t - Mod 'Better Sprint' (better-sprint) requires any version of mod 'Loom API' (loom-api), which is missing!".into(),
+        "\tat net.fabricmc.loader.impl.FormattedException.ofLocalized(FormattedException.java:51)".into(),
+        "\tat net.fabricmc.loader.impl.FabricLoaderImpl.load(FabricLoaderImpl.java:202)".into(),
+        "\tat net.fabricmc.loader.impl.launch.knot.Knot.init(Knot.java:146)".into(),
+        "\tat net.fabricmc.loader.impl.launch.knot.KnotClient.main(KnotClient.java:23)".into(),
+        format!("[{}] [main/INFO]: Exiting with code 1", t(2)),
+    ]
+}
+
+fn crash_report(instance: &Instance, kind: &str) -> Vec<String> {
+    let (description, exception, frames) = match kind {
+        "oom" => (
+            "Unexpected error",
+            "java.lang.OutOfMemoryError: Java heap space",
+            vec!["\tat java.base/java.util.Arrays.copyOf(Arrays.java:3541)", "\tat net.minecraft.client.renderer.chunk.SectionRenderDispatcher.rebuild(SectionRenderDispatcher.java:211)"],
+        ),
+        _ => (
+            "Rendering overlay",
+            "java.lang.NullPointerException: Cannot invoke \"net.minecraft.client.renderer.texture.TextureAtlasSprite.contents()\" because \"sprite\" is null",
+            vec!["\tat com.example.oreglow.render.GlowRenderer.render(GlowRenderer.java:88)", "\tat net.minecraft.client.renderer.LevelRenderer.renderLevel(LevelRenderer.java:1312)"],
+        ),
+    };
+    let mut out = vec![
+        "---- Minecraft Crash Report ----".into(),
+        "// Who set us up the TNT?".into(),
+        String::new(),
+        "Time: 2026-11-29 18:44:10".into(),
+        format!("Description: {description}"),
+        String::new(),
+        exception.into(),
+    ];
+    out.extend(frames.iter().map(|f| f.to_string()));
+    out.extend([
+        String::new(),
+        "-- System Details --".into(),
+        format!("\tMinecraft Version: {}", instance.config.minecraft),
+        "\tOperating System: Windows 11 (amd64) version 10.0".into(),
+        "\tJava Version: 25, Microsoft".into(),
+        format!("\tMemory: 512 MB / {} MB up to {} MB", instance.config.java.memory_max_mb / 2, instance.config.java.memory_max_mb),
+    ]);
+    out
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Themes and images
+
+fn generate_themes(paths: &Paths) -> Result<()> {
+    let dir = paths.root.join("themes");
+    std::fs::create_dir_all(&dir)?;
+    let themes = [
+        (
+            "ink",
+            json!({
+                "name": "Ink", "canvas": "#f1ece1", "accent": "#1d1d1b",
+                "font": { "title_family": "georgia.ttf" },
+                "slots": {
+                    "window": { "effect": "paper", "strength": 1.0 },
+                    "hero": { "fill": "#e9e2d2", "border": "#f1ece1", "effect": "gradient", "strength": 0.0 },
+                    "logo": { "fill": "#1d1d1b", "effect": "enso" },
+                    "button.primary": { "fill": "#1d1d1b", "effect": "brush" },
+                    "tab:selected": { "fill": "#1d1d1b", "effect": "brush" },
+                    "content": { "fill": "#1d1d1b", "effect": "mountains", "strength": 0.08 },
+                    "icon": { "effect": "greyscale" }
+                }
+            }),
+        ),
+        (
+            "neon",
+            json!({
+                "name": "Neon", "canvas": "#0b0f1a", "accent": "#ff3bd4", "radius": 14,
+                "slots": {
+                    "card:hover": { "border": "#ff3bd4", "border_width": 1.5 },
+                    "card:selected": { "border": "#39f3ff", "border_width": 2 },
+                    "topbar": { "border": "#ff3bd455" },
+                    "hero": { "fill": "#2a0b3a", "border": "#0b0f1a", "effect": "gradient", "strength": 0.35 }
+                }
+            }),
+        ),
+        (
+            // Deliberately bad choices: low contrast, huge radius, thick borders. Text must stay readable.
+            "worst-case",
+            json!({
+                "name": "Worst case (contrast and extremes)", "canvas": "#777777", "accent": "#7a7a7a", "radius": 24, "spacing": 24,
+                "colors": { "text": "#808080", "text_muted": "#7d7d7d" },
+                "font": { "size": 22, "title_size": 40, "family": "not-a-real-font.ttf" },
+                "slots": { "button": { "border_width": 8, "radius": 999 }, "card": { "strength": 1.0 }, "dialog": { "radius": 0 } }
+            }),
+        ),
+        (
+            "photo",
+            json!({
+                "name": "Photo background", "canvas": "#101418", "accent": "#5fb3ff",
+                "slots": {
+                    "hero": { "image": "demo-background.png", "image_opacity": 0.55 },
+                    "panel": { "fill": "#101418cc" }
+                }
+            }),
+        ),
+    ];
+    for (id, theme) in themes {
+        std::fs::write(dir.join(format!("{id}.json")), serde_json::to_vec_pretty(&theme)?)?;
+    }
+    std::fs::write(dir.join("broken.json"), "{ \"name\": \"Broken theme\", \"canvas\": ")?;
+    std::fs::write(dir.join("demo-background.png"), landscape_png(42, 1280, 720))?;
+    Ok(())
+}
+
+fn cache_icon(paths: &Paths, url: &str, png: &[u8]) -> Result<()> {
+    let path = paths.root.join("cache").join("icons").join(hex::encode(Sha1::digest(url.as_bytes())));
+    std::fs::create_dir_all(path.parent().expect("cache path has a parent"))?;
+    std::fs::write(path, png)?;
+    Ok(())
+}
+
+fn hsv(h: f32, s: f32, v: f32) -> [u8; 3] {
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let (r, g, b) = match h as u32 {
+        0..60 => (c, x, 0.0),
+        60..120 => (x, c, 0.0),
+        120..180 => (0.0, c, x),
+        180..240 => (0.0, x, c),
+        240..300 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    [((r + m) * 255.0) as u8, ((g + m) * 255.0) as u8, ((b + m) * 255.0) as u8]
+}
+
+fn encode(img: image::RgbaImage) -> Vec<u8> {
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(img).write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png).expect("PNG encoding to memory");
+    out
+}
+
+/// A project icon: a coloured rounded square with one of a few simple shapes on it.
+fn icon_png(seed: u64, size: u32) -> Vec<u8> {
+    let hue = (seed % 360) as f32;
+    let bg = hsv(hue, 0.55, 0.75);
+    let fg = hsv((hue + 180.0) % 360.0, 0.25, 0.97);
+    let shape = (seed >> 9) % 4;
+    let n = size as f32;
+    let img = image::RgbaImage::from_fn(size, size, |x, y| {
+        let (fx, fy) = ((x as f32 + 0.5) / n - 0.5, (y as f32 + 0.5) / n - 0.5);
+        // Rounded-square mask.
+        let (qx, qy) = ((fx.abs() - 0.32).max(0.0), (fy.abs() - 0.32).max(0.0));
+        if (qx * qx + qy * qy).sqrt() > 0.16 {
+            return image::Rgba([0, 0, 0, 0]);
+        }
+        let r = (fx * fx + fy * fy).sqrt();
+        let on = match shape {
+            0 => r < 0.22,
+            1 => fx.abs() + fy.abs() < 0.26,
+            2 => ((fx + fy) * 10.0).rem_euclid(2.0) < 1.0 && r < 0.36,
+            _ => (r - 0.2).abs() < 0.05 || r < 0.07,
+        };
+        let c = if on { fg } else { bg };
+        image::Rgba([c[0], c[1], c[2], 255])
+    });
+    encode(img)
+}
+
+/// A simple landscape (sky, two ridges of hills, water) for screenshots, world icons and theme backgrounds.
+fn landscape_png(seed: u64, w: u32, h: u32) -> Vec<u8> {
+    let hue = (seed % 360) as f32;
+    let sky_top = hsv((hue + 200.0) % 360.0, 0.55, 0.55);
+    let sky_low = hsv((hue + 30.0) % 360.0, 0.35, 0.95);
+    let far = hsv((hue + 150.0) % 360.0, 0.35, 0.45);
+    let near = hsv((hue + 120.0) % 360.0, 0.55, 0.30);
+    let phase = (seed % 1000) as f32 / 100.0;
+    let lerp = |a: [u8; 3], b: [u8; 3], t: f32| -> [u8; 3] { std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t) as u8) };
+    let img = image::RgbaImage::from_fn(w, h, |x, y| {
+        let (u, v) = (x as f32 / w as f32, y as f32 / h as f32);
+        let ridge_far = 0.55 + 0.08 * (u * 9.0 + phase).sin() + 0.04 * (u * 23.0 + phase * 2.0).sin();
+        let ridge_near = 0.70 + 0.07 * (u * 5.0 + phase * 3.0).sin() + 0.03 * (u * 17.0).sin();
+        let c = if v > ridge_near { near } else if v > ridge_far { far } else { lerp(sky_top, sky_low, v / ridge_far) };
+        image::Rgba([c[0], c[1], c[2], 255])
+    });
+    encode(img)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_a_complete_offline_root_and_refuses_real_folders() {
+        let root = std::env::temp_dir().join(format!("ferro-demo-{}", uuid::Uuid::new_v4().simple()));
+        let summary = generate(&root, false).unwrap();
+        assert!(summary.instances >= 14 && summary.projects > 200);
+        let paths = Paths { root: root.clone() };
+        let instances = instance::list(&paths).unwrap();
+        assert_eq!(instances.len(), summary.instances);
+        let hoarder = instances.iter().find(|i| i.config.name == "Mod Hoarder").unwrap();
+        assert!(content::list(hoarder).entries.len() > 100);
+        // The content on disk matches the manifest, so a local sync keeps every entry.
+        assert_eq!(content::sync_local(hoarder).unwrap().entries.len(), content::list(hoarder).entries.len());
+        let cat = Catalog::load(&paths).unwrap();
+        assert!(!check_updates(&cat, hoarder).unwrap().is_empty(), "some content is one version behind");
+        assert!(cat.search("", "mod", Some("26.3"), &["fabric"], 0, 20).total_hits > 50);
+
+        assert!(generate(&root, false).is_err(), "existing demo data needs --force");
+        generate(&root, true).unwrap();
+        std::fs::remove_file(root.join(MARKER)).unwrap();
+        assert!(generate(&root, true).is_err(), "never replaces a folder without the marker");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dates_are_civil() {
+        assert_eq!(date(0), "2026-12-01T12:00:00Z");
+        assert_eq!(date(1), "2026-11-30T12:00:00Z");
+        assert_eq!(date(335), "2025-12-31T12:00:00Z");
+    }
+}

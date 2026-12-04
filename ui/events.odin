@@ -330,6 +330,7 @@ handle_event :: proc(e: json.Object) {
 		}
 		set_themes_dir(jstr(e, "themes_dir"))
 		replace(&app.root_dir, jstr(e, "root"))
+		app.demo = jbool(e, "demo")
 		app.animation_ms = int(jnum(e, "animation_ms"))
 		// The saved theme only applies at startup; later config events come from our own changes.
 		if theme := jstr(e, "theme"); theme != "" && !app.config_loaded && theme != app.theme_file {

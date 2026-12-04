@@ -28,6 +28,7 @@ App :: struct {
 	status_at:       time.Tick,
 	error:           string,
 	root_dir:        string,
+	demo:            bool, // the core runs on generated demo data (`ferro demo`)
 	// window chrome: the top bar doubles as the title bar, except over these rects
 	chrome_hot:      [dynamic]Rect,
 	topbar_h:        f32,

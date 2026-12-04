@@ -143,7 +143,7 @@ fn load(instance: &Instance) -> ContentManifest {
     read_json(&manifest_path(instance)).unwrap_or_default()
 }
 
-fn save(instance: &Instance, manifest: &ContentManifest) -> Result<()> {
+pub(crate) fn save(instance: &Instance, manifest: &ContentManifest) -> Result<()> {
     write_json(&manifest_path(instance), manifest)
 }
 

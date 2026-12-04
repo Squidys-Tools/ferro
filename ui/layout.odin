@@ -185,7 +185,14 @@ top_bar :: proc(W, pad: f32) {
 		draw_slot(g, .Logo, {pad - 4 * s, (h - size) / 2, size, size}, 0)
 		logo_x += size
 	}
-	draw_text(g, &fonts.title, "ferro", logo_x, (h - fonts.title.height) / 2, slot_text(.Logo))
+	logo_w := draw_text(g, &fonts.title, "ferro", logo_x, (h - fonts.title.height) / 2, slot_text(.Logo))
+	if app.demo {
+		// Always visible, so nobody mistakes demo data for their own.
+		label := "Demo data"
+		chip := Rect{logo_x + logo_w + 12 * s, (h - fonts.body.height - 8 * s) / 2, text_width(&fonts.body, label) + 16 * s, fonts.body.height + 8 * s}
+		outline(g, chip, {}, app.theme.colors.accent, 4 * s, s)
+		draw_text(g, &fonts.body, label, chip.x + 8 * s, chip.y + 4 * s, app.theme.colors.accent)
+	}
 
 	// Page navigation, centred in the window.
 	item_h := 36 * s
