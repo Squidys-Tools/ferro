@@ -281,6 +281,9 @@ derive_colors :: proc(canvas, accent: Color) -> Theme_Colors {
 enforce_contrast :: proc(c: ^Theme_Colors) {
 	c.text = readable(c.text, c.canvas, 7)
 	c.text_muted = readable(c.text_muted, c.canvas, 3.5)
+	// Accent is a control fill and a selection colour, so it has to stand out from the window too.
+	c.accent = readable(c.accent, c.canvas, 2)
+	c.accent_hover = readable(c.accent_hover, c.canvas, 2)
 	c.accent_text = readable(c.accent_text, c.accent, 4.5)
 }
 

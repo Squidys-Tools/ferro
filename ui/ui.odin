@@ -342,8 +342,9 @@ segmented :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, options: []string, selected
 		} else if hovered {
 			draw_slot(g, .Segmented_Item_Hover, inset(cell, 3 * ui.scale))
 		}
-		tw := text_width(&fonts.body, opt)
-		draw_text(g, &fonts.body, opt, cell.x + (w - tw) / 2, cell.y + (r.h - fonts.body.height) / 2, color)
+		label := fit_text(&fonts.body, opt, w - 8 * ui.scale)
+		tw := text_width(&fonts.body, label)
+		draw_text(g, &fonts.body, label, cell.x + (w - tw) / 2, cell.y + (r.h - fonts.body.height) / 2, color)
 	}
 	return result
 }

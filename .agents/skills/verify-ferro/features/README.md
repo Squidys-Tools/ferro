@@ -43,5 +43,9 @@ Each feature file has an H1, one paragraph on the user-visible behaviour, then f
 - [Skin library](./skins.md): Settings > Skins local PNG library, previews, classic/slim override, per-account selection, rename, delete and drag/drop import. **Proven on demo data, 2026-12-04.**
 - [Java management](./java.md): Settings > Java runtime list, repair/remove, detected system Java, and the instance Java picker with version warnings. **Proven on demo data on 2026-12-04.**
 - [Performance measurement](./performance.md): repeatable startup, memory, idle-CPU and binary-size measurement on demo data. **Proven on demo data, 2026-12-04.**
+- [Launcher General settings](./settings-general.md): game-start behaviour, animation duration, and the avatar menu quick settings. **Proven on demo data, 2026-12-04.**
+- [Appearance and the theme editor](./appearance-theme-editor.md): theme picker, broken/worst-case themes, Ctrl+Alt+A reset, live editor, slots, picking, save/import/export. **Proven on demo data, 2026-12-04.**
+- [Storage cleanup](./storage.md): cleanup of orphaned shared files, result text, and opening the launcher folder. **Proven on demo data, 2026-12-04.**
+- [Accounts and skins settings](./accounts.md): offline accounts, default/remove, Microsoft error path, avatar quick settings, Skins placeholder. **Proven on demo data, 2026-12-04.**
 
-Not mapped yet: modpack install/export, content updates, Accounts settings, Appearance and the theme editor, Storage cleanup, the account avatar menu's quick settings.
+Not mapped yet: modpack install/export, content updates.

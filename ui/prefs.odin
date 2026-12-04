@@ -33,7 +33,13 @@ SECTION_ICONS := [Section]Icon {
 }
 
 FERRO_VERSION :: "0.1.0"
-ON_LAUNCH_LABELS := [?]string{"Keep open", "Hide", "Close"}
+ON_LAUNCH_LABELS := [?]string{"Keep open", "Hide", "Exit"}
+
+device_code_control_widths :: proc(scale, code_w, copy_label_w: f32) -> (control_w, copy_w: f32) {
+	copy_w = max(90 * scale, copy_label_w + 28 * scale)
+	control_w = code_w + copy_w + 14 * scale
+	return
+}
 
 page_settings :: proc(r: Rect) {
 	g, t, fonts, s := &app.gfx, &app.theme, &app.fonts, ui.scale
@@ -73,7 +79,7 @@ page_settings :: proc(r: Rect) {
 	offset := scroll_begin(g, "settings", area)
 	ry := area.y + offset
 	w := area.w - 12 * s
-	row_h := 72 * s
+	row_h := max(72 * s, fonts.strong.height + fonts.body.height + 28 * s)
 	next :: proc(y: ^f32, h: f32) {y^ += h + 10 * ui.scale}
 
 	switch app.section {
@@ -92,7 +98,9 @@ page_settings :: proc(r: Rect) {
 		ry += 18 * s
 		section_label("MOTION", body.x + 2 * s, ry)
 		ry += fonts.strong.height + 10 * s
-		description := "Pages, tabs and dialogs fade in." if app.motion else "Windows animations are off, so these stay instant."
+		description := "Pages, tabs and dialogs fade in."
+		if !app.motion {description = "Windows animations are off, so these stay instant."}
+		else if app.animation_ms == 0 {description = "Pages, tabs and dialogs change instantly."}
 		ctl = setting_row({body.x, ry, w, row_h}, concat({"Panel animations  ·  ", "off" if app.animation_ms == 0 else concat({itoa(app.animation_ms), " ms"})}), description, 260 * s, Icon.Sun)
 		ms := slider(g, t, "animation", app.animation_ms, 0, 400, 25, ctl)
 		if ms != app.animation_ms {set_animation(ms)}
@@ -107,8 +115,9 @@ page_settings :: proc(r: Rect) {
 		ids := make([dynamic]string, context.temp_allocator)
 		append(&ids, DEFAULT_THEME_ID)
 		for n in app.theme_names {append(&ids, n)}
+		card_h := max(64 * s, fonts.strong.height + fonts.body.height + 24 * s)
 		for theme_id, i in ids {
-			card := Rect{body.x + f32(i % cols) * (cw + gap), ry + f32(i / cols) * (64 * s + gap), cw, 64 * s}
+			card := Rect{body.x + f32(i % cols) * (cw + gap), ry + f32(i / cols) * (card_h + gap), cw, card_h}
 			clicked, hovered, _ := interact(id(concat({"theme:", theme_id})), card)
 			current := app.theme_file == theme_id
 			draw_slot(g, .Card_Selected if current else (.Card_Hover if hovered else .Card), card)
@@ -118,7 +127,7 @@ page_settings :: proc(r: Rect) {
 			if current {glyph(g, .Check, card.x + card.w - 24 * s, card.y + card.h / 2, c.accent)}
 			if clicked && !current {choose_theme(theme_id)}
 		}
-		ry += f32((len(ids) + cols - 1) / cols) * (64 * s + gap) + 8 * s
+		ry += f32((len(ids) + cols - 1) / cols) * (card_h + gap) + 8 * s
 		ctl := setting_row({body.x, ry, w, row_h}, "Theme editor", "Change colours, fonts, images and effects with a live preview.", 200 * s, Icon.Edit)
 		if button(g, fonts, t, "Edit theme" if app.theme.owned else "Customise (copy)", ctl, .Primary) && app.themes_dir != "" {
 			editor_open()
@@ -167,9 +176,35 @@ page_settings :: proc(r: Rect) {
 		ry += 14 * s
 		section_label("ADD AN ACCOUNT", body.x + 2 * s, ry)
 		ry += fonts.strong.height + 10 * s
-		setting_row({body.x, ry, w, row_h}, "Microsoft account", "Coming later. Needed for online servers, Realms and skins.", 0, Icon.Person)
+		msa_info := "Needed for online servers, Realms and skins."
+		if app.device_code != "" {msa_info = "Open the page and enter the code below."}
+		else if app.msa_request != 0 {msa_info = "Talking to Microsoft..."}
+		ctl := setting_row({body.x, ry, w, row_h}, "Microsoft account", msa_info, 180 * s, Icon.Person)
+		label := "Open page" if app.device_code != "" else ("Waiting..." if app.msa_request != 0 else "Sign in")
+		if button(g, fonts, t, label, ctl, .Primary, "microsoft") {
+			if app.device_code != "" {
+				open_path(app.device_uri)
+			} else if app.msa_request == 0 {
+				replace(&app.error, "")
+				app.msa_request = send(struct {op: string} {"login_microsoft"})
+			}
+		}
 		next(&ry, row_h)
-		ctl := setting_row({body.x, ry, w, row_h}, "Offline account", "For development and singleplayer only.", 330 * s, Icon.Person)
+		if app.device_code != "" {
+			copy_label := "Copy"
+			control_w, copy_w := device_code_control_widths(s, text_width(&fonts.mono, app.device_code), text_width(&fonts.body, copy_label))
+			ctl = setting_row({body.x, ry, w, row_h}, "Sign-in code", "", control_w)
+			draw_text(g, &fonts.mono, app.device_code, ctl.x, ctl.y + (ctl.h - fonts.mono.height) / 2, c.text)
+			if button(g, fonts, t, copy_label, {ctl.x + ctl.w - copy_w, ctl.y, copy_w, ctl.h}, .Secondary, "msa-copy") {
+				if copy_to_clipboard(app.device_code) {
+					set_status("Copied sign-in code")
+				} else {
+					replace(&app.error, "Couldn't copy the sign-in code")
+				}
+			}
+			next(&ry, row_h)
+		}
+		ctl = setting_row({body.x, ry, w, row_h}, "Offline account", "For development and singleplayer only.", 330 * s, Icon.Person)
 		submitted := text_field(g, fonts, t, &app.offline_name, "Player name", {ctl.x, ctl.y, ctl.w - 90 * s, ctl.h})
 		name := strings.trim_space(strings.to_string(app.offline_name.text))
 		if (button(g, fonts, t, "Add", {ctl.x + ctl.w - 80 * s, ctl.y, 80 * s, ctl.h}) || submitted) && len(name) > 0 {

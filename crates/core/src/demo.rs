@@ -550,6 +550,7 @@ pub fn generate(root: &Path, force: bool) -> Result<Summary> {
     let instances = generate_instances(&paths, &cat)?;
     generate_skins(&paths, &store.accounts)?;
     generate_themes(&paths)?;
+    generate_cleanup_debris(&paths)?;
     Ok(Summary { root, instances, projects: cat.projects.len(), accounts: names.len() })
 }
 
@@ -1386,6 +1387,21 @@ fn generate_themes(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
+// Orphaned shared files, so Storage cleanup has something real but harmless to reclaim.
+fn generate_cleanup_debris(paths: &Paths) -> Result<()> {
+    let files = [
+        (paths.root.join("store").join("zz").join("orphan-mod.jar"), b"orphaned demo store file".as_slice()),
+        (paths.libraries().join("demo").join("orphan-library.jar"), b"orphaned demo library".as_slice()),
+        (paths.root.join("versions").join("demo-unused").join("demo-unused.jar"), b"orphaned demo client".as_slice()),
+        (paths.runtimes().join("orphan-runtime").join("bin").join("javaw.exe"), b"orphaned demo runtime".as_slice()),
+    ];
+    for (path, bytes) in files {
+        std::fs::create_dir_all(path.parent().expect("debris path has a parent"))?;
+        std::fs::write(path, bytes)?;
+    }
+    Ok(())
+}
+
 fn cache_icon(paths: &Paths, url: &str, png: &[u8]) -> Result<()> {
     let path = paths.root.join("cache").join("icons").join(hex::encode(Sha1::digest(url.as_bytes())));
     std::fs::create_dir_all(path.parent().expect("cache path has a parent"))?;
@@ -1501,6 +1517,14 @@ mod tests {
         assert!(detected.iter().any(|j| j.major == 8));
         assert_eq!(java_requirement("1.8.9").unwrap().major_version, 8);
         assert_eq!(java_requirement("26.4-snapshot-2").unwrap().component, "java-runtime-epsilon");
+        // The first cleanup removes the debris plus the two demo runtimes no instance uses (7 files each), nothing else.
+        let mut freed = crate::gc::clean_store(&paths).unwrap();
+        freed += crate::gc::clean_game_files(&paths).unwrap();
+        assert_eq!(freed.files, 4 + 2 * 7);
+        assert!(!root.join("store/zz/orphan-mod.jar").exists());
+        assert!(!root.join("runtimes/orphan-runtime").exists());
+        assert!(!root.join("runtimes/java-runtime-alpha").exists() && !root.join("runtimes/java-runtime-beta").exists());
+        assert!(root.join("runtimes/java-runtime-epsilon/bin/javaw.exe").exists());
 
         assert!(generate(&root, false).is_err(), "existing demo data needs --force");
         generate(&root, true).unwrap();
