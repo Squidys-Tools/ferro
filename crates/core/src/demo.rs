@@ -862,6 +862,11 @@ fn extras(cat: &Catalog, instance: &Instance, played: bool) -> Result<()> {
             std::fs::create_dir_all(shot.parent().expect("has parent"))?;
             std::fs::write(shot, landscape_png(h.wrapping_add(i * 7919), 480, 270))?;
         }
+        if name == "Mod Hoarder" {
+            demo_world_backup(&game, "New World", "2026-11-28 21-10-03")?;
+            demo_world_backup(&game, "New World", "2026-11-30 22-04-45")?;
+            demo_world_backup(&game, "Creative Flat", "2026-11-29 12-30-00")?;
+        }
     }
     write_demo_servers(&instance)?;
     Ok(())
@@ -893,6 +898,29 @@ fn write_demo_servers(instance: &Instance) -> Result<()> {
         _ => vec![],
     };
     if entries.is_empty() { Ok(()) } else { servers::write_entries(instance, &entries) }
+}
+/// A small backup zip in the same `<world> <date time>.zip` shape `Back up` makes, with a fixed demo timestamp.
+fn demo_world_backup(game: &Path, world: &str, stamp: &str) -> Result<()> {
+    let source = game.join("saves").join(world);
+    let out = game.join("backups").join(format!("{world} {stamp}.zip"));
+    std::fs::create_dir_all(out.parent().expect("zip has a parent"))?;
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&out)?);
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for entry in walkdir::WalkDir::new(&source).into_iter().flatten() {
+        let rel = entry.path().strip_prefix(&source)?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let inside = format!("{world}/{}", rel.to_string_lossy().replace('\\', "/"));
+        if entry.file_type().is_dir() {
+            zip.add_directory(inside, options)?;
+        } else {
+            zip.start_file(inside, options)?;
+            std::io::Write::write_all(&mut zip, &std::fs::read(entry.path())?)?;
+        }
+    }
+    zip.finish()?;
+    Ok(())
 }
 
 fn write_lines(path: &Path, lines: &[String]) -> Result<()> {
@@ -1173,6 +1201,7 @@ mod tests {
         assert!(!server_status("offline.demo.net").online);
         let hoarder = instances.iter().find(|i| i.config.name == "Mod Hoarder").unwrap();
         assert!(content::list(hoarder).entries.len() > 100);
+        assert_eq!(crate::saves::worlds(hoarder).iter().find(|w| w.name == "New World").map(|w| w.backup_count), Some(2));
         // The content on disk matches the manifest, so a local sync keeps every entry.
         assert_eq!(content::sync_local(hoarder).unwrap().entries.len(), content::list(hoarder).entries.len());
         let cat = Catalog::load(&paths).unwrap();

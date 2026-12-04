@@ -63,6 +63,8 @@ Dialog_Kind :: enum {
 	Delete_Save, // confirm moving world/screenshot `title` of `instance` to the Recycle Bin; `project_id` is the kind
 	Server, // add/edit a multiplayer server
 	Delete_Server, // confirm removing `title` from servers.dat
+	Restore_Backup, // choose how to restore backup `title` of world `project_id`
+	Delete_Backup, // confirm moving backup `title` of world `project_id` to the Recycle Bin
 }
 
 Dialog :: struct {
@@ -328,6 +330,8 @@ handle_event :: proc(e: json.Object) {
 		on_thumbnail(e)
 	case "world_backed_up":
 		on_world_backed_up(e, request)
+	case "world_restored":
+		on_world_restored(e, request)
 	case "loader_versions":
 		on_loader_versions(e, request)
 	case "image":
@@ -470,6 +474,7 @@ handle_event :: proc(e: json.Object) {
 		if request == app.saves.request {app.saves.request = 0; app.saves.loaded = true}
 		if request == app.servers.request {app.servers.request = 0; app.servers.loaded = true}
 		if request == app.saves.backup {app.saves.backup = 0; replace(&app.saves.backing, "")}
+		if request == app.saves.restore {app.saves.restore = 0; replace(&app.saves.restoring, "")}
 		if request == app.launch.request {app.launch.request = 0}
 		if request == app.op.request {app.op.request = 0}
 		if request == app.search_req {app.search_loading = false}

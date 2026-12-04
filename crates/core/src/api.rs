@@ -22,7 +22,7 @@ use crate::download::{ProgressFn, Verify};
 use crate::instance::{Instance, LoaderKind, PlayStats};
 use crate::launch::Timings;
 use crate::logs::{LogChunk, LogSource};
-use crate::saves::{Kind as SaveKind, Screenshot, World};
+use crate::saves::{Kind as SaveKind, RestoreMode, Screenshot, World};
 use crate::servers::ServerStatus;
 use crate::meta::LoaderVersion;
 use crate::modrinth::SearchHit;
@@ -198,6 +198,18 @@ pub enum Command {
         instance: String,
         world: String,
     },
+    RestoreBackup {
+        instance: String,
+        world: String,
+        backup: String,
+        mode: RestoreMode,
+    },
+    /// Moves one backup zip to the Recycle Bin.
+    DeleteBackup {
+        instance: String,
+        world: String,
+        backup: String,
+    },
     /// Moves a world or screenshot to the Recycle Bin.
     DeleteSave {
         instance: String,
@@ -356,6 +368,8 @@ pub enum Event {
     /// `rgba` is base64 of `width` x `height` RGBA8 pixels; empty when the image couldn't be read.
     Thumbnail { request: u64, instance: String, kind: SaveKind, name: String, width: u32, height: u32, rgba: String },
     WorldBackedUp { request: u64, instance: String, world: String, path: PathBuf },
+    /// `name` is the folder the backup was restored as (`world` again when replacing).
+    WorldRestored { request: u64, instance: String, world: String, backup: String, name: String, mode: RestoreMode },
     LogChunk {
         request: u64,
         instance: String,
@@ -648,6 +662,16 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
             let (c, i, w) = (core.clone(), instance.clone(), world.clone());
             let path = tokio::task::spawn_blocking(move || c.backup_world(&i, &w)).await??;
             sink.emit(Event::WorldBackedUp { request, instance, world, path });
+        }
+        Command::RestoreBackup { instance, world, backup, mode } => {
+            let (c, i, w, b) = (core.clone(), instance.clone(), world.clone(), backup.clone());
+            let name = tokio::task::spawn_blocking(move || c.restore_backup(&i, &w, &b, mode)).await??;
+            sink.emit(Event::WorldRestored { request, instance: instance.clone(), world, backup, name, mode });
+            emit_saves(sink, core, request, instance).await?;
+        }
+        Command::DeleteBackup { instance, world, backup } => {
+            core.delete_backup(&instance, &world, &backup)?;
+            emit_saves(sink, core, request, instance).await?;
         }
         Command::DeleteSave { instance, kind, name } => {
             core.delete_save(&instance, kind, &name)?;
