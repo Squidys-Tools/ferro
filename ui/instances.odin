@@ -511,11 +511,23 @@ tab_content :: proc(r: Rect, inst: Instance, kind: int) {
 		if e.kind != kind_id {continue}
 		if query != "" && !strings.contains(strings.to_lower(e.title, context.temp_allocator), query) {continue}
 		row := Rect{r.x, y, r.w - 12 * s, row_h}
-		if row.y + row.h < list.y || row.y > list.y + list.h {
+		visible := row.y + row.h >= list.y && row.y <= list.y + list.h
+		key := concat({e.kind, "/", e.file_name})
+		if !visible {
+			enabled := toggle(key, e.enabled, {row.x + row.w - 108 * s, row.y, 48 * s, row_h}, draw = false)
+			if enabled != e.enabled && !busy {
+				send(struct {
+					op, instance, kind, file_name: string,
+					enabled:                       bool,
+				} {"set_content_enabled", inst.id, e.kind, e.file_name, enabled})
+			}
+			if icon_button(.Delete, {row.x + row.w - 50 * s, row.y + (row_h - 36 * s) / 2, 36 * s, 36 * s}, key, framed = false, draw = false) && !busy {
+				send(struct {op, instance, kind, file_name: string} {"remove_content", inst.id, e.kind, e.file_name})
+			}
 			y += row_h + 8 * s
 			continue
 		}
-		_, hovered, _ := interact(id(concat({"row:", e.kind, e.file_name})), row)
+		_, hovered, _ := interact(id(concat({"row:", e.kind, e.file_name})), row, focusable = false)
 		draw_slot(g, .Card_Hover if hovered else .Card, row)
 		icon := f32(app.icons.cell)
 		draw_icon(g, e.icon_url, row.x + 10 * s, row.y + (row_h - icon) / 2)
@@ -530,7 +542,6 @@ tab_content :: proc(r: Rect, inst: Instance, kind: int) {
 		if v, has := update_for(e); has {
 			draw_text(g, &fonts.body, fit_text(&fonts.body, concat({"  ->  ", v}), text_w * 0.3), tx + dw, row.y + row_h / 2 + 2 * s, c.accent)
 		}
-		key := concat({e.kind, "/", e.file_name})
 		enabled := toggle(key, e.enabled, {row.x + row.w - 108 * s, row.y, 48 * s, row_h})
 		if enabled != e.enabled && !busy {
 			send(struct {

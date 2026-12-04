@@ -33,6 +33,7 @@ Minecraft launcher: Rust core + Odin UI, Windows-only for now. Scope: vanilla, F
   - All themable drawing goes through `draw_slot(slot, rect)` / `slot_text(slot)` in `ui.odin`; new UI should use slots rather than raw colours. Ctrl+Alt+A resets to the built-in theme.
   - `icons.odin`: icon atlas (RGBA, `ICON_ATLAS` px, cell = 44 px × DPI); reset when full, on DPI change and in game mode. Shader mode 6 draws it (greyscale when the `icon` slot has `effect: greyscale`).
   - Dialogs (version picker, delete confirmation) set `ui.modal`; `interact` ignores everything not drawn with `ui.in_modal`, including press state, so same-label buttons underneath can't steal clicks.
+  - Keyboard (`ui/keyboard.odin`): Tab/Shift+Tab traverse interactive widgets in draw order with the themeable `focus` ring (shown only after keyboard use), Enter/Space activate, arrows move in menus and tab/segmented rows and adjust sliders, dialogs trap focus, Escape closes layers, Ctrl+1..4 switch pages, Ctrl+F focuses page search (Instances/Browse/Logs), and F5 refreshes Logs/Screenshots/Worlds. The UI tracks Ctrl/Shift itself because synthetic `SendMessage` input does not affect `GetKeyState`.
   - Game mode (`on_launch = hide`): on `launched` the UI hides the window, releases the D3D device (`gfx_shutdown`) and trims its working set; a tray icon or `game_exited` restores it.
 
 ## Demo data (use this for UI and flow testing)

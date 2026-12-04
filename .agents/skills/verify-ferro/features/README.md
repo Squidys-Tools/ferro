@@ -47,5 +47,6 @@ Each feature file has an H1, one paragraph on the user-visible behaviour, then f
 - [Appearance and the theme editor](./appearance-theme-editor.md): theme picker, broken/worst-case themes, Ctrl+Alt+A reset, live editor, slots, picking, save/import/export. **Proven on demo data, 2026-12-04.**
 - [Storage cleanup](./storage.md): cleanup of orphaned shared files, result text, and opening the launcher folder. **Proven on demo data, 2026-12-04.**
 - [Accounts and skins settings](./accounts.md): offline accounts, default/remove, Microsoft error path, avatar quick settings, Skins placeholder. **Proven on demo data, 2026-12-04.**
+- [Keyboard operation](./keyboard.md): focus ring, Tab traversal, Enter/Space activation, arrows in rows and menus, page/search/refresh shortcuts, and modal focus. **Proven on demo data on 2026-12-04.**
 
 Not mapped yet: modpack install/export, content updates.

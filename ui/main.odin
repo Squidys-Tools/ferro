@@ -398,6 +398,7 @@ wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lp
 	case win.WM_LBUTTONDOWN, win.WM_LBUTTONDBLCLK:
 		win.SetCapture(hwnd)
 		ui.mouse_down, ui.mouse_pressed = true, true
+		ui.focus_visible = false
 		ui.double = msg == win.WM_LBUTTONDBLCLK
 		app.dirty = true
 	case win.WM_LBUTTONUP:
@@ -408,6 +409,14 @@ wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lp
 		ui.wheel += f32(win.GET_WHEEL_DELTA_WPARAM(wparam)) / win.WHEEL_DELTA
 		app.dirty = true
 		return 0
+	case win.WM_KILLFOCUS:
+		keyboard_focus_lost()
+		return 0
+	case win.WM_ACTIVATE:
+		if win.LOWORD(wparam) == win.WA_INACTIVE {
+			keyboard_focus_lost()
+			return 0
+		}
 	case win.WM_CHAR:
 		append(&ui.typed, rune(wparam))
 		app.dirty = true
@@ -433,16 +442,16 @@ wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lp
 		app.dirty = true
 		return 0
 	case win.WM_SYSKEYDOWN:
+		keyboard_key(wparam, true)
 		// Ctrl+Alt+A always gets back to the built-in theme, whatever a custom theme did.
-		if wparam == 'A' && win.GetKeyState(win.VK_CONTROL) < 0 {
+		if wparam == 'A' && (ui.ctrl_down || win.GetKeyState(win.VK_CONTROL) < 0) {
 			choose_theme(DEFAULT_THEME_ID)
 			return 0
 		}
 	case win.WM_KEYDOWN:
-		if wparam == win.VK_ESCAPE {
-			ui.escape = true
-			app.dirty = true
-		}
+		keyboard_key(wparam, true)
+	case win.WM_KEYUP, win.WM_SYSKEYUP:
+		keyboard_key(wparam, false)
 	case TRAY_MESSAGE:
 		switch win.LOWORD(lparam) {
 		case win.WM_LBUTTONUP, win.WM_LBUTTONDBLCLK, win.WM_RBUTTONUP:
