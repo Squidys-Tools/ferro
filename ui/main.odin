@@ -73,6 +73,7 @@ App :: struct {
 	skin_account:    string,
 	device_code:     string,
 	device_uri:      string,
+	msa_request:     u64,
 	on_launch:       On_Launch,
 	config_loaded:   bool,
 	// content and Modrinth
@@ -129,7 +130,7 @@ replace :: proc(dst: ^string, src: string) {
 
 // Switches to a theme by id: the built-in `ferro-dark`, or `<themes_dir>/<id>.json`. A file that can't be read
 // keeps the current theme (editors often save in several partial writes).
-apply_theme :: proc(name: string) {
+apply_theme :: proc(name: string) -> bool {
 	theme: Theme
 	if name == "" || name == DEFAULT_THEME_ID {
 		theme = default_theme()
@@ -137,7 +138,7 @@ apply_theme :: proc(name: string) {
 		path, _ := filepath.join({app.themes_dir, concat({name, ".json"})}, context.temp_allocator)
 		loaded, ok := theme_load(path)
 		if !ok {
-			return
+			return false
 		}
 		theme = loaded
 	}
@@ -145,6 +146,7 @@ apply_theme :: proc(name: string) {
 	id := name if name != "" else DEFAULT_THEME_ID
 	if id != app.theme_file {replace(&app.theme_file, id)}
 	app.dirty = true
+	return true
 }
 
 // Swaps in a built theme. Fonts are rebaked only when they changed (the editor rebuilds on every edit).
@@ -164,8 +166,11 @@ set_theme :: proc(theme: Theme) {
 
 // Applies and remembers a theme the user picked.
 choose_theme :: proc(id: string) {
-	apply_theme(id)
-	send(struct {op, theme: string} {"set_config", app.theme_file})
+	if apply_theme(id) {
+		send(struct {op, theme: string} {"set_config", app.theme_file})
+	} else {
+		replace(&app.error, concat({"Theme `", id, "` couldn't be read; keeping ", app.theme.name}))
+	}
 }
 
 // The window has no system title bar (the top bar replaces it); the frame border follows the theme.

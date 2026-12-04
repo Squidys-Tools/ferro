@@ -413,8 +413,13 @@ handle_event :: proc(e: json.Object) {
 		}
 		replace(&app.default_account, jstr(e, "default"))
 	case "account_added":
-		replace(&app.device_code, "")
+		if request == app.msa_request {
+			app.msa_request = 0
+			replace(&app.device_code, "")
+			replace(&app.device_uri, "")
+		}
 		strings.builder_reset(&app.offline_name.text)
+		if o := e["account"].(json.Object) or_else nil; o != nil {set_status(concat({"Added account ", jstr(o, "name")}))}
 		send(struct {op: string} {"list_accounts"})
 	case "ok":
 		if request == app.op.request {
@@ -496,6 +501,11 @@ handle_event :: proc(e: json.Object) {
 		if request == app.search_req {app.search_loading = false}
 		if request == app.dialog.request {app.dialog.loading = false}
 		if request == app.form.request {app.form.saving = false}
+		if request == app.msa_request {
+			app.msa_request = 0
+			replace(&app.device_code, "")
+			replace(&app.device_uri, "")
+		}
 		if app.game_mode {leave_game_mode()}
 	}
 }

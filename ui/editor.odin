@@ -228,20 +228,26 @@ page_theme_editor :: proc(r: Rect) {
 	if tool("Close", &bx, r.y) {editor_close(); return}
 	if tool("Import...", &bx, r.y) {
 		if path, ok := file_dialog(false, "", "Theme (*.json)\x00*.json\x00", "json"); ok {
-			id := filepath.stem(path)
-			if win.CopyFileW(win.utf8_to_wstring(path, context.temp_allocator), win.utf8_to_wstring(theme_path(id), context.temp_allocator), false) {
-				refresh_theme_list()
-				choose_theme(id)
-				editor_open()
+			if _, readable := theme_read(path); !readable {
+				replace(&app.error, "that file isn't a readable theme")
 			} else {
-				replace(&app.error, "couldn't copy the theme into the themes folder")
+				stem := filepath.stem(path)
+				id := stem
+				for n := 2; os.exists(theme_path(id)); n += 1 {id = concat({stem, "-", itoa(n)})}
+				if win.CopyFileW(win.utf8_to_wstring(path, context.temp_allocator), win.utf8_to_wstring(theme_path(id), context.temp_allocator), false) {
+					refresh_theme_list()
+					choose_theme(id)
+					editor_open()
+				} else {
+					replace(&app.error, "couldn't copy the theme into the themes folder")
+				}
 			}
 		}
 	}
 	if tool("Export...", &bx, r.y) {
 		if path, ok := file_dialog(true, concat({e.id, ".json"}), "Theme (*.json)\x00*.json\x00", "json"); ok {
 			if data, err := json.marshal(e.draft, {pretty = true, use_spaces = true, spaces = 2}, context.temp_allocator); err == nil {
-				_ = os.write_entire_file(path, data)
+				if os.write_entire_file(path, data) != nil {replace(&app.error, "couldn't export the theme")}
 			}
 		}
 	}
@@ -264,8 +270,9 @@ page_theme_editor :: proc(r: Rect) {
 	offset := scroll_begin(g, "editor-list", list)
 	ly := list.y + offset
 	entry :: proc(label: string, selected: bool, x: f32, y: ^f32, w: f32) -> bool {
-		clicked := nav_item(concat({"editor:", label}), label, "", {x, y^, w, 34 * ui.scale}, selected)
-		y^ += 36 * ui.scale
+		h := max(34 * ui.scale, app.fonts.body.height + 12 * ui.scale)
+		clicked := nav_item(concat({"editor:", label}), label, "", {x, y^, w, h}, selected)
+		y^ += h + 2 * ui.scale
 		return clicked
 	}
 	if entry("Background & accent", e.item == .Base, list.x, &ly, list.w - 10 * s) {e.item = .Base}

@@ -326,6 +326,19 @@ dropdown_panel :: proc(anchor: Rect, H, width, content_h: f32) -> Rect {
 	y = clamp(y, margin, max(margin, H - margin - h))
 	return {anchor.x, y, width, h}
 }
+account_tile_height :: proc(scale, strong_h, body_h: f32) -> f32 {
+	return max(56 * scale, strong_h + body_h + 22 * scale)
+}
+
+account_menu_height :: proc(scale, strong_h, body_h: f32) -> f32 {
+	h := 12 * scale
+	h += 56 * scale + 8 * scale
+	h += 92 * scale
+	h += strong_h + 8 * scale
+	h += account_tile_height(scale, strong_h, body_h) + 10 * scale
+	h += body_h + 8 * scale
+	return h
+}
 
 draw_menu :: proc(W, H: f32) {
 	g, t, fonts, s := &app.gfx, &app.theme, &app.fonts, ui.scale
@@ -336,7 +349,8 @@ draw_menu :: proc(W, H: f32) {
 	case .None:
 		return
 	case .Account:
-		panel = {min(anchor.x + anchor.w, W - 8 * s) - 320 * s, anchor.y + anchor.h + 10 * s, 320 * s, 292 * s}
+		menu_h := account_menu_height(s, fonts.strong.height, fonts.body.height)
+		panel = {min(anchor.x + anchor.w, W - 8 * s) - 320 * s, anchor.y + anchor.h + 10 * s, 320 * s, menu_h}
 	case .Target:
 		rows := max(len(app.instances), 1)
 		panel = dropdown_panel(anchor, H, max(anchor.w, 300 * s), f32(rows) * 44 * s + 12 * s)
@@ -405,16 +419,20 @@ draw_menu :: proc(W, H: f32) {
 			return clicked
 		}
 		tw := (inner.w - 8 * s) / 2
+		tile_h := account_tile_height(s, fonts.strong.height, fonts.body.height)
 		hide := app.on_launch == .Hide
-		if tile("Hide while playing", "On" if hide else "Off", hide, {inner.x, y, tw, 56 * s}) {
+		if tile("Hide while playing", "On" if hide else "Off", hide, {inner.x, y, tw, tile_h}) {
 			set_on_launch(.Keep_Open if hide else .Hide)
 		}
 		animated := app.animation_ms > 0
-		if tile("Animations", "On" if animated else "Off", animated, {inner.x + tw + 8 * s, y, tw, 56 * s}) {
+		if tile("Animations", "On" if animated else "Off", animated, {inner.x + tw + 8 * s, y, tw, tile_h}) {
 			set_animation(0 if animated else 160)
 		}
-		y += 66 * s
-		if link("Open launcher folder", inner.x + 4 * s, y + 4 * s, Icon.Folder) {open_path(app.root_dir)}
+		y += tile_h + 10 * s
+		if link("Open launcher folder", inner.x + 4 * s, y + 4 * s, Icon.Folder) {
+			open_path(app.root_dir)
+			app.menu = .None
+		}
 	case .Target:
 		offset := scroll_begin(g, "target-menu", inner)
 		y := inner.y + offset - 6 * s

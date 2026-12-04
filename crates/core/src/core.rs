@@ -229,7 +229,10 @@ impl Core {
     pub async fn login_microsoft(&self, on_code: impl FnOnce(&DeviceCode)) -> Result<Account> {
         let client_id = self
             .msa_client_id()
-            .context("set `msa_client_id` in config.toml (or FERRO_MSA_CLIENT_ID) to your Azure app id")?;
+            .context("Microsoft sign-in isn't configured: set `msa_client_id` in config.toml (or FERRO_MSA_CLIENT_ID) to your Azure app id")?;
+        if self.demo.is_some() {
+            anyhow::bail!("Microsoft sign-in isn't available on demo data");
+        }
         let account = auth::login_microsoft(self.http(), &client_id, on_code).await?;
         self.update_accounts(|s| {
             s.upsert(account.clone());
