@@ -218,6 +218,7 @@ rebake_fonts :: proc() {
 	delete(fonts.pixels)
 	fonts.pixels = nil
 	app.fonts = fonts
+	perf_font_baked(fonts.atlas_size)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -461,6 +462,8 @@ wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lp
 }
 
 main :: proc() {
+	perf_init()
+	perf_event("main")
 	win.SetProcessDpiAwarenessContext(win.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
 	instance := win.HINSTANCE(win.GetModuleHandleW(nil))
 	class_name: cstring16 = "FerroWindow"
@@ -474,6 +477,7 @@ main :: proc() {
 	}
 	win.RegisterClassExW(&wc)
 	app.hwnd = win.CreateWindowExW(0, class_name, win.L("ferro"), win.WS_OVERLAPPEDWINDOW, win.CW_USEDEFAULT, win.CW_USEDEFAULT, 1100, 720, nil, nil, instance, nil)
+	perf_event("window_created")
 	win.DragAcceptFiles(app.hwnd, true)
 	ui.scale = f32(win.GetDpiForWindow(app.hwnd)) / 96
 	ui.clip = NO_CLIP_RECT
@@ -484,10 +488,12 @@ main :: proc() {
 		win.MessageBoxW(nil, win.L("Direct3D 11 initialisation failed."), win.L("ferro"), win.MB_ICONERROR)
 		return
 	}
+	perf_event("gfx_ready")
 	app.motion = motion_allowed()
 	app.theme = default_theme()
 	replace(&app.theme_file, DEFAULT_THEME_ID)
 	rebake_fonts()
+	perf_event("fonts_ready")
 	icons_reset()
 	thumbs_reset()
 	skin_art_reset()
@@ -498,6 +504,7 @@ main :: proc() {
 	} else {
 		app.core_error = err
 	}
+	perf_event("core_started")
 
 	app.dirty = true
 	win.ShowWindow(app.hwnd, win.SW_SHOWDEFAULT)

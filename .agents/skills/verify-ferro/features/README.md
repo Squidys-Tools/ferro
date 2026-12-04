@@ -42,5 +42,6 @@ Each feature file has an H1, one paragraph on the user-visible behaviour, then f
 - [Logs and crash help](./logs.md): the Logs tab: log picker, problems with fixes (install a missing mod), filters and search, copy, clear, live follow, the crash toast. Uses demo data (`ferro demo`). **Proven on demo data on 2026-12-04.**
 - [Skin library](./skins.md): Settings > Skins local PNG library, previews, classic/slim override, per-account selection, rename, delete and drag/drop import. **Proven on demo data, 2026-12-04.**
 - [Java management](./java.md): Settings > Java runtime list, repair/remove, detected system Java, and the instance Java picker with version warnings. **Proven on demo data on 2026-12-04.**
+- [Performance measurement](./performance.md): repeatable startup, memory, idle-CPU and binary-size measurement on demo data. **Proven on demo data, 2026-12-04.**
 
 Not mapped yet: modpack install/export, content updates, Accounts settings, Appearance and the theme editor, Storage cleanup, the account avatar menu's quick settings.

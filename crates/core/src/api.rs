@@ -473,7 +473,7 @@ pub struct Host {
 
 impl Host {
     pub fn new(root: Option<PathBuf>, notify: Notify) -> Result<Self> {
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).thread_name("ferro-core").enable_all().build()?;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(64).thread_name("ferro-core").enable_all().build()?;
         let core = Arc::new(Core::new(root)?);
         let (tx, rx) = mpsc::channel();
         Ok(Self { rt: Some(rt), core, sink: Sink { tx, notify: Arc::new(notify) }, rx: Mutex::new(rx), next_id: AtomicU64::new(1) })

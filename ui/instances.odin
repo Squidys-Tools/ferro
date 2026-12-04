@@ -511,6 +511,10 @@ tab_content :: proc(r: Rect, inst: Instance, kind: int) {
 		if e.kind != kind_id {continue}
 		if query != "" && !strings.contains(strings.to_lower(e.title, context.temp_allocator), query) {continue}
 		row := Rect{r.x, y, r.w - 12 * s, row_h}
+		if row.y + row.h < list.y || row.y > list.y + list.h {
+			y += row_h + 8 * s
+			continue
+		}
 		_, hovered, _ := interact(id(concat({"row:", e.kind, e.file_name})), row)
 		draw_slot(g, .Card_Hover if hovered else .Card, row)
 		icon := f32(app.icons.cell)
