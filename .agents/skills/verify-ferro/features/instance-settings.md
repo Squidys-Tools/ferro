@@ -25,7 +25,7 @@ Preconditions:
 
 - `launch -Run $r -Demo`. "Custom Java" (Quilt, 2-8 GB, ZGC args, 1920x1080) exercises every field; "The Extremely Long Instance Name..." and "Ünïcödé Wörld ✨" are the worst cases for the name field. Or use an instance created through the UI. Doctor passes.
 
-- **Open.** `& $v act -Run $r -Click 547,32`, then `-DoubleClick 155,375`, then `-Click 581,205 -Wait 800 -Shot 11-settings`. Name field at 337,286, group field 337,379, version arrows 580,496 / 624,496, loader segments Vanilla 130,589 / Fabric 337,589 / Quilt 543,589, loader version arrows 580,679 / 624,679, max memory slider track y=766 (x 28-648), min memory y=842 (scroll for it).
+- **Open.** `& $v act -Run $r -Click 547,32`, then `-DoubleClick 155,375`, then `-Click 648,205 -Wait 800 -Shot 11-settings`. Name field at 337,286, group field 337,379, version arrows 580,496 / 624,496, loader segments Vanilla 130,589 / Fabric 337,589 / Quilt 543,589, loader version arrows 580,679 / 624,679, max memory slider track y=766 (x 28-648), min memory y=842 (scroll for it).
 - **Rename.** `-Click 337,286`, then `-Key Backspace -Repeat 30`, then `-Type "Renamed"`. "Unsaved changes" appears next to Save at the bottom.
 - **Scroll to Save.** `& $v act -Run $r -Move 337,500 -Wheel -10 -Shot 12-dirty`. Find "Save" / "Revert" in the shot (Save is 140 wide at the left of the form, Revert 160 px right of it) and click Save.
 - **Saved.** The shot shows the toast "Settings saved. They apply the next time you play." and the page title "Renamed".

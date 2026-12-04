@@ -53,7 +53,7 @@ It checks that the PID is alive and is the same process (start ticks match, so a
 
 ```powershell
 & $v act -Run <id> -Click 120,474                  # move + left click (logical x,y)
-& $v act -Run <id> -DoubleClick 155,276            # real WM_LBUTTONDBLCLK (cards open on double-click)
+& $v act -Run <id> -DoubleClick 155,375            # real WM_LBUTTONDBLCLK (cards open on double-click)
 & $v act -Run <id> -Click 755,249 -Type "My name"  # click a text field to focus it, then type (WM_CHAR)
 & $v act -Run <id> -Key Enter                      # also Escape (closes menus/dialogs), Backspace
 & $v act -Run <id> -Wheel -3                       # scroll down 3 notches over the last mouse position; -Move x,y first to pick the area
