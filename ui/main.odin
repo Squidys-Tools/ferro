@@ -289,6 +289,8 @@ enter_game_mode :: proc() {
 		return
 	}
 	app.game_mode = true
+	// No frames run while hidden, so a request waiting on one would never be answered.
+	if control.stage != .Idle {control_fail("the window was hidden because the game started")}
 	win.ShowWindow(app.hwnd, win.SW_HIDE)
 	gfx_shutdown(&app.gfx)
 	icons_reset()
@@ -394,6 +396,9 @@ wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lp
 		app.dirty = true
 	case win.WM_DROPFILES:
 		on_wm_dropfiles(win.HDROP(wparam))
+		return 0
+	case CONTROL_MESSAGE:
+		control_receive()
 		return 0
 	case DROP_TEST_MESSAGE:
 		run_drop_test_hook()
@@ -504,6 +509,7 @@ main :: proc() {
 	app.hwnd = win.CreateWindowExW(0, class_name, win.L("ferro"), win.WS_OVERLAPPEDWINDOW, win.CW_USEDEFAULT, win.CW_USEDEFAULT, 1100, 720, nil, nil, instance, nil)
 	perf_event("window_created")
 	win.DragAcceptFiles(app.hwnd, true)
+	control_start()
 	ui.scale = f32(win.GetDpiForWindow(app.hwnd)) / 96
 	ui.clip = NO_CLIP_RECT
 	// SWP_FRAMECHANGED makes Windows ask WM_NCCALCSIZE again, which removes the system title bar.

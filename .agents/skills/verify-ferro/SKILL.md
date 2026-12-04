@@ -7,7 +7,9 @@ description: Launch and drive the ferro Minecraft launcher's desktop UI (ferro-u
 
 The primary surface is the desktop UI `target\release\ferro-ui.exe`; it loads `ferro.dll` (the Rust core) from the same folder. The secondary surface is the CLI `target\release\ferro.exe`, which reads the same data root, so use it as the second view for proving side effects. Everything below runs in PowerShell from the repo root. Windows only.
 
-The UI draws every control itself, so there is no accessibility tree, ARIA or automation id. To drive it you send window messages at **logical client coordinates** (96-DPI pixels, top-left of the client area, no frame) and read back screenshots saved at the same logical size. A pixel you read off a screenshot is the coordinate you click. The helper does the DPI scaling and frame cropping.
+Every interactive widget is also an API. The UI serves a control pipe (`ui/control.odin`) that lists the widgets on screen by name and clicks, focuses, types into and presses keys on them through the same paths real input takes. Drive it with `ferro ui` (`verify.ps1 ui` targets the run's PID), and prefer it to clicking at coordinates. Screenshots are still the visual proof. Pixel input (`act -Click x,y`) is the fallback for things without a widget name (hover, wheel scrolling) and for proving the mouse path itself.
+
+For pixel input you send window messages at **logical client coordinates** (96-DPI pixels, top-left of the client area, no frame), and screenshots are saved at the same logical size, so a pixel you read off a screenshot is the coordinate you click. The helper does the DPI scaling and frame cropping.
 
 Helper: `.agents/skills/verify-ferro/verify.ps1` (below, `$v`). Every run lives in `.verify/<run>/` (gitignored):
 
@@ -50,6 +52,24 @@ Run this first, and again whenever a click seems to do nothing:
 It checks that the PID is alive and is the same process (start ticks match, so a reused PID is caught), that the exe is this worktree's `target\release\ferro-ui.exe`, that the build is newer than every `.odin`/`.rs`/`.hlsl` source (a WARN here means you're testing old code: stop, rebuild, launch), that the window isn't hung, and the client size and DPI scale. Then it lists instances through the CLI on the same root. Exit code 1 means don't drive it. "no main window" usually means game mode: launching a game with "When the game starts = Hide" (the default) hides the window.
 
 ## Drive
+
+By widget name (preferred):
+
+```powershell
+& $v ui -Run <id> widgets                          # name, rect, layer, focused/blocked/offscreen for every control on screen
+& $v ui -Run <id> widgets button:                  # only names containing "button:"
+& $v ui -Run <id> state                            # page, tab, dialog, menu, selected instance, toast text, running operation
+& $v ui -Run <id> click top:Instances              # a real click through interact; an open dialog blocks it as it would a person
+& $v ui -Run <id> click inst:<instance-id> --double   # cards open on double-click
+& $v ui -Run <id> focus "field:Search instances"
+& $v ui -Run <id> type "My name"                   # into the focused field
+& $v ui -Run <id> key tab                          # tab enter space escape backspace left right up down f5, letters/digits
+& $v ui -Run <id> key 1 --ctrl                     # Ctrl+1 (Home)
+```
+
+Names are widget ids: `button:<label>`, `icon:<key>`, `link:<label>`, `tab:<label>`, `top:<page>`, `menu:<label>`, `field:<placeholder>`, `toggle:<key>`, `segment:<option>`, `inst:<id>`, `recent:<id>` and so on; run `widgets` rather than guessing. A request is answered after the frame that handled it, so `state` right after `click` already shows the result. Widgets scrolled out of a scroll area are scrolled into view first. In game mode the window is hidden and requests fail until it returns.
+
+By coordinates:
 
 ```powershell
 & $v act -Run <id> -Click 120,474                  # move + left click (logical x,y)

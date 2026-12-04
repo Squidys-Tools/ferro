@@ -64,6 +64,8 @@ UI :: struct {
 	layer:          int, // layer being drawn right now (see Focus_Item.layer)
 	escape:         bool,
 	double:         bool, // the press being released is the second of a double-click
+	last_id:        u64, // the most recent `id` call, so `interact` can name its widget for programmatic control
+	last_label:     string,
 }
 
 NO_CLIP_RECT :: Rect{-1e9, -1e9, 2e9, 2e9}
@@ -71,7 +73,9 @@ NO_CLIP_RECT :: Rect{-1e9, -1e9, 2e9, 2e9}
 ui: UI
 
 id :: proc(label: string) -> u64 {
-	return hash.fnv64a(transmute([]u8)label)
+	ui.last_id = hash.fnv64a(transmute([]u8)label)
+	ui.last_label = label
+	return ui.last_id
 }
 
 concat :: proc(parts: []string) -> string {
@@ -87,11 +91,14 @@ inset :: proc(r: Rect, d: f32) -> Rect {
 }
 
 // Interaction for a clickable region. A click is press and release over the same widget; Enter or Space activates
-// the keyboard-focused widget. Non-interactive hover regions pass `focusable = false` so they stay out of Tab order.
+// the keyboard-focused widget, and a `ferro ui click` request (control.odin) activates it by name.
+// Non-interactive hover regions pass `focusable = false` so they stay out of Tab order.
 interact :: proc(wid: u64, r: Rect, focusable := true) -> (clicked, hovered, pressed: bool) {
 	// Behind an open dialog nothing reacts, and nothing may touch the press state either: a button with the same
 	// label under the dialog would otherwise swallow the dialog button's click.
-	if (ui.modal && !ui.in_modal) || app.editor.picking {
+	enabled := !((ui.modal && !ui.in_modal) || app.editor.picking)
+	automated := control_record(wid, r, focusable, enabled)
+	if !enabled {
 		return
 	}
 	if focusable {
@@ -118,6 +125,7 @@ interact :: proc(wid: u64, r: Rect, focusable := true) -> (clicked, hovered, pre
 		clicked = hovered
 		ui.active = 0
 	}
+	if automated {clicked = true}
 	if clicked {ui.clicked = true}
 	return
 }

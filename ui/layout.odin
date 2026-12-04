@@ -196,6 +196,7 @@ frame :: proc(sync_interval: u32 = 1) {
 	gfx_frame(g, c.canvas, sync_interval)
 	perf_presented()
 	ui_end_frame()
+	control_end_frame()
 	if ui.clicked {app.dirty = true}
 }
 

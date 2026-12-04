@@ -10,6 +10,8 @@ use ferro_core::core::SearchKind;
 use ferro_core::download::{ProgressFn, Verify};
 use ferro_core::instance::LoaderKind;
 
+mod ui_control;
+
 #[derive(Parser)]
 #[command(name = "ferro", version, about = "A fast, light Minecraft launcher")]
 struct Cli {
@@ -168,6 +170,14 @@ enum Cmd {
         #[command(subcommand)]
         command: ModpackCmd,
     },
+    /// Drive a running ferro-ui window by widget name (list widgets, click, type, press keys, read state).
+    Ui {
+        /// The ferro-ui process; optional when only one window is running.
+        #[arg(long)]
+        pid: Option<u32>,
+        #[command(subcommand)]
+        command: ui_control::UiCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -325,9 +335,13 @@ async fn main() -> Result<()> {
         println!("use it with: --root \"{}\" (CLI) or FERRO_HOME=\"{}\" (UI)", s.root.display(), s.root.display());
         return Ok(());
     }
+    // Talks to a running window, not to a data folder.
+    if let Cmd::Ui { pid, command } = cli.command {
+        return ui_control::run(pid, command);
+    }
     let core = Core::new(cli.root)?;
     match cli.command {
-        Cmd::Demo { .. } => unreachable!("handled above"),
+        Cmd::Demo { .. } | Cmd::Ui { .. } => unreachable!("handled above"),
         Cmd::Versions { snapshots } => {
             for v in core.versions(snapshots).await? {
                 println!("{:<24} {}", v.id, v.kind);

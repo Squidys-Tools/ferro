@@ -11,7 +11,7 @@
 # Coordinates are logical client pixels (96 DPI, no window frame). Screenshots are saved at logical size, so a
 # pixel you read off a screenshot is the coordinate you click.
 param(
-  [Parameter(Position = 0, Mandatory)] [ValidateSet("launch", "doctor", "act", "cli", "stop")] [string]$Command,
+  [Parameter(Position = 0, Mandatory)] [ValidateSet("launch", "doctor", "act", "ui", "cli", "stop")] [string]$Command,
   [string]$Run = "",
   [switch]$Seed, [switch]$Demo,
   [object]$Click = "", [object]$DoubleClick = "", [object]$Move = "", [int]$Wheel = 0,
@@ -227,6 +227,12 @@ switch ($Command) {
     }
     Start-Sleep -Milliseconds $Wait
     if ($Shot -ne "") { Save-Shot $h (Join-Path $info.evidence "$Shot.png") }
+  }
+  "ui" {
+    # Drives this run's window by widget name through its control pipe (`ferro ui`), not by pixel coordinates.
+    $info = Get-RunInfo $Run
+    & $cliExe ui --pid $info.pid @Rest
+    exit $LASTEXITCODE
   }
   "cli" {
     $info = Get-RunInfo $Run
