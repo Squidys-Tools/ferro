@@ -29,24 +29,15 @@ SIZES = (16, 24, 32, 48, 64, 128, 256, 512)
 ICO_SIZES = (16, 24, 32, 48, 64, 256)
 HAND_TUNED = (16, 24, 32)
 
-# (slug, display name, set). "shortlist" = the three worth talking about; "experiments" = the rest of the
-# HUMAN.md round, kept to show the in-between; "refined" = the first round, reworked.
+# (slug, display name, set). Only the owner's four favourites remain; the rest are in git history.
 SETS = {
-    "shortlist": "Shortlist: the three worth talking about",
-    "experiments": "Experiments: kept to show the in-between",
-    "refined": "Refined first round",
+    "favourites": "Owner's favourites",
 }
 CONCEPT_SETS = [
-    ("lucky-iron", "Lucky Iron", "shortlist"),
-    ("ferrofluid", "Ferrofluid", "shortlist"),
-    ("misprint", "Misprint", "shortlist"),
-    ("into-the-sun", "Into the Sun", "experiments"),
-    ("pressed", "Pressed", "experiments"),
-    ("folded", "Folded", "experiments"),
-    ("velocity-f", "Velocity F", "refined"),
-    ("spark-core", "Spark Core", "refined"),
-    ("strata", "Strata", "refined"),
-    ("crucible", "Crucible", "refined"),
+    ("spark-core", "Spark Core", "favourites"),
+    ("into-the-sun", "Into the Sun", "favourites"),
+    ("ferrofluid", "Ferrofluid", "favourites"),
+    ("strata", "Strata", "favourites"),
 ]
 CONCEPTS = [(slug, name) for slug, name, _ in CONCEPT_SETS]
 

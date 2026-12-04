@@ -1,19 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" shape-rendering="crispEdges">
   <title>Ferro - Strata (16 px)</title>
   <defs>
     <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#1e2535"/>
       <stop offset="1" stop-color="#0d1016"/>
     </linearGradient>
-    <linearGradient id="blueVertical" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#a9c0ff"/>
-      <stop offset="0.55" stop-color="#5580ff"/>
-      <stop offset="1" stop-color="#2f55c4"/>
-    </linearGradient>
   </defs>
-  <rect width="16" height="16" rx="3" fill="url(#tile)"/>
-  <path d="M3 3h8l2 3H5z" fill="#d4dde9"/>
-  <path d="M2 7h9l2 3H4z" fill="#5f87ff"/>
-  <path d="M2 7h9l.7 1H2z" fill="#b8caff"/>
-  <path d="M4 11h7l2 3H6z" fill="#6b788e"/>
+  <rect width="16" height="16" rx="3" fill="url(#tile)" shape-rendering="geometricPrecision"/>
+  <path d="M6 3h8v1h-8z" fill="#eef3fa"/>
+  <path d="M6 4h8v1h-8z" fill="#c9d2df"/>
+  <path d="M5 5h8v1h-8z" fill="#95a2b6"/>
+  <path d="M5 7h6v1h-6zM5 8h6v1h-6z" fill="#6f93ff"/>
+  <path d="M4 9h6v1h-6z" fill="#3f68e8"/>
+  <path d="M4 11h3v1h-3zM4 12h3v1h-3z" fill="#7d899f"/>
+  <path d="M3 13h3v1h-3z" fill="#56627a"/>
 </svg>

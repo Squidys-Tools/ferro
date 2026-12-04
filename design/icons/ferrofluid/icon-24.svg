@@ -2,15 +2,31 @@
   <title>Ferro - Ferrofluid (24 px)</title>
   <defs>
     <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#86a3ff"/>
-      <stop offset=".6" stop-color="#4f77f2"/>
-      <stop offset="1" stop-color="#2c49b4"/>
+      <stop offset="0" stop-color="#f3f6fa"/>
+      <stop offset="1" stop-color="#c7cfdb"/>
     </linearGradient>
+    <radialGradient id="halo" cx=".5" cy=".5" r=".5">
+      <stop offset=".5" stop-color="#5580ff" stop-opacity=".45"/>
+      <stop offset="1" stop-color="#5580ff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="cone" cx=".5" cy=".5" r=".5" fx=".36" fy=".32">
+      <stop offset="0" stop-color="#56627e"/>
+      <stop offset=".45" stop-color="#121722"/>
+      <stop offset="1" stop-color="#020305"/>
+    </radialGradient>
   </defs>
   <rect width="24" height="24" rx="5" fill="url(#tile)"/>
-  <path d="M7.2 16A4.8 4.8 0 0 1 7.76 13.75Q8.32 11.83 8.68 7.79Q8.71 11.4 9.32 12.02A4.8 4.8 0 0 1 10.36 11.49Q12.16 9.09 15.45 2.04Q12.74 9.03 12.67 11.25A4.8 4.8 0 0 1 14.18 11.72Q16.25 10.68 20.88 6.1Q16.66 11.03 15.83 13.11A4.8 4.8 0 0 1 16.39 14.05Q17.54 14.2 20.54 12.67Q17.64 14.69 16.8 16A4.8 4.8 0 0 1 16.8 16Z" fill="#07090e"/>
-  <ellipse cx="12.0" cy="17.3" rx="9.5" ry="2" fill="#07090e"/>
-  <path d="M4.0 17.7c4.75 1.4 11.25 1.4 16.0 0" fill="none" stroke="#a9bfff" stroke-opacity=".6"/>
-  <path d="M12.63 7.36Q12.75 7.95 14.66 3.88" fill="none" stroke="#dbe5ff" stroke-opacity=".85" stroke-linecap="round"/>
-  <path d="M17.48 9.08Q17.01 10.05 19.72 7.35" fill="none" stroke="#dbe5ff" stroke-opacity=".4" stroke-linecap="round"/>
+  <circle cx="12.0" cy="12.6" r="10.6" fill="url(#halo)"/>
+  <path d="M10.21 7.33Q10.87 5.90 11.06 3.05Q11.84 5.80 12.78 7.06zM13.29 7.17Q14.54 6.67 16.00 5.07Q15.34 7.14 15.54 8.46zM15.89 8.85Q17.66 8.93 20.95 8.01Q18.07 9.85 16.94 11.22zM16.99 11.74Q17.94 12.78 20.12 13.73Q17.74 13.70 16.46 14.27zM16.19 14.72Q16.58 16.35 18.29 18.99Q15.85 17.01 14.27 16.46zM13.79 16.67Q13.08 17.80 12.84 19.96Q12.15 17.90 11.22 16.94zM10.71 16.83Q9.23 17.81 7.10 20.49Q8.35 17.31 8.46 15.54zM8.11 15.15Q6.71 14.87 4.33 15.42Q6.33 14.01 7.06 12.78zM7.01 12.26Q5.79 11.18 3.00 10.09Q6.00 10.22 7.54 9.73zM7.81 9.28Q7.68 7.90 6.51 5.91Q8.37 7.27 9.73 7.54z" fill="#06080c"/>
+  <circle cx="12.0" cy="12.0" r="5.6" fill="#05070b"/>
+  <circle cx="12" cy="12" r="2.1" fill="url(#cone)"/>
+  <circle cx="11.33" cy="11.24" r="0.63" fill="#ffffff"/>
+  <circle cx="9.4" cy="9.8" r="1.6" fill="url(#cone)"/>
+  <circle cx="8.89" cy="9.22" r="0.55" fill="#ffffff"/>
+  <circle cx="14.6" cy="9.8" r="1.6" fill="url(#cone)"/>
+  <circle cx="14.09" cy="9.22" r="0.55" fill="#ffffff"/>
+  <circle cx="9.4" cy="14.2" r="1.6" fill="url(#cone)"/>
+  <circle cx="8.89" cy="13.62" r="0.55" fill="#ffffff"/>
+  <circle cx="14.6" cy="14.2" r="1.6" fill="url(#cone)"/>
+  <circle cx="14.09" cy="13.62" r="0.55" fill="#ffffff"/>
 </svg>

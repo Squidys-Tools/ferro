@@ -12,7 +12,9 @@
     </linearGradient>
   </defs>
   <rect width="24" height="24" rx="5" fill="url(#tile)"/>
-  <path d="M4 5h13l3 4H7z" fill="#d4dde9"/>
-  <path d="M3 10h13l3 4H6z" fill="url(#blueVertical)"/>
-  <path d="M6 15h11l3 4H9z" fill="#6b788e"/>
+  <path d="M9 4h12l-1.5 4H7.5z" fill="#d4dde9"/>
+  <path d="M9 4h12l-0.38 1H8.62z" fill="#ffffff" fill-opacity=".45"/>
+  <path d="M6.75 10h9l-1.5 4H5.25z" fill="url(#blueVertical)"/>
+  <path d="M6.75 10h9l-0.38 1H6.38z" fill="#ffffff" fill-opacity=".45"/>
+  <path d="M4.5 16h5l-1.5 4H3z" fill="#6b788e"/>
 </svg>

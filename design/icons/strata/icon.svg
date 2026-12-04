@@ -27,13 +27,13 @@
   </defs>
   <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#tile)"/>
   <rect x="13" y="13" width="230" height="230" rx="51" fill="none" stroke="url(#rim)" stroke-width="2"/>
-  <path d="M62 64h122l25 38H87z" fill="#080b12" fill-opacity="0.45" transform="translate(5 5)"/>
-  <path d="M57 59h122l25 38H82z" fill="url(#steelLight)"/>
-  <path d="M57 59h122l7 11H64z" fill="#ffffff" fill-opacity="0.28"/>
-  <path d="M50 112h124l25 38H75z" fill="#080b12" fill-opacity="0.45" transform="translate(5 5)"/>
-  <path d="M45 107h124l25 38H70z" fill="url(#blue)"/>
-  <path d="M45 107h124l7 11H52z" fill="#dce7ff" fill-opacity="0.28"/>
-  <path d="M73 160h102l25 38H98z" fill="#080b12" fill-opacity="0.45" transform="translate(5 5)"/>
-  <path d="M68 155h102l25 38H93z" fill="url(#steelDark)"/>
-  <path d="M68 155h102l7 11H75z" fill="#ffffff" fill-opacity="0.2"/>
+  <path d="M106 59h112l-16.00 38H90.00z" fill="#080b12" fill-opacity="0.45" transform="translate(5 5)"/>
+  <path d="M106 59h112l-16.00 38H90.00z" fill="url(#steelLight)"/>
+  <path d="M106 59h112l-4.63 11H101.37z" fill="#ffffff" fill-opacity=".28"/>
+  <path d="M85.7895 107h82l-16.00 38H69.79z" fill="#080b12" fill-opacity="0.45" transform="translate(5 5)"/>
+  <path d="M85.7895 107h82l-16.00 38H69.79z" fill="url(#blue)"/>
+  <path d="M85.7895 107h82l-4.63 11H81.16z" fill="#dce7ff" fill-opacity=".28"/>
+  <path d="M65.5789 155h42l-16.00 38H49.58z" fill="#080b12" fill-opacity="0.45" transform="translate(5 5)"/>
+  <path d="M65.5789 155h42l-16.00 38H49.58z" fill="url(#steelDark)"/>
+  <path d="M65.5789 155h42l-4.63 11H60.95z" fill="#ffffff" fill-opacity=".2"/>
 </svg>
