@@ -384,7 +384,10 @@ fn restore_entry(base: &Path, backup_root: &Path, path: &str, existed: bool) -> 
     let backup = backup_root.join(&rel);
     if existed {
         if backup.exists() {
-            remove_if_exists(&target)?;
+            // Rename replaces an existing file in one step, so the target is never briefly missing.
+            if target.is_dir() {
+                remove_if_exists(&target)?;
+            }
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }

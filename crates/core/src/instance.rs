@@ -205,7 +205,10 @@ impl Instance {
 
     pub fn save(&self) -> Result<()> {
         std::fs::create_dir_all(&self.dir)?;
-        std::fs::write(self.dir.join(CONFIG_FILE), toml::to_string_pretty(&self.config)?)?;
+        // Replace by rename so a crash mid-write never leaves an unreadable `instance.toml` that hides the instance.
+        let tmp = self.dir.join("instance.toml.tmp");
+        std::fs::write(&tmp, toml::to_string_pretty(&self.config)?)?;
+        std::fs::rename(&tmp, self.dir.join(CONFIG_FILE))?;
         Ok(())
     }
 
