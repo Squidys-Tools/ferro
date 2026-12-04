@@ -33,7 +33,7 @@ Minecraft launcher: Rust core + Odin UI, Windows-only for now. Scope: vanilla, F
   - Game mode (`on_launch = hide`): on `launched` the UI hides the window, releases the D3D device (`gfx_shutdown`) and trims its working set; a tray icon or `game_exited` restores it.
 
 ## Commands
-- `t3.json` exposes Run (dev data) / Build / Test / Lint / Rebuild icons as T3 Code actions; `scripts/dev.ps1` builds and opens the UI on `.dev-data`.
+- `t3.json` exposes Run (dev data) / Build / Test / Lint / Rebuild icons as T3 Code actions; `scripts/dev.ps1` builds and opens the UI on `.dev-data`. "Clean build output" (`cargo clean`, which also removes the Odin exe in `target/`) runs when a thread with its own worktree settles.
 - Build everything: `powershell -File build.ps1` (Odin lives at `%LOCALAPPDATA%\Programs\odin\odin.exe` if not on PATH).
 - Tests: `cargo test --workspace`; lint: `cargo clippy --workspace`.
 - Odin UI only: `odin build ui -out:target/release/ferro-ui.exe -subsystem:windows -o:speed` (needs `ferro.dll` next to the exe).

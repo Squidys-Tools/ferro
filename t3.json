@@ -25,6 +25,12 @@
       "name": "Rebuild icons",
       "command": "python scripts/hugeicons.py",
       "icon": "configure"
+    },
+    {
+      "name": "Clean build output",
+      "command": "cargo clean",
+      "icon": "build",
+      "runOnSettle": true
     }
   ]
 }
