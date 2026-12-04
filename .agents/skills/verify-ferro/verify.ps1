@@ -3,7 +3,7 @@
 #   verify.ps1 launch [-Run <id>] [-Demo|-Seed]  build must already exist; starts the UI on .verify/<id>/data
 #                                                -Demo: offline demo root (`ferro demo`); -Seed: real network, 1 account + 1 instance
 #   verify.ps1 doctor  -Run <id>                 is this run's UI alive, ours, current and drivable?
-#   verify.ps1 act     -Run <id> [-Click x,y] [-DoubleClick x,y] [-Move x,y] [-Wheel n] [-Type text] [-Key Enter|Escape|Backspace] [-Shot name] [-Wait ms]
+#   verify.ps1 act     -Run <id> [-Click x,y] [-DoubleClick x,y] [-Move x,y] [-Wheel n] [-Type text] [-Key Enter|Escape|Backspace] [-DropFiles files] [-Shot name] [-Wait ms]
 #   verify.ps1 cli     -Run <id> -- <ferro args>  runs ferro.exe --root <run data>
 #   verify.ps1 stop    -Run <id> [-Purge]        kills only this run's PID; -Purge also deletes data/ (evidence/ stays)
 #
@@ -14,7 +14,7 @@ param(
   [string]$Run = "",
   [switch]$Seed, [switch]$Demo,
   [object]$Click = "", [object]$DoubleClick = "", [object]$Move = "", [int]$Wheel = 0,
-  [string]$Type = "", [ValidateSet("", "Enter", "Escape", "Backspace")] [string]$Key = "",
+  [string]$Type = "", [ValidateSet("", "Enter", "Escape", "Backspace")] [string]$Key = "", [string[]]$DropFiles = @(),
   [string]$Shot = "", [int]$Wait = 400, [int]$Repeat = 1,
   [switch]$Purge,
   [Parameter(ValueFromRemainingArguments)] [string[]]$Rest
@@ -112,9 +112,10 @@ switch ($Command) {
       & $cliExe --root $data create Seeded | Out-File -Append (Join-Path $dir "seed.log")
       if ($LASTEXITCODE -ne 0) { throw "seeding failed; see $dir\seed.log" }
     }
-    $old = $env:FERRO_HOME; $env:FERRO_HOME = $data
+    $old = $env:FERRO_HOME; $oldDrop = $env:FERRO_TEST_DROP_FILE
+    $env:FERRO_HOME = $data; $env:FERRO_TEST_DROP_FILE = Join-Path $dir "drop-files.txt"
     try { $p = Start-Process $ui -WorkingDirectory $repo -PassThru -RedirectStandardError (Join-Path $dir "ui-stderr.log") -RedirectStandardOutput (Join-Path $dir "ui-stdout.log") }
-    finally { $env:FERRO_HOME = $old }
+    finally { $env:FERRO_HOME = $old; $env:FERRO_TEST_DROP_FILE = $oldDrop }
     $deadline = (Get-Date).AddSeconds(20)
     do { Start-Sleep -Milliseconds 250; $p.Refresh() } while ($p.MainWindowHandle -eq 0 -and -not $p.HasExited -and (Get-Date) -lt $deadline)
     if ($p.HasExited) { throw "ferro-ui exited with $($p.ExitCode); see $dir\ui-stderr.log" }
@@ -178,6 +179,14 @@ switch ($Command) {
       }
       if ($Wheel -ne 0) { $W::SendMessageW($h, 0x20A, [IntPtr]((120 * $Wheel) -shl 16), [IntPtr]0) | Out-Null }
       foreach ($ch in $Type.ToCharArray()) { $W::SendMessageW($h, 0x102, [IntPtr][int]$ch, [IntPtr]0) | Out-Null }
+      $DropFiles = @($DropFiles | ForEach-Object { $_ -split "," } | Where-Object { $_ -ne "" })
+      if ($DropFiles.Count -gt 0) {
+        # Real WM_DROPFILES can't be posted cross-process (its HGLOBAL belongs to the sender). The UI's
+        # env-gated test hook reads this list and runs the same handle_drop_paths function as WM_DROPFILES.
+        $paths = foreach ($f in $DropFiles) { (Resolve-Path $f).Path }
+        Set-Content (Join-Path (Get-RunDir $Run) "drop-files.txt") $paths
+        $W::SendMessageW($h, 0x8002, [IntPtr]0, [IntPtr]0) | Out-Null
+      }
       switch ($Key) {
         "Enter" { $W::SendMessageW($h, 0x102, [IntPtr]13, [IntPtr]0) | Out-Null }
         "Backspace" { $W::SendMessageW($h, 0x102, [IntPtr]8, [IntPtr]0) | Out-Null }

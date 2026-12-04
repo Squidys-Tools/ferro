@@ -185,7 +185,7 @@ pub(crate) fn sync_local(instance: &Instance) -> Result<ContentManifest> {
     Ok(manifest)
 }
 
-fn blank(kind: ContentKind) -> ContentEntry {
+pub(crate) fn blank(kind: ContentKind) -> ContentEntry {
     ContentEntry {
         file_name: String::new(),
         kind,
@@ -476,6 +476,8 @@ mod tests {
             java: Default::default(),
             window: None,
             modpack: None,
+            group: None,
+            created: 0,
         };
         Instance { id: "t".into(), dir: dir.to_path_buf(), config }
     }

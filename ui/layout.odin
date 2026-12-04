@@ -97,6 +97,23 @@ set_status :: proc(text: string) {
 	win.SetTimer(app.hwnd, 1, STATUS_SECONDS * 1000 + 50, nil)
 }
 
+// Drops can install several files in one gesture; each result gets its own toast instead of overwriting the last.
+queue_status :: proc(text: string) {
+	if app.status == "" || time.duration_seconds(time.tick_since(app.status_at)) >= STATUS_SECONDS {
+		set_status(text)
+		return
+	}
+	append(&app.status_queue, strings.clone(text))
+}
+
+advance_status_queue :: proc() {
+	if app.status == "" || len(app.status_queue) == 0 || time.duration_seconds(time.tick_since(app.status_at)) < STATUS_SECONDS {return}
+	next := app.status_queue[0]
+	ordered_remove(&app.status_queue, 0)
+	set_status(next)
+	delete(next)
+}
+
 frame :: proc() {
 	if app.game_mode {
 		return
@@ -489,6 +506,7 @@ draw_dialog :: proc(W, H: f32) {
 	case .Versions: w, h = min(W - 80 * s, 640 * s), min(H - 80 * s, 520 * s)
 	case .Delete, .Delete_Save, .Delete_Server: w, h = min(W - 80 * s, 560 * s), 220 * s
 	case .Server: w, h = min(W - 80 * s, 560 * s), 390 * s
+	case .Duplicate: w, h = min(W - 80 * s, 560 * s), 252 * s
 	case .New_Instance: w, h = min(W - 80 * s, 860 * s), min(H - 80 * s, 540 * s)
 	}
 	panel := Rect{(W - w) / 2, (H - h) / 2, w, h}
@@ -532,6 +550,21 @@ draw_dialog :: proc(W, H: f32) {
 			close_dialog()
 		}
 		if button(g, fonts, t, "Cancel", {inner.x + inner.w - 232 * s, by, 100 * s, 42 * s}, .Ghost) {
+			close_dialog()
+		}
+	case .Duplicate:
+		page_title(concat({"Duplicate ", app.dialog.title}), inner)
+		y := inner.y + fonts.title.height + 28 * s
+		muted(fit_text(&fonts.body, "The copy gets its own folder and shares store-backed content by hard link.", inner.w), inner.x, y)
+		y += fonts.body.height + 20 * s
+		muted("Include worlds and backups", inner.x, y + 8 * s)
+		app.duplicate_worlds = toggle("duplicate-worlds", app.duplicate_worlds, {inner.x + inner.w - 52 * s, y, 48 * s, 30 * s})
+		by := inner.y + inner.h - 42 * s
+		if button(g, fonts, t, "Duplicate", {inner.x + inner.w - 132 * s, by, 132 * s, 42 * s}, .Primary) {
+			op_start(send(struct {op, instance: string, include_worlds: bool} {"duplicate_instance", app.dialog.instance, app.duplicate_worlds}), "Duplicating instance")
+			close_dialog()
+		}
+		if button(g, fonts, t, "Cancel", {inner.x + inner.w - 244 * s, by, 100 * s, 42 * s}, .Ghost) {
 			close_dialog()
 		}
 	case .Delete:

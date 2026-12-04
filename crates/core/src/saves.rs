@@ -170,7 +170,7 @@ mod tests {
 
     fn instance() -> Instance {
         let dir = std::env::temp_dir().join(format!("ferro-saves-{}", uuid::Uuid::new_v4().simple()));
-        let config = InstanceConfig { name: "t".into(), minecraft: "1".into(), loader: Loader::Vanilla, java: JavaSettings::default(), window: None, modpack: None };
+        let config = InstanceConfig { name: "t".into(), minecraft: "1".into(), loader: Loader::Vanilla, java: JavaSettings::default(), window: None, modpack: None, group: None, created: 0 };
         Instance { id: "t".into(), dir, config }
     }
 

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::Core;
 use crate::auth::{Account, AccountKind};
 use crate::content::{ContentEntry, ContentKind, ContentManifest, Update};
-use crate::core::{OnLaunch, SearchKind, VersionSummary};
+use crate::core::{InstancesSort, OnLaunch, SearchKind, VersionSummary};
 use crate::gc::CleanReport;
 use crate::instance::InstanceConfig;
 use crate::settings::InstanceChanges;
@@ -76,6 +76,8 @@ pub enum Command {
         on_launch: Option<OnLaunch>,
         #[serde(default)]
         animation_ms: Option<u32>,
+        #[serde(default)]
+        instances_sort: Option<InstancesSort>,
     },
     Search {
         #[serde(default)]
@@ -126,6 +128,15 @@ pub enum Command {
     },
     DeleteInstance {
         instance: String,
+    },
+    DuplicateInstance {
+        instance: String,
+        include_worlds: bool,
+    },
+    /// A local `.jar`/`.zip` dropped into an instance; the kind is detected from the archive contents.
+    InstallLocalContent {
+        instance: String,
+        path: PathBuf,
     },
     /// Removes unused store files, libraries, assets and Java runtimes.
     CleanStorage,
@@ -269,6 +280,8 @@ pub struct InstanceSummary {
     pub dir: PathBuf,
     pub modpack: Option<String>,
     pub icon_url: Option<String>,
+    pub group: Option<String>,
+    pub created: u64,
     #[serde(flatten)]
     pub stats: PlayStats,
 }
@@ -278,6 +291,8 @@ impl From<&Instance> for InstanceSummary {
         let lv = i.config.loader.kind_and_version();
         Self {
             icon_url: i.config.modpack.as_ref().and_then(|m| m.icon_url.clone()),
+            group: i.config.group.clone(),
+            created: i.config.created,
             stats: i.stats(),
             id: i.id.clone(),
             name: i.config.name.clone(),
@@ -322,11 +337,12 @@ pub enum Event {
     Launched { request: u64, pid: u32, timings: Timings },
     GameExited { request: u64, code: Option<i32> },
     /// `themes_dir` is where user theme files live (created if missing).
-    Config { request: u64, theme: Option<String>, on_launch: OnLaunch, animation_ms: u32, themes_dir: PathBuf, root: PathBuf, demo: bool },
+    Config { request: u64, theme: Option<String>, on_launch: OnLaunch, animation_ms: u32, instances_sort: InstancesSort, themes_dir: PathBuf, root: PathBuf, demo: bool },
     /// `rgba` is base64 of `width` x `height` RGBA8 pixels.
     Image { request: u64, path: PathBuf, width: u32, height: u32, rgba: String },
     SearchResults { request: u64, hits: Vec<SearchHit>, offset: u32, total_hits: u32 },
     Content { request: u64, instance: String, entries: Vec<ContentSummary> },
+    LocalContentInstalled { request: u64, instance: String, file_name: String, kind: ContentKind, title: String },
     Updates { request: u64, instance: String, updates: Vec<Update> },
     InstanceDeleted { request: u64, instance: String, freed: CleanReport },
     InstanceSettings { request: u64, instance: String, config: InstanceConfig, total_memory_mb: u32 },
@@ -490,7 +506,7 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
             });
         }
         Command::GetConfig => emit_config(sink, core, request, core.config()),
-        Command::SetConfig { theme, on_launch, animation_ms } => {
+        Command::SetConfig { theme, on_launch, animation_ms, instances_sort } => {
             let config = core.update_config(|c| {
                 if theme.is_some() {
                     c.theme = theme;
@@ -500,6 +516,9 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
                 }
                 if let Some(ms) = animation_ms {
                     c.animation_ms = ms.min(400);
+                }
+                if let Some(sort) = instances_sort {
+                    c.instances_sort = sort;
                 }
             })?;
             emit_config(sink, core, request, config);
@@ -551,6 +570,15 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
         Command::DeleteInstance { instance } => {
             let freed = core.delete_instance(&instance).await?;
             sink.emit(Event::InstanceDeleted { request, instance, freed });
+        }
+        Command::DuplicateInstance { instance, include_worlds } => {
+            let instance = core.duplicate_instance(&instance, include_worlds).await?;
+            sink.emit(Event::InstanceCreated { request, instance: (&instance).into() });
+        }
+        Command::InstallLocalContent { instance, path } => {
+            let (manifest, install) = core.install_local_content(&instance, &path).await?;
+            emit_content(sink, request, instance.clone(), &manifest);
+            sink.emit(Event::LocalContentInstalled { request, instance, file_name: install.file_name, kind: install.kind, title: install.title });
         }
         Command::CleanStorage => {
             let freed = core.clean_all().await?;
@@ -674,7 +702,7 @@ fn emit_config(sink: &Sink, core: &Core, request: u64, config: crate::core::Conf
     let themes_dir = core.paths.root.join("themes");
     let _ = std::fs::create_dir_all(&themes_dir);
     let root = std::path::absolute(&core.paths.root).unwrap_or_else(|_| core.paths.root.clone());
-    sink.emit(Event::Config { request, theme: config.theme, on_launch: config.on_launch, animation_ms: config.animation_ms, themes_dir, root, demo: core.is_demo() });
+    sink.emit(Event::Config { request, theme: config.theme, on_launch: config.on_launch, animation_ms: config.animation_ms, instances_sort: config.instances_sort, themes_dir, root, demo: core.is_demo() });
 }
 
 async fn emit_servers(sink: &Sink, core: &Arc<Core>, request: u64, instance: String) -> Result<()> {

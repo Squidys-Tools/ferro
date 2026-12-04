@@ -245,6 +245,8 @@ pub fn install_modpack(cat: &Catalog, paths: &Paths, project: &str, version: Opt
             version_id: Some(v.id.clone()),
             icon_url: p.hit.icon_url.clone(),
         }),
+        group: None,
+        created: 0,
     };
     let instance = instance::create(paths, config)?;
     // Packs are built from generated mod lists; keep the ones that actually run on the pack's version and loader.
@@ -750,17 +752,30 @@ fn generate_instances(paths: &Paths, cat: &Catalog) -> Result<usize> {
     let count = plans.len();
     let silent: ProgressFn = std::sync::Arc::new(|_, _, _| {});
     for plan in plans.drain(..) {
-        let instance = match plan.modpack {
+        let mut instance = match plan.modpack {
             Some(pack) => install_modpack(cat, paths, pack, None, &silent)?,
             None => {
                 let loader = match plan.loader {
                     None => Loader::Vanilla,
                     Some(kind) => kind.with_version(newest_stable(&cat.loader_versions(kind, plan.minecraft)).context("demo loader")?),
                 };
-                let config = InstanceConfig { name: plan.name.into(), minecraft: plan.minecraft.into(), loader, java: JavaSettings::default(), window: None, modpack: None };
+                let config = InstanceConfig { name: plan.name.into(), minecraft: plan.minecraft.into(), loader, java: JavaSettings::default(), window: None, modpack: None, group: None, created: 0 };
                 instance::create(paths, config)?
             }
         };
+        // Exercise grouping and date-created sorting. Ages are stable relative ordering without depending on
+        // wall-clock exact values, and regeneration keeps the same groups every time.
+        let group = match instance.config.name.as_str() {
+            "Survival Plus" | "Shader Showcase" | "Mod Hoarder" => Some("Survival"),
+            "Creative Builds" | "The Extremely Long Instance Name That Keeps Going To Test Truncation Everywhere In The Launcher" => Some("Creative"),
+            "Speedrun Practice" | "Old School" => Some("Challenges"),
+            "Crash Test" | "Snapshot Testing" | "Custom Java" => Some("Testing"),
+            _ if instance.config.modpack.is_some() => Some("Modpacks"),
+            _ => None,
+        };
+        instance.config.group = group.map(str::to_string);
+        instance.config.created = now().saturating_sub((1 + seed(&instance.config.name) % 90) * DAY);
+        instance.save()?;
         let mut manifest = content::sync_local(&instance)?;
         let loaders_for = |kind: ContentKind| kind.loaders(&instance.config.loader);
         for (i, slug) in plan.content.iter().enumerate() {

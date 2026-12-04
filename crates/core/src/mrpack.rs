@@ -117,7 +117,7 @@ fn extract_overrides(mrpack: &Path, game_dir: &Path) -> Result<()> {
 }
 
 /// Creates a new instance from a `.mrpack` file. On failure the half-made instance is removed again.
-pub async fn import(http: &reqwest::Client, paths: &Paths, mrpack: &Path, name: Option<&str>, progress: &ProgressFn) -> Result<Instance> {
+pub async fn import(http: &reqwest::Client, paths: &Paths, mrpack: &Path, name: Option<&str>, offline: bool, progress: &ProgressFn) -> Result<Instance> {
     let path = mrpack.to_path_buf();
     let index = tokio::task::spawn_blocking(move || read_index(&path)).await??;
     let minecraft = index.dependencies.get("minecraft").context("modpack doesn't say which Minecraft version it needs")?.clone();
@@ -128,9 +128,11 @@ pub async fn import(http: &reqwest::Client, paths: &Paths, mrpack: &Path, name: 
         java: Default::default(),
         window: None,
         modpack: Some(ModpackInfo { name: index.name.clone(), version: index.version_id.clone(), project_id: None, version_id: None, icon_url: None }),
+        group: None,
+        created: 0,
     };
     let instance = instance::create(paths, config)?;
-    match populate(http, paths, &instance, &index, mrpack, progress).await {
+    match populate(http, paths, &instance, &index, mrpack, offline, progress).await {
         Ok(()) => Ok(instance),
         Err(e) => {
             let _ = std::fs::remove_dir_all(&instance.dir);
@@ -139,7 +141,7 @@ pub async fn import(http: &reqwest::Client, paths: &Paths, mrpack: &Path, name: 
     }
 }
 
-async fn populate(http: &reqwest::Client, paths: &Paths, instance: &Instance, index: &Index, mrpack: &Path, progress: &ProgressFn) -> Result<()> {
+async fn populate(http: &reqwest::Client, paths: &Paths, instance: &Instance, index: &Index, mrpack: &Path, offline: bool, progress: &ProgressFn) -> Result<()> {
     let mut placements = Vec::new();
     let mut downloads = Vec::new();
     for f in index.files.iter().filter(|f| f.env.as_ref().is_none_or(|e| e.client != "unsupported")) {
@@ -148,6 +150,9 @@ async fn populate(http: &reqwest::Client, paths: &Paths, instance: &Instance, in
         let sha1 = f.hashes.get("sha1").ok_or_else(|| anyhow!("{} has no sha1", f.path))?;
         downloads.push(Download { url: url.clone(), path: store_path(paths, sha1), sha1: Some(sha1.clone()), size: Some(f.file_size) });
         placements.push((store_path(paths, sha1), instance.game_dir().join(rel)));
+    }
+    if offline && !downloads.is_empty() {
+        bail!("demo data is offline, so modpacks with downloaded files can't be imported");
     }
     download::ensure_all(http, "modpack files", downloads, Verify::Size, 16, progress).await?;
     let game = instance.game_dir();
@@ -159,8 +164,18 @@ async fn populate(http: &reqwest::Client, paths: &Paths, instance: &Instance, in
         extract_overrides(&pack, &game)
     })
     .await??;
-    // Identifies every file on Modrinth by hash, so updates and export work for pack content too.
-    content::sync(http, instance).await?;
+    // Identifies every file on Modrinth by hash, so updates and export work for pack content too. Demo roots
+    // stay offline and only record the local files.
+    if offline {
+        let instance = instance.clone();
+        tokio::task::spawn_blocking(move || {
+            let manifest = content::sync_local(&instance)?;
+            content::save(&instance, &manifest)
+        })
+        .await??;
+    } else {
+        content::sync(http, instance).await?;
+    }
     Ok(())
 }
 
@@ -185,7 +200,7 @@ pub async fn install_from_modrinth(
     let pack = store_path(paths, &file.hashes.sha1);
     let item = Download { url: file.url.clone(), path: pack.clone(), sha1: Some(file.hashes.sha1.clone()), size: Some(file.size) };
     download::ensure_all(http, "modpack", vec![item], Verify::Size, 1, progress).await?;
-    let mut instance = import(http, paths, &pack, Some(&project.title), progress).await?;
+    let mut instance = import(http, paths, &pack, Some(&project.title), false, progress).await?;
     if let Some(info) = instance.config.modpack.as_mut() {
         info.project_id = Some(project.id);
         info.version_id = Some(version.id);

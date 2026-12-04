@@ -25,6 +25,7 @@ App :: struct {
 	menu_anchor:     Rect,
 	section:         Section,
 	status:          string,
+	status_queue:    [dynamic]string,
 	status_at:       time.Tick,
 	error:           string,
 	error_log:       string, // instance whose crash the error toast is about ("View log")
@@ -58,8 +59,12 @@ App :: struct {
 	new_step:        int,
 	new_type:        New_Type,
 	instances_filter: int,
+	instances_group: string,
+	instances_sort: Instance_Sort,
 	instances_search: Text_Field,
 	content_search:  Text_Field,
+	import_path:     string,
+	duplicate_worlds: bool,
 	// settings page
 	offline_name:    Text_Field,
 	device_code:     string,
@@ -83,6 +88,7 @@ App :: struct {
 	search_key:      string,
 	search_loading:  bool,
 	op:              Operation,
+	op_label:        string,
 	op_project:      string,
 	op_stage:        string,
 	icons:           Icons,
@@ -350,9 +356,16 @@ wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lp
 		app.tracking_mouse = false
 		if !ui.mouse_down {ui.mouse = {-1e6, -1e6}}
 		app.dirty = true
+	case win.WM_DROPFILES:
+		on_wm_dropfiles(win.HDROP(wparam))
+		return 0
+	case DROP_TEST_MESSAGE:
+		run_drop_test_hook()
+		return 0
 	case win.WM_TIMER:
 		// The status-toast timer fires once; the log poll timer repeats until the Logs tab stops it.
 		if wparam != LOG_POLL_TIMER {win.KillTimer(hwnd, uintptr(wparam))}
+		advance_status_queue()
 		app.dirty = true
 		return 0
 	case win.WM_LBUTTONDOWN, win.WM_LBUTTONDBLCLK:
@@ -438,6 +451,7 @@ main :: proc() {
 	}
 	win.RegisterClassExW(&wc)
 	app.hwnd = win.CreateWindowExW(0, class_name, win.L("ferro"), win.WS_OVERLAPPEDWINDOW, win.CW_USEDEFAULT, win.CW_USEDEFAULT, 1100, 720, nil, nil, instance, nil)
+	win.DragAcceptFiles(app.hwnd, true)
 	ui.scale = f32(win.GetDpiForWindow(app.hwnd)) / 96
 	ui.clip = NO_CLIP_RECT
 	// SWP_FRAMECHANGED makes Windows ask WM_NCCALCSIZE again, which removes the system title bar.

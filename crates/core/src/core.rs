@@ -6,12 +6,14 @@ use serde::{Deserialize, Serialize};
 use crate::auth::{self, Account, AccountStore, DeviceCode};
 use crate::content::{self, ContentKind, ContentManifest, Update};
 use crate::demo::{self, Catalog};
+use crate::duplicate;
 use crate::download::{ProgressFn, Verify};
 use crate::instance::{self, Instance, InstanceConfig, Loader, LoaderKind};
 use crate::launch::{self, Launched};
 use crate::meta::{LoaderVersion, Manifest, Meta};
 use crate::gc::{self, CleanReport};
 use crate::icons;
+use crate::local_content::{self, LocalInstall};
 use crate::logs;
 use crate::saves;
 use crate::servers;
@@ -37,6 +39,19 @@ pub struct Config {
     /// Demo data root (`ferro demo`): Modrinth, Mojang and loader queries come from `demo/catalog.json`, installs
     /// write fake files, and launches start a short-lived stand-in process instead of the game.
     pub demo: bool,
+    /// How the Instances page sorts its grid.
+    pub instances_sort: InstancesSort,
+}
+
+/// Instances page ordering. Everything but name sorts newest/most first.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InstancesSort {
+    #[default]
+    Name,
+    LastPlayed,
+    DateCreated,
+    PlayTime,
 }
 
 /// What the launcher window does once the game is running.
@@ -182,7 +197,7 @@ impl Core {
                 kind.with_version(version)
             }
         };
-        let config = InstanceConfig { name: name.to_string(), minecraft, loader, java: Default::default(), window: None, modpack: None };
+        let config = InstanceConfig { name: name.to_string(), minecraft, loader, java: Default::default(), window: None, modpack: None, group: None, created: 0 };
         instance::create(&self.paths, config)
     }
 
@@ -362,7 +377,27 @@ impl Core {
 
     pub async fn import_modpack(&self, path: &std::path::Path, progress: &ProgressFn) -> Result<Instance> {
         let _storage = self.storage_lock.read().await;
-        mrpack::import(&self.http, &self.paths, path, None, progress).await
+        mrpack::import(&self.http, &self.paths, path, None, self.demo.is_some(), progress).await
+    }
+
+    /// Copies an instance. Worlds (and their backups) are optional; store-backed content is hard-linked.
+    pub async fn duplicate_instance(&self, id: &str, include_worlds: bool) -> Result<Instance> {
+        let instance = self.instance(id)?;
+        let _storage = self.storage_lock.read().await;
+        let _guard = self.content_lock.lock().await;
+        let paths = self.paths.clone();
+        tokio::task::spawn_blocking(move || duplicate::duplicate(&paths, &instance, include_worlds)).await?
+    }
+
+    /// Installs a local `.jar` or `.zip` dropped onto the UI, detecting mod/resourcepack/shader from its contents.
+    pub async fn install_local_content(&self, id: &str, path: &std::path::Path) -> Result<(ContentManifest, LocalInstall)> {
+        let instance = self.instance(id)?;
+        let _guard = self.content_lock.lock().await;
+        let (inst, source) = (instance.clone(), path.to_path_buf());
+        // Dropped files stay local entries: syncing them against Modrinth would make a hand-installed file look
+        // like a managed Modrinth install just because its hash matches.
+        let (manifest, install) = tokio::task::spawn_blocking(move || local_content::install(&inst, &source)).await??;
+        Ok((manifest, install))
     }
 
     pub async fn install_modpack(&self, project: &str, version: Option<&str>, progress: &ProgressFn) -> Result<Instance> {
