@@ -260,6 +260,8 @@ enum AccountCmd {
 enum LoaderArg {
     Fabric,
     Quilt,
+    Neoforge,
+    Forge,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -267,6 +269,8 @@ enum LoaderChoice {
     Vanilla,
     Fabric,
     Quilt,
+    Neoforge,
+    Forge,
 }
 
 impl From<LoaderArg> for LoaderKind {
@@ -274,6 +278,8 @@ impl From<LoaderArg> for LoaderKind {
         match l {
             LoaderArg::Fabric => LoaderKind::Fabric,
             LoaderArg::Quilt => LoaderKind::Quilt,
+            LoaderArg::Neoforge => LoaderKind::NeoForge,
+            LoaderArg::Forge => LoaderKind::Forge,
         }
     }
 }
@@ -284,6 +290,8 @@ impl LoaderChoice {
             LoaderChoice::Vanilla => None,
             LoaderChoice::Fabric => Some(LoaderKind::Fabric),
             LoaderChoice::Quilt => Some(LoaderKind::Quilt),
+            LoaderChoice::Neoforge => Some(LoaderKind::NeoForge),
+            LoaderChoice::Forge => Some(LoaderKind::Forge),
         }
     }
 }

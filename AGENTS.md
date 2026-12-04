@@ -2,7 +2,7 @@
 
 Hosted only on GitCafe: https://git.cafe/squidllee/ferro (public). Never mirror it to GitHub or GitLab. Use the `cafe` CLI for repos, pull requests and issues; never `gh`.
 
-Minecraft launcher: Rust core + Odin UI, Windows-only for now. Scope: vanilla, Fabric, Quilt, Modrinth (content + `.mrpack`). CurseForge, Forge/NeoForge not yet.
+Minecraft launcher: Rust core + Odin UI, Windows-only for now. Scope: vanilla, Fabric, Quilt, NeoForge, Forge, Modrinth (content + `.mrpack`). CurseForge not yet.
 
 ## Layout
 - `crates/core` - all launcher logic (metadata, downloads, Java runtimes, launch plans, Microsoft auth, instances, `api` message protocol).
@@ -38,7 +38,7 @@ Minecraft launcher: Rust core + Odin UI, Windows-only for now. Scope: vanilla, F
 
 ## Demo data (use this for UI and flow testing)
 - `ferro demo [dir] [--force]` (default `.dev-data/demo`) writes a complete offline data root; `scripts/demo.ps1` (t3.json "Run (demo data)") rebuilds, regenerates and opens the UI on it. Test UI changes against it rather than real data; the top bar shows a "Demo data" badge.
-- Contents (`crates/core/src/demo.rs`): 15 instances from realistic to worst case (Survival Plus with updates and disabled mods, Mod Hoarder with 130+ mods, Kitchen Sink and Skyblock modpacks with icons, Crash Test with a missing dependency + crash report, Empty Instance, a 96-character name, a non-ASCII name, a one-letter name, a snapshot, 1.8.9, custom Java/memory/window settings), play stats, game logs and `latest.log`, crash reports, worlds with icons and backup zips, screenshots, multiplayer server lists (`servers.dat`) with icons and one offline server, 4 offline accounts, generated classic/slim/legacy skins, fake Mojang runtimes and system Java installs, and themes (ink, neon, worst-case contrast/extremes, a photo background, a broken JSON file).
+- Contents (`crates/core/src/demo.rs`): 17 instances from realistic to worst case (Survival Plus with updates and disabled mods, Mod Hoarder with 130+ mods, Kitchen Sink and Skyblock modpacks with icons, Crash Test with a missing dependency + crash report, Empty Instance, a 96-character name, a non-ASCII name, a one-letter name, a snapshot, 1.8.9, custom Java/memory/window settings), play stats, game logs and `latest.log`, crash reports, worlds with icons and backup zips, screenshots, multiplayer server lists (`servers.dat`) with icons and one offline server, 4 offline accounts, generated classic/slim/legacy skins, fake Mojang runtimes and system Java installs, and themes (ink, neon, worst-case contrast/extremes, a photo background, a broken JSON file).
 - `config.toml` gets `demo = true`: the core then answers Mojang versions, loader versions, Modrinth search/versions/installs/updates/modpacks from `demo/catalog.json` (233 fake projects, icons pre-cached under `cache/icons`), writes fake files, and launches a hidden `cmd` process instead of the game (about 45 s; instances with a `demo-crash` file exit with code 1). Nothing touches the network.
 - Regenerating only replaces a folder containing the `.ferro-demo` marker, so it can never wipe real data. Generated content is deterministic (names hash to the same choices every run).
 - When adding a feature, extend the generator so the demo root exercises it (e.g. the log viewer reads the demo logs and crash reports).

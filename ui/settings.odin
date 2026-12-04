@@ -14,7 +14,7 @@ MEMORY_STEP :: 256
 // Everything the form edits, so "unsaved changes" is a plain comparison with what was loaded.
 Form_Values :: struct {
 	minecraft:      string,
-	loader_index:   int, // 0 vanilla, 1 fabric, 2 quilt
+	loader_index:   int, // index in LOADERS
 	loader_version: string, // "" = newest stable
 	memory_max:     int,
 	memory_min:     int,
@@ -88,7 +88,7 @@ on_instance_settings :: proc(e: json.Object) {
 
 	f.orig = Form_Values {
 		minecraft      = strings.clone(jstr(cfg, "minecraft"), a),
-		loader_index   = 1 if kind == "fabric" else (2 if kind == "quilt" else 0),
+		loader_index   = loader_kind_index(kind),
 		loader_version = strings.clone(jstr(loader, "version"), a),
 		memory_max     = int(jnum(java, "memory_max_mb")),
 		memory_min     = int(jnum(java, "memory_min_mb")),
@@ -160,7 +160,7 @@ tab_settings :: proc(r: Rect, inst: Instance) {
 	request_java_info()
 
 	// Loader versions follow the chosen Minecraft version and loader.
-	loader_ids := [?]string{"", "fabric", "quilt"}
+	loader_ids := [?]string{"", "fabric", "quilt", "neoforge", "forge"}
 	if f.cur.loader_index != 0 {
 		key := concat({f.cur.minecraft, "|", loader_ids[f.cur.loader_index]})
 		if key != f.versions_key {
@@ -323,7 +323,7 @@ save_form :: proc(instance: string) {
 		window_width:  int,
 		window_height: int,
 	}
-	kinds := [?]Maybe(string){nil, "fabric", "quilt"}
+	kinds := [?]Maybe(string){nil, "fabric", "quilt", "neoforge", "forge"}
 	version: Maybe(string) = f.cur.loader_version if f.cur.loader_version != "" else nil
 	changes := Changes {
 		name          = strings.to_string(f.name.text),

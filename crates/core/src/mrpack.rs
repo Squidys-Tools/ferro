@@ -11,7 +11,7 @@ use sha2::{Digest, Sha512};
 
 use crate::content::{self, ContentKind, link_from_store, store_path};
 use crate::download::{self, Download, ProgressFn, Verify};
-use crate::instance::{self, Instance, InstanceConfig, Loader, ModpackInfo};
+use crate::instance::{self, Instance, InstanceConfig, Loader, ModpackInfo, version_component};
 use crate::modrinth::{Modrinth, pick_version};
 use crate::paths::Paths;
 
@@ -84,14 +84,21 @@ fn read_index(mrpack: &Path) -> Result<Index> {
 }
 
 fn loader_of(deps: &HashMap<String, String>) -> Result<Loader> {
+    if let Some(v) = deps.get("neoforge") {
+        version_component("neoforge", v)?;
+        return Ok(Loader::NeoForge { version: v.clone() });
+    }
+    if let Some(v) = deps.get("forge") {
+        version_component("forge", v)?;
+        return Ok(Loader::Forge { version: v.clone() });
+    }
     if let Some(v) = deps.get("fabric-loader") {
+        version_component("fabric", v)?;
         return Ok(Loader::Fabric { version: v.clone() });
     }
     if let Some(v) = deps.get("quilt-loader") {
+        version_component("quilt", v)?;
         return Ok(Loader::Quilt { version: v.clone() });
-    }
-    if let Some(name) = ["forge", "neoforge"].into_iter().find(|l| deps.contains_key(*l)) {
-        bail!("{name} modpacks aren't supported yet (Fabric and Quilt only)");
     }
     Ok(Loader::Vanilla)
 }
@@ -121,6 +128,7 @@ pub async fn import(http: &reqwest::Client, paths: &Paths, mrpack: &Path, name: 
     let path = mrpack.to_path_buf();
     let index = tokio::task::spawn_blocking(move || read_index(&path)).await??;
     let minecraft = index.dependencies.get("minecraft").context("modpack doesn't say which Minecraft version it needs")?.clone();
+    version_component("Minecraft", &minecraft)?;
     let config = InstanceConfig {
         name: name.unwrap_or(&index.name).to_string(),
         minecraft,
@@ -253,6 +261,8 @@ pub fn export(instance: &Instance, out: &Path) -> Result<()> {
     let loader = match &cfg.loader {
         Loader::Fabric { version } => Some(("fabric-loader", version)),
         Loader::Quilt { version } => Some(("quilt-loader", version)),
+        Loader::NeoForge { version } => Some(("neoforge", version)),
+        Loader::Forge { version } => Some(("forge", version)),
         Loader::Vanilla => None,
     };
     if let Some((key, version)) = loader {
@@ -313,5 +323,15 @@ mod tests {
         assert!(!allowed_url("http://cdn.modrinth.com/x.jar"));
         assert!(!allowed_url("https://cdn.modrinth.com.evil.net/x.jar"));
         assert!(!allowed_url("https://example.com/x.jar"));
+    }
+
+    #[test]
+    fn modpack_loader_versions_cannot_escape_into_instance_files() {
+        let deps = HashMap::from([
+            ("minecraft".to_string(), "1.21.1".to_string()),
+            ("forge".to_string(), r"x\..\..\..\instances\seed\minecraft\seed".to_string()),
+        ]);
+        let err = loader_of(&deps).unwrap_err();
+        assert!(err.to_string().contains("unsafe forge version"), "{err}");
     }
 }
