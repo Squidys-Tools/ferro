@@ -7,11 +7,12 @@ Minecraft launcher: Rust core + Odin UI, Windows-only for now. Scope: vanilla, F
 ## Layout
 - `crates/core` - all launcher logic (metadata, downloads, Java runtimes, launch plans, Microsoft auth, instances, `api` message protocol).
   - `modrinth.rs` API client; `content.rs` per-instance mods/packs/shaders (`content.json`, hash-addressed `store/` hard-linked into instances, dependency resolution, updates); `mrpack.rs` modpack import/export (path + download-host validation). `duplicate.rs` clones instances (optional worlds, store-backed content hard-linked); `local_content.rs` detects dropped `.jar`/`.zip` files as mods/resource packs/shaders and records them in `content.json`; `skins.rs` is the local Minecraft skin library (`skins/index.json`, legacy 64x32 conversion, slim detection, front/back previews).
-  - `Config` (`<root>/config.toml`): `theme`, `on_launch` (`keep_open` | `hide` | `exit`), `instances_sort` (`name` | `last_played` | `date_created` | `play_time`).
+  - `Config` (`<root>/config.toml`): `theme`, `on_launch` (`keep_open` | `hide` | `exit`), `instances_sort` (`name` | `last_played` | `date_created` | `play_time`), `check_updates` (default true).
   - `settings.rs` validates instance setting changes (`InstanceChanges`, all fields optional); `Core::update_instance` resolves Minecraft/loader versions (an unsupported loader version falls back to the newest stable one when the Minecraft version changes) and saves `instance.toml`. Plans rebuild automatically because the plan key covers the config.
   - `icons.rs` downloads project icons into `<root>/cache/icons`, decodes (png/webp/jpeg/gif) and scales them; the UI gets raw RGBA (base64) in `icon` events.
   - `java_manage.rs` lists Mojang runtimes and detects system Java from `release` files (JAVA_HOME, PATH, registry, Program Files); Settings can repair or remove unused runtimes.
   - `gc.rs` reclaims disk: store files with link count 1, and libraries/assets/client jars/runtimes no `launch-plan.json` references. `Core::storage_lock` (RwLock) keeps cleanup from racing downloads. Deleted instances are renamed into `instances/.trash` first so a locked folder never ends up half-deleted.
+  - `launcher_update.rs` checks GitCafe's public latest-release endpoint once at UI startup when `check_updates` is on (default true); demo roots skip it, and a newer release only produces a link toast.
 - `crates/ffi` - `ferro.dll`, a C ABI over `ferro_core::api::Host`: JSON commands in, JSON events out, plus a Win32 event handle the UI waits on.
 - `crates/cli` - `ferro.exe`, a CLI over `ferro_core::Core`.
 - `ui/` - Odin UI (`ferro-ui.exe`): Win32 + D3D11, one instanced-quad shader (`ui/shaders.hlsl`, per-quad clip rect for scroll areas), immediate-mode widgets, loads `ferro.dll` with `core:dynlib`.
@@ -45,7 +46,8 @@ Minecraft launcher: Rust core + Odin UI, Windows-only for now. Scope: vanilla, F
 
 ## Commands
 - `t3.json` exposes Run (dev data) / Run (demo data) / Build / Test / Lint / Rebuild icons as T3 Code actions; `scripts/dev.ps1` builds and opens the UI on `.dev-data`. "Clean build output" (`cargo clean`, which also removes the Odin exe in `target/`) runs when a thread with its own worktree settles.
-- Build everything: `powershell -File build.ps1` (Odin lives at `%LOCALAPPDATA%\Programs\odin\odin.exe` if not on PATH). The build compiles `ui/shaders.hlsl` into the ignored `ui/.generated/` blobs with `ferro-shaderc`, so the UI does not compile shaders at startup.
+- Build everything: `powershell -File build.ps1` (Odin lives at `%LOCALAPPDATA%\Programs\odin\odin.exe` if not on PATH). The build compiles `ui/shaders.hlsl` into the ignored `ui/.generated/` blobs with `ferro-shaderc`, so the UI does not compile shaders at startup. It embeds `assets/ferro.ico` (regenerate with `python scripts/generate_icon.py`) and Windows version resources in both executables.
+- Portable release zip: `powershell -File scripts/release.ps1`; writes `dist/ferro-<version>-windows-x64.zip` with the executables, `ferro.dll`, README and licences.
 - Tests: `cargo test --workspace`; lint: `cargo clippy --workspace`.
 - Odin UI only: `odin build ui -out:target/release/ferro-ui.exe -subsystem:windows -o:speed` (needs `ferro.dll` next to the exe).
 - Dev data dir: pass `--root .dev-data` to the CLI or set `FERRO_HOME` (the UI honours `FERRO_HOME`). `.dev-data` is gitignored.

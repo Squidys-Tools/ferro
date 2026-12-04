@@ -32,9 +32,7 @@ SECTION_ICONS := [Section]Icon {
 	.Skins      = .Person,
 }
 
-FERRO_VERSION :: "0.1.0"
 ON_LAUNCH_LABELS := [?]string{"Keep open", "Hide", "Exit"}
-
 device_code_control_widths :: proc(scale, code_w, copy_label_w: f32) -> (control_w, copy_w: f32) {
 	copy_w = max(90 * scale, copy_label_w + 28 * scale)
 	control_w = code_w + copy_w + 14 * scale
@@ -69,7 +67,7 @@ page_settings :: proc(r: Rect) {
 	group("LAUNCHER", {.General, .Appearance, .Storage, .Java}, r.x, &y, list_w - 24 * s)
 	group("ACCOUNT", {.Accounts, .Skins}, r.x, &y, list_w - 24 * s)
 	info_y := r.y + r.h - 2 * (fonts.body.height + 4 * s)
-	muted(concat({"ferro ", FERRO_VERSION}), r.x + 12 * s, info_y)
+	muted(concat({"ferro ", app.version if app.version != "" else "unknown"}), r.x + 12 * s, info_y)
 	muted("Windows", r.x + 12 * s, info_y + fonts.body.height + 4 * s)
 
 	body := Rect{r.x + list_w + 24 * s, r.y, r.w - list_w - 24 * s, r.h}
@@ -96,6 +94,13 @@ page_settings :: proc(r: Rect) {
 		if chosen != int(app.on_launch) {set_on_launch(On_Launch(chosen))}
 		next(&ry, row_h)
 		ry += 18 * s
+		section_label("UPDATES", body.x + 2 * s, ry)
+		ry += fonts.strong.height + 10 * s
+		ctl = setting_row({body.x, ry, w, row_h}, "Check for updates", "Once when the launcher starts. New versions are only linked, never downloaded.", 52 * s, Icon.Refresh)
+		check := toggle("check-updates", app.check_updates, ctl)
+		if check != app.check_updates {set_check_updates(check)}
+		next(&ry, row_h)
+		ry += 18 * s
 		section_label("MOTION", body.x + 2 * s, ry)
 		ry += fonts.strong.height + 10 * s
 		description := "Pages, tabs and dialogs fade in."
@@ -104,6 +109,13 @@ page_settings :: proc(r: Rect) {
 		ctl = setting_row({body.x, ry, w, row_h}, concat({"Panel animations  ·  ", "off" if app.animation_ms == 0 else concat({itoa(app.animation_ms), " ms"})}), description, 260 * s, Icon.Sun)
 		ms := slider(g, t, "animation", app.animation_ms, 0, 400, 25, ctl)
 		if ms != app.animation_ms {set_animation(ms)}
+		next(&ry, row_h)
+		ry += 18 * s
+		section_label("ABOUT", body.x + 2 * s, ry)
+		ry += fonts.strong.height + 10 * s
+		version := app.version if app.version != "" else "unknown"
+		ctl = setting_row({body.x, ry, w, row_h}, "About ferro", concat({"Version ", version, "  ·  portable Windows build"}), 140 * s, Icon.Info)
+		if link("Source code", ctl.x, ctl.y + 9 * s, Icon.External) {open_path("https://git.cafe/squidllee/ferro")}
 		next(&ry, row_h)
 	case .Appearance:
 		section_label("THEME", body.x + 2 * s, ry)

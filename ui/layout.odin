@@ -472,6 +472,11 @@ set_animation :: proc(ms: int) {
 	send(struct {op: string, animation_ms: int} {"set_config", ms})
 }
 
+set_check_updates :: proc(on: bool) {
+	app.check_updates = on
+	send(struct {op: string, check_updates: bool} {"set_config", on})
+}
+
 open_path :: proc(path: string) {
 	if path != "" {
 		win.ShellExecuteW(nil, win.L("open"), win.utf8_to_wstring(path, context.temp_allocator), nil, nil, win.SW_SHOWNORMAL)
@@ -535,6 +540,20 @@ toasts :: proc(W, H, pad: f32) {
 		if app.op.total > 0 {detail = fmt.tprintf("%s  %d / %d", app.op_stage, app.op.done, app.op.total)}
 		muted(fit_text(&fonts.body, detail if detail != "" else "Working...", r.w - 32 * s), r.x + 16 * s, r.y + 14 * s + fonts.strong.height)
 		progress_bar(g, {r.x + 16 * s, r.y + r.h - 8 * s, r.w - 32 * s, 3 * s}, app.op.done, app.op.total)
+	}
+	if app.update_version != "" {
+		r := toast(x, &y, w, 2)
+		glyph(g, .Info, r.x + 22 * s, r.y + 14 * s + fonts.body.height / 2, c.accent)
+		draw_text(g, &fonts.body, fit_text(&fonts.body, concat({"ferro ", app.update_version, " is available"}), r.w - 120 * s), r.x + 42 * s, r.y + 14 * s, c.text)
+		if link("View release", r.x + 42 * s, r.y + 16 * s + fonts.body.height, Icon.External) {
+			open_path(app.update_url)
+			replace(&app.update_version, "")
+			replace(&app.update_url, "")
+		}
+		if icon_button(.Close, {r.x + r.w - 32 * s, r.y + 8 * s, 24 * s, 24 * s}, "dismiss-update", framed = false) {
+			replace(&app.update_version, "")
+			replace(&app.update_url, "")
+		}
 	}
 	if app.status != "" && time.duration_seconds(time.tick_since(app.status_at)) < STATUS_SECONDS {
 		r := toast(x, &y, w, 1)

@@ -388,6 +388,9 @@ handle_event :: proc(e: json.Object) {
 		if request == app.op.request {app.op.request = 0}
 		freed := e["freed"].(json.Object) or_else nil
 		replace(&app.clean_result, fmt.tprintf("Removed %d unused files, freed %s", u64(jnum(freed, "files")), format_bytes(u64(jnum(freed, "bytes")))))
+	case "launcher_update":
+		replace(&app.update_version, jstr(e, "version"))
+		replace(&app.update_url, jstr(e, "url"))
 	case "config":
 		for id, mode in ON_LAUNCH_IDS {
 			if id == jstr(e, "on_launch") {app.on_launch = mode}
@@ -395,6 +398,7 @@ handle_event :: proc(e: json.Object) {
 		set_themes_dir(jstr(e, "themes_dir"))
 		replace(&app.root_dir, jstr(e, "root"))
 		app.demo = jbool(e, "demo")
+		app.check_updates = jbool(e, "check_updates")
 		app.animation_ms = int(jnum(e, "animation_ms"))
 		for id, mode in INSTANCE_SORT_IDS {
 			if id == jstr(e, "instances_sort") {app.instances_sort = mode}
