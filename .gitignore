@@ -4,3 +4,4 @@
 *.pdb
 /.dev-data
 /.verify
+/dist

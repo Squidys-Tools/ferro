@@ -15,6 +15,7 @@ use crate::meta::{JavaVersion, LoaderVersion, Manifest, Meta};
 use crate::gc::{self, CleanReport};
 use crate::icons;
 use crate::local_content::{self, LocalInstall};
+use crate::launcher_update::{self, LauncherUpdate};
 use crate::logs;
 use crate::saves;
 use crate::servers;
@@ -28,7 +29,7 @@ use crate::settings::{self, InstanceChanges};
 const TRASH: &str = ".trash";
 
 /// Launcher-wide settings from `<root>/config.toml`.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// Azure app (client) id used for Microsoft sign-in. `FERRO_MSA_CLIENT_ID` overrides it.
@@ -43,6 +44,27 @@ pub struct Config {
     pub demo: bool,
     /// How the Instances page sorts its grid.
     pub instances_sort: InstancesSort,
+    /// Check GitCafe once when the UI starts; only a link is shown, nothing is downloaded.
+    #[serde(default = "default_check_updates")]
+    pub check_updates: bool,
+}
+
+fn default_check_updates() -> bool {
+    true
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            msa_client_id: None,
+            theme: None,
+            on_launch: OnLaunch::default(),
+            animation_ms: 0,
+            demo: false,
+            instances_sort: InstancesSort::default(),
+            check_updates: default_check_updates(),
+        }
+    }
 }
 
 /// Instances page ordering. Everything but name sorts newest/most first.
@@ -167,6 +189,14 @@ impl Core {
         edit(&mut config);
         std::fs::write(self.paths.config(), toml::to_string_pretty(&*config)?)?;
         Ok(config.clone())
+    }
+
+    /// Newer launcher release on GitCafe, if one is published. Demo roots never ask the network.
+    pub async fn launcher_update(&self) -> Result<Option<LauncherUpdate>> {
+        if self.demo.is_some() {
+            return Ok(None);
+        }
+        launcher_update::latest_release(&self.http).await
     }
 
     pub async fn versions(&self, snapshots: bool) -> Result<Vec<VersionSummary>> {
@@ -728,5 +758,19 @@ impl Core {
         instance.config = config;
         instance.save()?;
         Ok(instance.config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_checks_are_opt_out() {
+        assert!(Config::default().check_updates);
+        let config: Config = toml::from_str("").expect("empty config");
+        assert!(config.check_updates);
+        let config: Config = toml::from_str("check_updates = false").expect("opted-out config");
+        assert!(!config.check_updates);
     }
 }

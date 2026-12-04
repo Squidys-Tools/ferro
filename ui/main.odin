@@ -36,7 +36,11 @@ App :: struct {
 	server_address:  Text_Field,
 	thumbs:          Thumbs,
 	root_dir:        string,
+	version:         string,
 	demo:            bool, // the core runs on generated demo data (`ferro demo`)
+	check_updates:   bool,
+	update_version:  string,
+	update_url:      string,
 	// window chrome: the top bar doubles as the title bar, except over these rects
 	chrome_hot:      [dynamic]Rect,
 	topbar_h:        f32,
@@ -261,14 +265,19 @@ file_dialog :: proc(save: bool, default_name := "", filter := "Modrinth modpack 
 // Game mode: while the game runs, the launcher gives back its window, GPU device and caches, keeping only the
 // core (to notice the game exiting) and a tray icon.
 
+app_icon :: proc(instance: win.HINSTANCE, cx, cy: win.INT) -> win.HICON {
+	return win.HICON(win.LoadImageW(instance, cstring16(win.MAKEINTRESOURCEW(101)), win.IMAGE_ICON, cx, cy, win.LR_DEFAULTCOLOR | win.LR_SHARED))
+}
+
 tray_icon :: proc(add: bool) {
+	instance := win.HINSTANCE(win.GetModuleHandleW(nil))
 	nid := win.NOTIFYICONDATAW {
 		cbSize           = size_of(win.NOTIFYICONDATAW),
 		hWnd             = app.hwnd,
 		uID              = 1,
 		uFlags           = win.NIF_MESSAGE | win.NIF_ICON | win.NIF_TIP,
 		uCallbackMessage = TRAY_MESSAGE,
-		hIcon            = win.LoadIconW(nil, cstring16(win._IDI_APPLICATION)),
+		hIcon            = app_icon(instance, win.GetSystemMetrics(win.SM_CXSMICON), win.GetSystemMetrics(win.SM_CYSMICON)),
 	}
 	tip := win.utf8_to_utf16("ferro - game running (click to open)", context.temp_allocator)
 	copy(nid.szTip[:len(nid.szTip) - 1], tip)
@@ -486,8 +495,10 @@ main :: proc() {
 		style         = win.CS_HREDRAW | win.CS_VREDRAW | win.CS_DBLCLKS,
 		lpfnWndProc   = wnd_proc,
 		hInstance     = instance,
+		hIcon         = app_icon(instance, win.GetSystemMetrics(win.SM_CXICON), win.GetSystemMetrics(win.SM_CYICON)),
 		hCursor       = win.LoadCursorA(nil, win.IDC_ARROW),
 		lpszClassName = class_name,
+		hIconSm       = app_icon(instance, win.GetSystemMetrics(win.SM_CXSMICON), win.GetSystemMetrics(win.SM_CYSMICON)),
 	}
 	win.RegisterClassExW(&wc)
 	app.hwnd = win.CreateWindowExW(0, class_name, win.L("ferro"), win.WS_OVERLAPPEDWINDOW, win.CW_USEDEFAULT, win.CW_USEDEFAULT, 1100, 720, nil, nil, instance, nil)
@@ -519,6 +530,9 @@ main :: proc() {
 		app.core_error = err
 	}
 	perf_event("core_started")
+	if app.core.api.version != nil {
+		replace(&app.version, strings.clone_from_cstring(app.core.api.version()))
+	}
 
 	app.dirty = true
 	win.ShowWindow(app.hwnd, win.SW_SHOWDEFAULT)

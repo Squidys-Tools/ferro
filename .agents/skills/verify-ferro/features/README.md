@@ -49,5 +49,6 @@ Each feature file has an H1, one paragraph on the user-visible behaviour, then f
 - [Storage cleanup](./storage.md): cleanup of orphaned shared files, result text, and opening the launcher folder. **Proven on demo data, 2026-12-04.**
 - [Accounts and skins settings](./accounts.md): offline accounts, default/remove, Microsoft error path, avatar quick settings, Skins placeholder. **Proven on demo data, 2026-12-04.**
 - [Keyboard operation](./keyboard.md): focus ring, Tab traversal, Enter/Space activation, arrows in rows and menus, page/search/refresh shortcuts, and modal focus. **Proven on demo data on 2026-12-04.**
+- [Launcher release and updates](./launcher-release.md): portable zip contents and portability, executable icons/version resources, Settings > General About row, and the update-check toggle. **About row, toggle, zip portability and resources proven on demo data plus a fresh real `FERRO_HOME`, 2026-12-04.**
 
 Not mapped yet: modpack install/export, content updates.

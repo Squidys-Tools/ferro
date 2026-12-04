@@ -12,6 +12,7 @@ pub mod installer;
 pub mod java;
 pub mod java_manage;
 pub mod launch;
+pub mod launcher_update;
 pub mod local_content;
 pub mod logs;
 pub mod meta;

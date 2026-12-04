@@ -105,6 +105,8 @@ pub enum Command {
         animation_ms: Option<u32>,
         #[serde(default)]
         instances_sort: Option<InstancesSort>,
+        #[serde(default)]
+        check_updates: Option<bool>,
     },
     Search {
         #[serde(default)]
@@ -411,7 +413,9 @@ pub enum Event {
     Launched { request: u64, pid: u32, timings: Timings },
     GameExited { request: u64, code: Option<i32> },
     /// `themes_dir` is where user theme files live (created if missing).
-    Config { request: u64, theme: Option<String>, on_launch: OnLaunch, animation_ms: u32, instances_sort: InstancesSort, themes_dir: PathBuf, root: PathBuf, demo: bool },
+    Config { request: u64, theme: Option<String>, on_launch: OnLaunch, animation_ms: u32, instances_sort: InstancesSort, check_updates: bool, themes_dir: PathBuf, root: PathBuf, demo: bool },
+    /// Startup release check result; `request` is 0 because no command asked for it.
+    LauncherUpdate { request: u64, version: String, url: String },
     /// `rgba` is base64 of `width` x `height` RGBA8 pixels.
     Image { request: u64, path: PathBuf, width: u32, height: u32, rgba: String },
     SearchResults { request: u64, hits: Vec<SearchHit>, offset: u32, total_hits: u32 },
@@ -476,7 +480,16 @@ impl Host {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(64).thread_name("ferro-core").enable_all().build()?;
         let core = Arc::new(Core::new(root)?);
         let (tx, rx) = mpsc::channel();
-        Ok(Self { rt: Some(rt), core, sink: Sink { tx, notify: Arc::new(notify) }, rx: Mutex::new(rx), next_id: AtomicU64::new(1) })
+        let sink = Sink { tx, notify: Arc::new(notify) };
+        if core.config().check_updates && !core.is_demo() {
+            let (core, sink) = (core.clone(), sink.clone());
+            rt.spawn(async move {
+                if let Ok(Some(update)) = core.launcher_update().await {
+                    sink.emit(Event::LauncherUpdate { request: 0, version: update.version, url: update.url });
+                }
+            });
+        }
+        Ok(Self { rt: Some(rt), core, sink, rx: Mutex::new(rx), next_id: AtomicU64::new(1) })
     }
 
     /// Queues a command and returns its request id. Parse errors are reported as an `error` event.
@@ -619,7 +632,7 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
             });
         }
         Command::GetConfig => emit_config(sink, core, request, core.config()),
-        Command::SetConfig { theme, on_launch, animation_ms, instances_sort } => {
+        Command::SetConfig { theme, on_launch, animation_ms, instances_sort, check_updates } => {
             let config = core.update_config(|c| {
                 if theme.is_some() {
                     c.theme = theme;
@@ -632,6 +645,9 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
                 }
                 if let Some(sort) = instances_sort {
                     c.instances_sort = sort;
+                }
+                if let Some(check) = check_updates {
+                    c.check_updates = check;
                 }
             })?;
             emit_config(sink, core, request, config);
@@ -844,7 +860,7 @@ fn emit_config(sink: &Sink, core: &Core, request: u64, config: crate::core::Conf
     let themes_dir = core.paths.root.join("themes");
     let _ = std::fs::create_dir_all(&themes_dir);
     let root = std::path::absolute(&core.paths.root).unwrap_or_else(|_| core.paths.root.clone());
-    sink.emit(Event::Config { request, theme: config.theme, on_launch: config.on_launch, animation_ms: config.animation_ms, instances_sort: config.instances_sort, themes_dir, root, demo: core.is_demo() });
+    sink.emit(Event::Config { request, theme: config.theme, on_launch: config.on_launch, animation_ms: config.animation_ms, instances_sort: config.instances_sort, check_updates: config.check_updates, themes_dir, root, demo: core.is_demo() });
 }
 
 async fn emit_servers(sink: &Sink, core: &Arc<Core>, request: u64, instance: String) -> Result<()> {
