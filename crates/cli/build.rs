@@ -22,6 +22,7 @@ fn main() {
         .expect("resource template")
         .replace("@VERSION_COMMA@", &comma)
         .replace("@VERSION@", &version)
+        .replace("@DESCRIPTION@", "ferro Minecraft launcher")
         .replace("@INTERNAL_NAME@", "ferro")
         .replace("@FILENAME@", "ferro.exe")
         .replace("@ICON_PATH@", &icon);

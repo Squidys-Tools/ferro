@@ -1,4 +1,4 @@
-# Builds release binaries and writes dist\ferro-<version>-windows-x64.zip.
+# Builds release binaries and writes dist\ferro-<version>-windows-x64.zip plus dist\ferro-<version>-setup.exe.
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $root
@@ -47,9 +47,9 @@ try {
   $readme = @"
 ferro $version - portable Windows x64 build
 
-No installer is needed. Extract every file in this zip into the same folder and run ferro-ui.exe. ferro.dll must stay next to ferro-ui.exe.
+This zip is the portable build: extract every file into the same folder and run ferro-ui.exe. ferro.dll must stay next to ferro-ui.exe. If you prefer Start menu and Windows Apps integration, use ferro-$version-setup.exe from the same release instead; it installs per-user without an administrator prompt.
 
-ferro stores its data in %APPDATA%\ferro. Set FERRO_HOME to another folder to use a different data root. ferro.exe is the command-line interface to the same data root.
+ferro stores its data in %APPDATA%\ferro. Set FERRO_HOME to another folder to use a different data root. ferro.exe is the command-line interface to the same data root. Uninstalling removes program files and shortcuts but keeps this data unless you explicitly choose to delete it.
 
 Licenses for bundled components and Rust crates are in the licenses folder.
 Source code: https://git.cafe/squidllee/ferro
@@ -61,6 +61,20 @@ Source code: https://git.cafe/squidllee/ferro
   $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
   Write-Output "wrote $zip"
   Write-Output "sha256 $hash"
+
+  $env:FERRO_INSTALLER_PAYLOAD_DIR = $stage
+  try {
+    cargo build --release -p ferro-installer
+    if ($LASTEXITCODE -ne 0) { throw "installer build failed" }
+    $setup = Join-Path $dist "ferro-$version-setup.exe"
+    Copy-Item "target\release\ferro-setup.exe" $setup -Force
+    $setupHash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Output "wrote $setup"
+    Write-Output "sha256 $setupHash"
+  }
+  finally {
+    Remove-Item Env:\FERRO_INSTALLER_PAYLOAD_DIR -ErrorAction SilentlyContinue
+  }
 }
 finally {
   Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue

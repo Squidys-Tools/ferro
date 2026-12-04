@@ -17,6 +17,7 @@ function Write-UiResource([string]$version) {
   $rc = (Get-Content "assets\app.rc.in" -Raw).
     Replace('@VERSION_COMMA@', ($parts[0..3] -join ',')).
     Replace('@VERSION@', $version).
+    Replace('@DESCRIPTION@', 'ferro Minecraft launcher').
     Replace('@INTERNAL_NAME@', 'ferro-ui').
     Replace('@FILENAME@', 'ferro-ui.exe').
     Replace('@ICON_PATH@', $icon)

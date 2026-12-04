@@ -13,7 +13,7 @@ The portable release zip contains `ferro-ui.exe`, `ferro.dll`, `ferro.exe`, a RE
 ## How to get to it (user POV)
 
 - Top bar: Settings, then the default Launcher > General section.
-- A user installs ferro by extracting the zip and double-clicking `ferro-ui.exe`; there is no installer.
+- A user installs ferro either by extracting the zip and double-clicking `ferro-ui.exe`, or with the Windows installer covered in [Windows installer](./installer.md).
 
 ## Driving it with verify.ps1
 
