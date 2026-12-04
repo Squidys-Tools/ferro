@@ -23,6 +23,7 @@ use crate::instance::{Instance, LoaderKind, PlayStats};
 use crate::launch::Timings;
 use crate::logs::{LogChunk, LogSource};
 use crate::saves::{Kind as SaveKind, Screenshot, World};
+use crate::servers::ServerStatus;
 use crate::meta::LoaderVersion;
 use crate::modrinth::SearchHit;
 
@@ -61,6 +62,9 @@ pub enum Command {
         instance: String,
         #[serde(default)]
         account: Option<String>,
+        /// Multiplayer server address (`host` or `host:port`) to join directly.
+        #[serde(default)]
+        server: Option<String>,
         #[serde(default)]
         verify: bool,
     },
@@ -148,6 +152,25 @@ pub enum Command {
         instance: String,
         source: String,
     },
+    /// Servers from `servers.dat`, with live status.
+    ListServers {
+        instance: String,
+    },
+    AddServer {
+        instance: String,
+        name: String,
+        address: String,
+    },
+    UpdateServer {
+        instance: String,
+        index: usize,
+        name: String,
+        address: String,
+    },
+    RemoveServer {
+        instance: String,
+        index: usize,
+    },
     /// Worlds and screenshots of an instance.
     ListSaves {
         instance: String,
@@ -222,6 +245,18 @@ impl From<&ContentEntry> for ContentSummary {
             icon_url: e.icon_url.clone().filter(|u| !u.is_empty()),
         }
     }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ServerSummary {
+    pub index: usize,
+    pub name: String,
+    pub address: String,
+    pub has_icon: bool,
+    pub accept_textures: Option<bool>,
+    pub hidden: bool,
+    #[serde(flatten)]
+    pub status: ServerStatus,
 }
 
 #[derive(Debug, Serialize)]
@@ -301,6 +336,7 @@ pub enum Event {
     Icon { request: u64, url: String, size: u32, rgba: String },
     Logs { request: u64, instance: String, sources: Vec<LogSource> },
     Saves { request: u64, instance: String, worlds: Vec<World>, screenshots: Vec<Screenshot> },
+    Servers { request: u64, instance: String, servers: Vec<ServerSummary> },
     /// `rgba` is base64 of `width` x `height` RGBA8 pixels; empty when the image couldn't be read.
     Thumbnail { request: u64, instance: String, kind: SaveKind, name: String, width: u32, height: u32, rgba: String },
     WorldBackedUp { request: u64, instance: String, world: String, path: PathBuf },
@@ -438,10 +474,10 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
             core.remove_account(&account).await?;
             sink.emit(Event::Ok { request });
         }
-        Command::Launch { instance, account, verify } => {
+        Command::Launch { instance, account, server, verify } => {
             let progress = throttled_progress(sink.clone(), request);
             let verify = if verify { Verify::Hash } else { Verify::Size };
-            let mut launched = core.launch(&instance, account.as_deref(), verify, &progress).await?;
+            let mut launched = core.launch(&instance, account.as_deref(), server.as_deref(), verify, &progress).await?;
             // Stats are a nicety: failing to write them never fails the launch.
             let _ = core.record_play(&instance, None);
             sink.emit(Event::Launched { request, pid: launched.child.id(), timings: launched.timings });
@@ -551,6 +587,19 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
             let chunk = core.read_log(&instance, &source, 0)?;
             sink.emit(Event::LogChunk { request, instance, source, chunk });
         }
+        Command::ListServers { instance } => emit_servers(sink, core, request, instance).await?,
+        Command::AddServer { instance, name, address } => {
+            core.add_server(&instance, &name, &address).await?;
+            emit_servers(sink, core, request, instance).await?;
+        }
+        Command::UpdateServer { instance, index, name, address } => {
+            core.update_server(&instance, index, &name, &address).await?;
+            emit_servers(sink, core, request, instance).await?;
+        }
+        Command::RemoveServer { instance, index } => {
+            core.remove_server(&instance, index).await?;
+            emit_servers(sink, core, request, instance).await?;
+        }
         Command::ListSaves { instance } => emit_saves(sink, core, request, instance).await?,
         Command::GetThumbnails { instance, kind, names, width, height } => {
             use base64::Engine;
@@ -626,6 +675,34 @@ fn emit_config(sink: &Sink, core: &Core, request: u64, config: crate::core::Conf
     let _ = std::fs::create_dir_all(&themes_dir);
     let root = std::path::absolute(&core.paths.root).unwrap_or_else(|_| core.paths.root.clone());
     sink.emit(Event::Config { request, theme: config.theme, on_launch: config.on_launch, animation_ms: config.animation_ms, themes_dir, root, demo: core.is_demo() });
+}
+
+async fn emit_servers(sink: &Sink, core: &Arc<Core>, request: u64, instance: String) -> Result<()> {
+    use futures_util::StreamExt;
+    let entries = core.servers(&instance)?;
+    let addresses: Vec<String> = entries.iter().map(|server| server.address.clone()).collect();
+    let statuses: Vec<ServerStatus> = futures_util::stream::iter(addresses.into_iter().map(|address| {
+        let core = core.clone();
+        async move { core.server_status(&address).await }
+    }))
+    .buffered(12)
+    .collect()
+    .await;
+    let servers = entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, server)| ServerSummary {
+            index,
+            has_icon: server.icon.is_some(),
+            accept_textures: server.accept_textures,
+            hidden: server.hidden,
+            name: server.name,
+            address: server.address,
+            status: statuses.get(index).cloned().unwrap_or_default(),
+        })
+        .collect();
+    sink.emit(Event::Servers { request, instance, servers });
+    Ok(())
 }
 
 async fn emit_saves(sink: &Sink, core: &Arc<Core>, request: u64, instance: String) -> Result<()> {

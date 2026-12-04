@@ -27,6 +27,7 @@ use crate::launch::{Launched, Timings};
 use crate::meta::{Latest, LoaderVersion, Manifest, ManifestEntry, read_json, write_json};
 use crate::modrinth::{Dependency, DependencyType, Hashes, SearchHit, SearchResults, Version, VersionFile};
 use crate::paths::Paths;
+use crate::servers::{self, Server, ServerAddress};
 
 /// Present in every generated root; `generate` refuses to replace a folder without it.
 pub const MARKER: &str = ".ferro-demo";
@@ -268,6 +269,32 @@ pub fn newest_stable(versions: &[LoaderVersion]) -> Option<String> {
     versions.iter().find(|v| v.stable).or(versions.first()).map(|v| v.version.clone())
 }
 
+/// Deterministic server-list statuses in demo mode. Hosts with `offline` in their name are the offline case;
+/// everything else is online without a single network packet.
+pub fn server_status(address: &str) -> servers::ServerStatus {
+    let Ok(parsed) = ServerAddress::parse(address) else { return servers::ServerStatus::default() };
+    if parsed.host.contains("offline") {
+        return servers::ServerStatus::default();
+    }
+    let h = seed(address);
+    let motds = [
+        "A friendly survival community",
+        "Minigames, events and weekly builds",
+        "Creative plots open all weekend",
+        "Hardcore chaos - bring food",
+        "Small community, big farms",
+    ];
+    let online = 3 + (h % 97) as u32;
+    servers::ServerStatus {
+        online: true,
+        motd: motds[(h as usize / 7) % motds.len()].into(),
+        players_online: online,
+        players_max: online + 20 + (h % 180) as u32,
+        version: if h.is_multiple_of(3) { "1.21.1" } else { "26.3" }.into(),
+        latency_ms: 18 + (h % 145) as u32,
+    }
+}
+
 /// A required mod that isn't installed (and enabled): (needed by title, needed by id, missing title, missing id).
 type Missing = (String, String, String, String);
 
@@ -286,7 +313,7 @@ fn missing_requirements(cat: &Catalog, manifest: &ContentManifest) -> Vec<Missin
 
 /// Pretends to prepare and start the game: progress events, a game log, and a hidden process that stays up for
 /// a while. Like a real loader, it exits with code 1 (and a crash log naming them) when required mods are missing.
-pub async fn launch(cat: &Catalog, instance: &Instance, progress: &ProgressFn) -> Result<Launched> {
+pub async fn launch(cat: &Catalog, instance: &Instance, server: Option<&ServerAddress>, progress: &ProgressFn) -> Result<Launched> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let start = Instant::now();
     for (stage, total) in [("checking files", 60u64), ("libraries", 12), ("assets", 30)] {
@@ -300,7 +327,10 @@ pub async fn launch(cat: &Catalog, instance: &Instance, progress: &ProgressFn) -
     let crash = !missing.is_empty();
     let log_path = instance.log_path();
     std::fs::create_dir_all(log_path.parent().expect("log has a parent"))?;
-    let lines = if crash { crash_log(instance, &missing, now()) } else { game_log(instance, &manifest, now()) };
+    let mut lines = if crash { crash_log(instance, &missing, now()) } else { game_log(instance, &manifest, now()) };
+    if let Some(server) = server {
+        lines.insert(1, format!("[{}] [main/INFO]: Quick play multiplayer {}", clock(now(), 0), server.host_port()));
+    }
     std::fs::write(&log_path, lines.join("\n") + "\n")?;
     let script = if crash { "ping -n 4 127.0.0.1 >nul & exit /b 1" } else { "ping -n 46 127.0.0.1 >nul" };
     let spawn = Instant::now();
@@ -818,7 +848,36 @@ fn extras(cat: &Catalog, instance: &Instance, played: bool) -> Result<()> {
             std::fs::write(shot, landscape_png(h.wrapping_add(i * 7919), 480, 270))?;
         }
     }
+    write_demo_servers(&instance)?;
     Ok(())
+}
+
+fn write_demo_servers(instance: &Instance) -> Result<()> {
+    use base64::Engine;
+    let icon = |key: &str| base64::engine::general_purpose::STANDARD.encode(icon_png(seed(key), 64));
+    let server = |name: &str, address: &str, icon_key: Option<&str>, accept, hidden| Server {
+        name: name.into(),
+        address: address.into(),
+        icon: icon_key.map(icon),
+        accept_textures: accept,
+        hidden,
+    };
+    let entries = match instance.config.name.as_str() {
+        "Survival Plus" => vec![
+            server("Demo Survival", "play.demo-survival.net", Some("survival"), Some(true), false),
+            server("Weekend Minigames", "minigames.demo.net:25570", Some("minigames"), None, false),
+            server("Offline Club", "offline.demo.net", None, None, false),
+            server("LAN Test World", "lan.demo.net:25566", Some("lan"), Some(false), true),
+        ],
+        "Creative Builds" => vec![
+            server("Plot Square", "plots.demo.net", Some("plots"), Some(true), false),
+            server("Build Battle", "offline.demo.net:25571", None, None, false),
+        ],
+        "Old School" => vec![server("Beta Nostalgia", "beta.demo.net", Some("beta"), None, false)],
+        "Ünïcödé Wörld ✨" => vec![server("Unicöde Server ✨", "unicode.demo.net", Some("unicode"), None, false)],
+        _ => vec![],
+    };
+    if entries.is_empty() { Ok(()) } else { servers::write_entries(instance, &entries) }
 }
 
 fn write_lines(path: &Path, lines: &[String]) -> Result<()> {
@@ -1094,6 +1153,9 @@ mod tests {
         let paths = Paths { root: root.clone() };
         let instances = instance::list(&paths).unwrap();
         assert_eq!(instances.len(), summary.instances);
+        let survival = instances.iter().find(|i| i.config.name == "Survival Plus").unwrap();
+        assert_eq!(crate::servers::list(survival).unwrap().len(), 4);
+        assert!(!server_status("offline.demo.net").online);
         let hoarder = instances.iter().find(|i| i.config.name == "Mod Hoarder").unwrap();
         assert!(content::list(hoarder).entries.len() > 100);
         // The content on disk matches the manifest, so a local sync keeps every entry.

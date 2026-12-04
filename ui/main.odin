@@ -30,6 +30,9 @@ App :: struct {
 	error_log:       string, // instance whose crash the error toast is about ("View log")
 	logs:            Log_View,
 	saves:           Saves_View,
+	servers:         Servers_View,
+	server_name:     Text_Field,
+	server_address:  Text_Field,
 	thumbs:          Thumbs,
 	root_dir:        string,
 	demo:            bool, // the core runs on generated demo data (`ferro demo`)

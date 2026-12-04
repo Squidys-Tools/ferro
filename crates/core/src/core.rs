@@ -14,6 +14,7 @@ use crate::gc::{self, CleanReport};
 use crate::icons;
 use crate::logs;
 use crate::saves;
+use crate::servers;
 use crate::modrinth::{Modrinth, SearchFilter, SearchResults, Version};
 use crate::mrpack;
 use crate::paths::Paths;
@@ -76,6 +77,8 @@ pub struct Core {
     accounts_lock: tokio::sync::Mutex<()>,
     /// Serialises edits to instance content manifests.
     content_lock: tokio::sync::Mutex<()>,
+    /// Serialises edits to `servers.dat` files.
+    servers_lock: tokio::sync::Mutex<()>,
     /// Anything that downloads into the shared store or game files holds this for reading; cleanup holds it for
     /// writing, so it never deletes a file that's downloaded but not linked or recorded in a plan yet.
     storage_lock: tokio::sync::RwLock<()>,
@@ -98,6 +101,7 @@ impl Core {
             config: std::sync::Mutex::new(config),
             accounts_lock: Default::default(),
             content_lock: Default::default(),
+            servers_lock: Default::default(),
             storage_lock: Default::default(),
             demo,
         })
@@ -247,8 +251,9 @@ impl Core {
         Ok(())
     }
 
-    pub async fn launch(&self, instance: &str, account: Option<&str>, verify: Verify, progress: &ProgressFn) -> Result<Launched> {
+    pub async fn launch(&self, instance: &str, account: Option<&str>, server: Option<&str>, verify: Verify, progress: &ProgressFn) -> Result<Launched> {
         let instance = instance::find(&self.paths, instance)?;
+        let server = server.map(servers::ServerAddress::parse).transpose()?;
         let client_id = self.msa_client_id();
         let auth = {
             let _guard = self.accounts_lock.lock().await;
@@ -261,10 +266,10 @@ impl Core {
             auth
         };
         if let Some(cat) = &self.demo {
-            return demo::launch(cat, &instance, progress).await;
+            return demo::launch(cat, &instance, server.as_ref(), progress).await;
         }
         let _storage = self.storage_lock.read().await;
-        launch::launch(&self.http, &self.paths, &instance, &auth, verify, progress).await
+        launch::launch(&self.http, &self.paths, &instance, &auth, server.as_ref(), verify, progress).await
     }
 }
 
@@ -442,6 +447,12 @@ impl Core {
     }
 
     pub async fn icon(&self, url: &str, size: u32) -> Result<icons::Icon> {
+        if let Some(rest) = url.strip_prefix("server-icon://") {
+            let (id, index) = rest.rsplit_once('/').context("bad server icon key")?;
+            let index: usize = index.parse().context("bad server icon index")?;
+            let instance = self.instance(id)?;
+            return tokio::task::spawn_blocking(move || servers::icon(&instance, index, size)).await?;
+        }
         icons::load(&self.http, &self.paths, url, size).await
     }
 }
@@ -478,6 +489,37 @@ impl Core {
 
     pub fn delete_save(&self, id: &str, kind: saves::Kind, name: &str) -> Result<()> {
         saves::delete(&self.instance(id)?, kind, name)
+    }
+
+    pub fn servers(&self, id: &str) -> Result<Vec<servers::Server>> {
+        servers::list(&self.instance(id)?)
+    }
+
+    pub async fn add_server(&self, id: &str, name: &str, address: &str) -> Result<()> {
+        let instance = self.instance(id)?;
+        let _guard = self.servers_lock.lock().await;
+        servers::add(&instance, name, address)
+    }
+
+    pub async fn update_server(&self, id: &str, index: usize, name: &str, address: &str) -> Result<()> {
+        let instance = self.instance(id)?;
+        let _guard = self.servers_lock.lock().await;
+        servers::update(&instance, index, name, address)
+    }
+
+    pub async fn remove_server(&self, id: &str, index: usize) -> Result<()> {
+        let instance = self.instance(id)?;
+        let _guard = self.servers_lock.lock().await;
+        servers::remove(&instance, index)
+    }
+
+    /// Status for one server. Demo roots return deterministic fake statuses instead of touching the network;
+    /// anything unreachable is simply offline.
+    pub async fn server_status(&self, address: &str) -> servers::ServerStatus {
+        if self.demo.is_some() {
+            return demo::server_status(address);
+        }
+        servers::ping(address, std::time::Duration::from_secs(3)).await.unwrap_or_default()
     }
 
     pub fn instance_config(&self, id: &str) -> Result<InstanceConfig> {

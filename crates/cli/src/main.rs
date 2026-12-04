@@ -56,6 +56,9 @@ enum Cmd {
         /// Re-hash every file and rebuild the launch plan.
         #[arg(long)]
         verify: bool,
+        /// Join this multiplayer server directly (`host` or `host:port`).
+        #[arg(long)]
+        server: Option<String>,
         /// Return as soon as the game starts instead of waiting for it to exit.
         #[arg(long)]
         detach: bool,
@@ -348,9 +351,9 @@ async fn main() -> Result<()> {
                 println!("default account set");
             }
         },
-        Cmd::Launch { instance, account, verify, detach } => {
+        Cmd::Launch { instance, account, server, verify, detach } => {
             let verify = if verify { Verify::Hash } else { Verify::Size };
-            let mut launched = core.launch(&instance, account.as_deref(), verify, &progress_bar()).await?;
+            let mut launched = core.launch(&instance, account.as_deref(), server.as_deref(), verify, &progress_bar()).await?;
             let _ = core.record_play(&instance, None);
             let t = launched.timings;
             eprintln!(

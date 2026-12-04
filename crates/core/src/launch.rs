@@ -18,10 +18,11 @@ use crate::instance::Instance;
 use crate::meta::{self, Arg, AssetIndex, Meta, read_json, write_json};
 use crate::paths::Paths;
 use crate::rules::{self, Env};
+use crate::servers::ServerAddress;
 use crate::{LAUNCHER_NAME, LAUNCHER_VERSION, java};
 
 /// Bump when the plan layout or argument construction changes, so old plans are rebuilt.
-const PLAN_FORMAT: u32 = 1;
+const PLAN_FORMAT: u32 = 2;
 const RESOURCES_URL: &str = "https://resources.download.minecraft.net";
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -35,6 +36,8 @@ pub struct LaunchPlan {
     /// Still contains per-launch placeholders such as `${auth_access_token}`; tokens are never written to disk.
     pub jvm_args: Vec<String>,
     pub game_args: Vec<String>,
+    /// The version JSON has a conditional `--quickPlayMultiplayer` argument (Minecraft 1.20+).
+    pub quick_play_multiplayer: bool,
     pub natives: Vec<NativeJar>,
     pub check: Vec<FileCheck>,
 }
@@ -74,6 +77,7 @@ pub async fn launch(
     paths: &Paths,
     instance: &Instance,
     auth: &LaunchAuth,
+    server: Option<&ServerAddress>,
     verify: Verify,
     progress: &ProgressFn,
 ) -> Result<Launched> {
@@ -105,12 +109,14 @@ pub async fn launch(
         ("clientid", String::new()),
     ]
     .into();
+    let server_args = server.map(|s| multiplayer_args(plan.quick_play_multiplayer, s)).unwrap_or_default();
     let args = plan
         .jvm_args
         .iter()
         .map(|a| substitute(a, &vars))
         .chain(std::iter::once(plan.main_class.clone()))
-        .chain(plan.game_args.iter().map(|a| substitute(a, &vars)));
+        .chain(plan.game_args.iter().map(|a| substitute(a, &vars)))
+        .chain(server_args);
 
     for dir in [instance.game_dir(), instance.cache_dir(), instance.natives_dir()] {
         std::fs::create_dir_all(dir)?;
@@ -320,9 +326,31 @@ async fn prepare(
         main_class: version.main_class.clone().context("version has no main class")?,
         jvm_args,
         game_args,
+        quick_play_multiplayer: supports_quick_play_multiplayer(&version),
         natives,
         check,
     })
+}
+
+/// Whether the version JSON carries the conditional quick-play argument Mojang added in 1.20.
+fn supports_quick_play_multiplayer(version: &meta::VersionJson) -> bool {
+    version.arguments.as_ref().is_some_and(|arguments| {
+        arguments.game.iter().any(|arg| match arg {
+            Arg::Conditional { rules, value } => {
+                value.iter().any(|v| v == "--quickPlayMultiplayer")
+                    && rules.iter().any(|rule| rule.features.as_ref().is_some_and(|features| features.get("is_quick_play_multiplayer") == Some(&true)))
+            }
+            Arg::Plain(_) => false,
+        })
+    })
+}
+
+fn multiplayer_args(quick_play: bool, server: &ServerAddress) -> Vec<String> {
+    if quick_play {
+        vec!["--quickPlayMultiplayer".into(), server.host_port()]
+    } else {
+        vec!["--server".into(), server.host.clone(), "--port".into(), server.port.to_string()]
+    }
 }
 
 fn substitute(arg: &str, vars: &HashMap<&str, String>) -> String {
@@ -378,5 +406,29 @@ mod tests {
         let vars: HashMap<&str, String> = [("version_name", "26.3".to_string())].into();
         assert_eq!(substitute("--version=${version_name}", &vars), "--version=26.3");
         assert_eq!(substitute("${auth_access_token}", &vars), "${auth_access_token}");
+    }
+
+    #[test]
+    fn quick_play_support_comes_from_the_version_json() {
+        let modern: meta::VersionJson = serde_json::from_str(
+            r#"{
+                "id":"1.20.1",
+                "arguments":{"game":[
+                    "--demo",
+                    {"rules":[{"action":"allow","features":{"is_quick_play_multiplayer":true}}],"value":["--quickPlayMultiplayer","${quickPlayMultiplayer}"]}
+                ]}
+            }"#,
+        )
+        .unwrap();
+        let old: meta::VersionJson = serde_json::from_str(r#"{"id":"1.19.4","arguments":{"game":["--demo"]}}"#).unwrap();
+        assert!(supports_quick_play_multiplayer(&modern));
+        assert!(!supports_quick_play_multiplayer(&old));
+    }
+
+    #[test]
+    fn multiplayer_arguments_pick_quick_play_or_legacy() {
+        let server = ServerAddress { host: "example.com".into(), port: 25566 };
+        assert_eq!(multiplayer_args(true, &server), ["--quickPlayMultiplayer", "example.com:25566"]);
+        assert_eq!(multiplayer_args(false, &server), ["--server", "example.com", "--port", "25566"]);
     }
 }

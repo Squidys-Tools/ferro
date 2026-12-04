@@ -487,7 +487,8 @@ draw_dialog :: proc(W, H: f32) {
 	switch app.dialog.kind {
 	case .None:
 	case .Versions: w, h = min(W - 80 * s, 640 * s), min(H - 80 * s, 520 * s)
-	case .Delete, .Delete_Save: w, h = min(W - 80 * s, 560 * s), 220 * s
+	case .Delete, .Delete_Save, .Delete_Server: w, h = min(W - 80 * s, 560 * s), 220 * s
+	case .Server: w, h = min(W - 80 * s, 560 * s), 390 * s
 	case .New_Instance: w, h = min(W - 80 * s, 860 * s), min(H - 80 * s, 540 * s)
 	}
 	panel := Rect{(W - w) / 2, (H - h) / 2, w, h}
@@ -502,6 +503,23 @@ draw_dialog :: proc(W, H: f32) {
 	case .None:
 	case .New_Instance:
 		dialog_new_instance(panel)
+	case .Server:
+		dialog_server(inner)
+	case .Delete_Server:
+		page_title(fit_text(&fonts.title, concat({"Remove ", app.dialog.title, "?"}), inner.w), inner)
+		muted("It is removed from this instance's server list. The server itself isn't affected.", inner.x, inner.y + fonts.title.height + 28 * s)
+		by := inner.y + inner.h - 42 * s
+		if button(g, fonts, t, "Remove", {inner.x + inner.w - 120 * s, by, 120 * s, 42 * s}, .Primary) {
+			app.servers.request = send(struct {
+				op, instance: string,
+				index:        int,
+			} {"remove_server", app.dialog.instance, app.dialog.server_index})
+			app.servers.loaded = false
+			close_dialog()
+		}
+		if button(g, fonts, t, "Cancel", {inner.x + inner.w - 232 * s, by, 100 * s, 42 * s}, .Ghost) {
+			close_dialog()
+		}
 	case .Delete_Save:
 		world := app.dialog.project_id == "world"
 		page_title(fit_text(&fonts.title, concat({"Delete ", app.dialog.title, "?"}), inner.w), inner)
@@ -702,7 +720,7 @@ instance_cover :: proc(inst: Instance, r: Rect, slot: Slot) {
 }
 
 // Launches an instance (or reports why it can't).
-launch_instance :: proc(inst: Instance) {
+launch_instance :: proc(inst: Instance, server := "") {
 	if app.launch.request != 0 {
 		return
 	}
@@ -710,7 +728,10 @@ launch_instance :: proc(inst: Instance) {
 	app.launch.done, app.launch.total = 0, 0
 	replace(&app.launch.stage, "")
 	replace(&app.launch.instance, inst.id)
-	app.launch.request = send(struct {op, instance: string} {"launch", inst.id})
+	app.launch.request = send(struct {
+		op, instance: string,
+		server:       Maybe(string),
+	} {"launch", inst.id, server if server != "" else nil})
 }
 
 launch_label :: proc(inst: Instance) -> string {
