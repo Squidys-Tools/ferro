@@ -1,12 +1,11 @@
 package ferro_ui
 
-import "core:fmt"
 import win "core:sys/windows"
 import d3d "vendor:directx/d3d11"
-import d3dc "vendor:directx/d3d_compiler"
 import dxgi "vendor:directx/dxgi"
 
-SHADER_SOURCE :: #load("shaders.hlsl")
+VS_SHADER :: #load(".generated/vs.bin")
+PS_SHADER :: #load(".generated/ps.bin")
 
 Quad :: struct {
 	rect:   [4]f32,
@@ -72,6 +71,7 @@ gfx_init :: proc(g: ^Gfx, hwnd: win.HWND) -> (ok: bool) {
 	if failed(d3d.CreateDevice(nil, .HARDWARE, nil, {.BGRA_SUPPORT}, &levels[0], len(levels), d3d.SDK_VERSION, &g.device, nil, &g.ctx)) {
 		return false
 	}
+	perf_event("gfx_device")
 
 	dxgi_device: ^dxgi.IDevice
 	g.device->QueryInterface(dxgi.IDevice_UUID, (^rawptr)(&dxgi_device))
@@ -98,19 +98,11 @@ gfx_init :: proc(g: ^Gfx, hwnd: win.HWND) -> (ok: bool) {
 		return false
 	}
 	factory->MakeWindowAssociation(hwnd, {.NO_ALT_ENTER})
+	perf_event("gfx_swapchain")
 
-	vs_blob, ps_blob, errors: ^d3d.IBlob
-	if failed(d3dc.Compile(raw_data(SHADER_SOURCE), len(SHADER_SOURCE), "shaders.hlsl", nil, nil, "vs_main", "vs_5_0", 0, 0, &vs_blob, &errors)) ||
-	   failed(d3dc.Compile(raw_data(SHADER_SOURCE), len(SHADER_SOURCE), "shaders.hlsl", nil, nil, "ps_main", "ps_5_0", 0, 0, &ps_blob, &errors)) {
-		if errors != nil {
-			fmt.eprintln(string(([^]u8)(errors->GetBufferPointer())[:errors->GetBufferSize()]))
-		}
-		return false
-	}
-	defer vs_blob->Release()
-	defer ps_blob->Release()
-	g.device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nil, &g.vs)
-	g.device->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nil, &g.ps)
+	perf_event("gfx_shaders_compiled")
+	g.device->CreateVertexShader(raw_data(VS_SHADER), len(VS_SHADER), nil, &g.vs)
+	g.device->CreatePixelShader(raw_data(PS_SHADER), len(PS_SHADER), nil, &g.ps)
 
 	elements := [?]d3d.INPUT_ELEMENT_DESC {
 		{"RECT", 0, .R32G32B32A32_FLOAT, 0, 0, .INSTANCE_DATA, 1},
@@ -120,7 +112,7 @@ gfx_init :: proc(g: ^Gfx, hwnd: win.HWND) -> (ok: bool) {
 		{"PARAMS", 0, .R32G32B32A32_FLOAT, 0, 64, .INSTANCE_DATA, 1},
 		{"CLIP", 0, .R32G32B32A32_FLOAT, 0, 80, .INSTANCE_DATA, 1},
 	}
-	g.device->CreateInputLayout(&elements[0], len(elements), vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), &g.layout)
+	g.device->CreateInputLayout(&elements[0], len(elements), raw_data(VS_SHADER), len(VS_SHADER), &g.layout)
 
 	globals_desc := d3d.BUFFER_DESC {
 		ByteWidth      = 16,
@@ -159,10 +151,24 @@ gfx_init :: proc(g: ^Gfx, hwnd: win.HWND) -> (ok: bool) {
 	sampler_desc.Filter = .MIN_MAG_MIP_POINT
 	g.device->CreateSamplerState(&sampler_desc, &g.point_sampler)
 
-	// Icons live in one RGBA atlas, filled a cell at a time as they arrive from the core.
-	icon_desc := d3d.TEXTURE2D_DESC {
-		Width      = ICON_ATLAS,
-		Height     = ICON_ATLAS,
+	// Icon, theme-image and thumbnail atlases are allocated on their first upload instead.
+	g.alpha = 1
+	g.clip = NO_CLIP
+	return true
+}
+
+ICON_ATLAS :: 1024
+IMAGE_ATLAS :: 2048
+IMAGE_CELL :: 1024 // each theme image is scaled to fit one quadrant
+IMAGE_SLOTS :: 4
+
+gfx_ensure_texture :: proc(g: ^Gfx, tex: ^^d3d.ITexture2D, srv: ^^d3d.IShaderResourceView, width, height: u32) -> bool {
+	if tex^ != nil {
+		return true
+	}
+	desc := d3d.TEXTURE2D_DESC {
+		Width      = width,
+		Height     = height,
 		MipLevels  = 1,
 		ArraySize  = 1,
 		Format     = .R8G8B8A8_UNORM,
@@ -170,32 +176,19 @@ gfx_init :: proc(g: ^Gfx, hwnd: win.HWND) -> (ok: bool) {
 		Usage      = .DEFAULT,
 		BindFlags  = {.SHADER_RESOURCE},
 	}
-	g.device->CreateTexture2D(&icon_desc, nil, &g.icon_tex)
-	g.device->CreateShaderResourceView(g.icon_tex, nil, &g.icon_srv)
-	// Theme background images: one atlas split into IMAGE_SLOTS quadrants.
-	icon_desc.Width, icon_desc.Height = IMAGE_ATLAS, IMAGE_ATLAS
-	g.device->CreateTexture2D(&icon_desc, nil, &g.image_tex)
-	g.device->CreateShaderResourceView(g.image_tex, nil, &g.image_srv)
-	// Screenshot and world thumbnails: fixed THUMB_W x THUMB_H cells.
-	icon_desc.Width, icon_desc.Height = THUMB_ATLAS, THUMB_ATLAS
-	g.device->CreateTexture2D(&icon_desc, nil, &g.thumb_tex)
-	g.device->CreateShaderResourceView(g.thumb_tex, nil, &g.thumb_srv)
-	// Skin previews: small pixel-art cells, sampled with the point sampler.
-	icon_desc.Width, icon_desc.Height = SKIN_ATLAS, SKIN_ATLAS
-	g.device->CreateTexture2D(&icon_desc, nil, &g.skin_tex)
-	g.device->CreateShaderResourceView(g.skin_tex, nil, &g.skin_srv)
-	g.alpha = 1
-	g.clip = NO_CLIP
+	if failed(g.device->CreateTexture2D(&desc, nil, tex)) {
+		return false
+	}
+	if failed(g.device->CreateShaderResourceView(tex^, nil, srv)) {
+		tex^->Release()
+		tex^ = nil
+		return false
+	}
 	return true
 }
 
-ICON_ATLAS :: 1536
-IMAGE_ATLAS :: 2048
-IMAGE_CELL :: 1024 // each theme image is scaled to fit one quadrant
-IMAGE_SLOTS :: 4
-
 gfx_image_upload :: proc(g: ^Gfx, slot, width, height: int, rgba: []u8) {
-	if g.image_tex == nil || width > IMAGE_CELL || height > IMAGE_CELL {
+	if width > IMAGE_CELL || height > IMAGE_CELL || !gfx_ensure_texture(g, &g.image_tex, &g.image_srv, IMAGE_ATLAS, IMAGE_ATLAS) {
 		return
 	}
 	x, y := u32((slot % 2) * IMAGE_CELL), u32((slot / 2) * IMAGE_CELL)
@@ -212,7 +205,7 @@ SKIN_CELL :: 64
 
 // Copies a skin preview (at most SKIN_CELL x SKIN_CELL) into cell `slot` of the skin atlas.
 gfx_skin_upload :: proc(g: ^Gfx, slot, width, height: int, rgba: []u8) {
-	if g.skin_tex == nil || width > SKIN_CELL || height > SKIN_CELL {
+	if width > SKIN_CELL || height > SKIN_CELL || !gfx_ensure_texture(g, &g.skin_tex, &g.skin_srv, SKIN_ATLAS, SKIN_ATLAS) {
 		return
 	}
 	per_row := SKIN_ATLAS / SKIN_CELL
@@ -223,7 +216,7 @@ gfx_skin_upload :: proc(g: ^Gfx, slot, width, height: int, rgba: []u8) {
 
 // Copies a thumbnail (at most THUMB_W x THUMB_H) into cell `slot` of the thumbnail atlas.
 gfx_thumb_upload :: proc(g: ^Gfx, slot, width, height: int, rgba: []u8) {
-	if g.thumb_tex == nil || width > THUMB_W || height > THUMB_H {
+	if width > THUMB_W || height > THUMB_H || !gfx_ensure_texture(g, &g.thumb_tex, &g.thumb_srv, THUMB_ATLAS, THUMB_ATLAS) {
 		return
 	}
 	per_row := THUMB_ATLAS / THUMB_W
@@ -234,7 +227,7 @@ gfx_thumb_upload :: proc(g: ^Gfx, slot, width, height: int, rgba: []u8) {
 
 // Copies a `cell` x `cell` RGBA image into the icon atlas at grid position `slot`.
 gfx_icon_upload :: proc(g: ^Gfx, slot, cell: int, rgba: []u8) {
-	if g.icon_tex == nil {
+	if !gfx_ensure_texture(g, &g.icon_tex, &g.icon_srv, ICON_ATLAS, ICON_ATLAS) {
 		return
 	}
 	per_row := ICON_ATLAS / cell

@@ -211,7 +211,9 @@ search :: proc(instance: string, kind: string, offset: int) {
 
 handle_event :: proc(e: json.Object) {
 	request := u64(jnum(e, "request"))
-	switch jstr(e, "type") {
+	kind := jstr(e, "type")
+	perf_core_event(kind)
+	switch kind {
 	case "instances":
 		first_load := len(app.instances) == 0 && app.pending_select == ""
 		previous := app.instances[app.selected].id if app.selected < len(app.instances) else ""

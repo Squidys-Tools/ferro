@@ -44,7 +44,7 @@ Minecraft launcher: Rust core + Odin UI, Windows-only for now. Scope: vanilla, F
 
 ## Commands
 - `t3.json` exposes Run (dev data) / Run (demo data) / Build / Test / Lint / Rebuild icons as T3 Code actions; `scripts/dev.ps1` builds and opens the UI on `.dev-data`. "Clean build output" (`cargo clean`, which also removes the Odin exe in `target/`) runs when a thread with its own worktree settles.
-- Build everything: `powershell -File build.ps1` (Odin lives at `%LOCALAPPDATA%\Programs\odin\odin.exe` if not on PATH).
+- Build everything: `powershell -File build.ps1` (Odin lives at `%LOCALAPPDATA%\Programs\odin\odin.exe` if not on PATH). The build compiles `ui/shaders.hlsl` into the ignored `ui/.generated/` blobs with `ferro-shaderc`, so the UI does not compile shaders at startup.
 - Tests: `cargo test --workspace`; lint: `cargo clippy --workspace`.
 - Odin UI only: `odin build ui -out:target/release/ferro-ui.exe -subsystem:windows -o:speed` (needs `ferro.dll` next to the exe).
 - Dev data dir: pass `--root .dev-data` to the CLI or set `FERRO_HOME` (the UI honours `FERRO_HOME`). `.dev-data` is gitignored.
@@ -54,6 +54,7 @@ Minecraft launcher: Rust core + Odin UI, Windows-only for now. Scope: vanilla, F
 
 ## Notes
 - Resize path: the swapchain is deliberately blt-model (`DXGI_SWAP_EFFECT_DISCARD`) because flip-model buffer rebinding stalled resizes. `WM_SIZE` resizes it and presents immediately with sync interval 0; ordinary frames still use interval 1. `WM_PAINT` only validates the region because state changes mark frames dirty, and `WM_NCCALCSIZE` returns empty `WVR_VALIDRECTS` so Windows does not copy stale client bits.
+- Performance: run `powershell -File scripts\perf.ps1 [-Run <id>] [-Iterations 3]` after a release build; it writes startup, idle CPU, memory and binary-size results to `.verify/<run>/perf-summary.md/json` using only demo data. The measurement hooks are inert unless `FERRO_PERF_LOG` is set. On the 2026-12-04 before/after run, Home fully drawn went from 4323.4 ms to 298.8 ms, Home private bytes from 105.5 MB to 63.8 MB, hidden-game private bytes from 82 MB to 39.1 MB, and `ferro.dll` from 6.05 MB to 5.48 MB.
 - Rust toolchain is `x86_64-pc-windows-gnu`; Odin links with MSVC Build Tools 2022.
 - Dynamic CDS (`class_data_sharing`) is off by default: creating the archive at JVM exit hung Mojang's Java 25 runtime. The base CDS archive is generated per runtime (`-Xshare:dump`, lands in `bin/server/`).
 - Quilt's meta API is unordered and lists loaders that can't run new versions; versions are sorted newest-first in `meta::loader_versions`.

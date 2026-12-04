@@ -89,7 +89,7 @@ pub struct VersionSummary {
 /// Everything the CLI and the UI can do. Owns the HTTP client so connections are reused across operations.
 pub struct Core {
     pub paths: Paths,
-    pub http: reqwest::Client,
+    http: std::sync::OnceLock<reqwest::Client>,
     config: std::sync::Mutex<Config>,
     accounts_lock: tokio::sync::Mutex<()>,
     /// Serialises edits to instance content manifests.
@@ -116,7 +116,7 @@ impl Core {
         let demo = if config.demo { Some(Catalog::load(&paths)?) } else { None };
         Ok(Self {
             paths,
-            http: crate::download::client(),
+            http: Default::default(),
             config: std::sync::Mutex::new(config),
             accounts_lock: Default::default(),
             content_lock: Default::default(),
@@ -131,8 +131,12 @@ impl Core {
         self.demo.is_some()
     }
 
+    fn http(&self) -> &reqwest::Client {
+        self.http.get_or_init(crate::download::client)
+    }
+
     fn meta(&self) -> Meta<'_> {
-        Meta { http: &self.http, paths: &self.paths }
+        Meta { http: self.http(), paths: &self.paths }
     }
 
     async fn manifest(&self) -> Result<Manifest> {
@@ -226,7 +230,7 @@ impl Core {
         let client_id = self
             .msa_client_id()
             .context("set `msa_client_id` in config.toml (or FERRO_MSA_CLIENT_ID) to your Azure app id")?;
-        let account = auth::login_microsoft(&self.http, &client_id, on_code).await?;
+        let account = auth::login_microsoft(self.http(), &client_id, on_code).await?;
         self.update_accounts(|s| {
             s.upsert(account.clone());
             Ok(())
@@ -317,7 +321,7 @@ impl Core {
             let _guard = self.accounts_lock.lock().await;
             let mut store = AccountStore::load(&self.paths)?;
             let account = store.select(account)?;
-            let (auth, changed) = auth::launch_auth(&self.http, client_id.as_deref(), account).await?;
+            let (auth, changed) = auth::launch_auth(self.http(), client_id.as_deref(), account).await?;
             if changed {
                 store.save(&self.paths)?;
             }
@@ -327,7 +331,7 @@ impl Core {
             return demo::launch(cat, &instance, server.as_ref(), progress).await;
         }
         let _storage = self.storage_lock.read().await;
-        launch::launch(&self.http, &self.paths, &instance, &auth, server.as_ref(), verify, progress).await
+        launch::launch(self.http(), &self.paths, &instance, &auth, server.as_ref(), verify, progress).await
     }
 }
 
@@ -351,7 +355,7 @@ impl Core {
             return Ok(cat.search(query, project_type, game_version, loaders, offset, 20));
         }
         let filter = SearchFilter { project_type, game_version, loaders };
-        Modrinth { http: &self.http }.search(query, &filter, offset, 20).await
+        Modrinth { http: self.http() }.search(query, &filter, offset, 20).await
     }
 
     pub async fn content(&self, instance: &str) -> Result<ContentManifest> {
@@ -362,7 +366,7 @@ impl Core {
             content::save(&instance, &manifest)?;
             return Ok(manifest);
         }
-        content::sync(&self.http, &instance).await
+        content::sync(self.http(), &instance).await
     }
 
     pub async fn install_content(&self, instance: &str, project: &str, version: Option<&str>, progress: &ProgressFn) -> Result<ContentManifest> {
@@ -372,7 +376,7 @@ impl Core {
             let _guard = self.content_lock.lock().await;
             match &self.demo {
                 Some(cat) => demo::install(cat, &self.paths, &instance, project, version)?,
-                None => content::install(&self.http, &self.paths, &instance, Some(project), version, true, progress).await?,
+                None => content::install(self.http(), &self.paths, &instance, Some(project), version, true, progress).await?,
             }
         };
         self.clean_store().await?;
@@ -400,7 +404,7 @@ impl Core {
         let _guard = self.content_lock.lock().await;
         match &self.demo {
             Some(cat) => demo::check_updates(cat, &instance),
-            None => content::check_updates(&self.http, &instance).await,
+            None => content::check_updates(self.http(), &instance).await,
         }
     }
 
@@ -411,7 +415,7 @@ impl Core {
             let _guard = self.content_lock.lock().await;
             match &self.demo {
                 Some(cat) => demo::apply_updates(cat, &self.paths, &instance, progress)?,
-                None => content::apply_updates(&self.http, &self.paths, &instance, progress).await?,
+                None => content::apply_updates(self.http(), &self.paths, &instance, progress).await?,
             }
         };
         self.clean_store().await?;
@@ -420,7 +424,7 @@ impl Core {
 
     pub async fn import_modpack(&self, path: &std::path::Path, progress: &ProgressFn) -> Result<Instance> {
         let _storage = self.storage_lock.read().await;
-        mrpack::import(&self.http, &self.paths, path, None, self.demo.is_some(), progress).await
+        mrpack::import(self.http(), &self.paths, path, None, self.demo.is_some(), progress).await
     }
 
     /// Copies an instance. Worlds (and their backups) are optional; store-backed content is hard-linked.
@@ -448,7 +452,7 @@ impl Core {
             let _storage = self.storage_lock.read().await;
             match &self.demo {
                 Some(cat) => demo::install_modpack(cat, &self.paths, project, version, progress)?,
-                None => mrpack::install_from_modrinth(&self.http, &self.paths, project, version, progress).await?,
+                None => mrpack::install_from_modrinth(self.http(), &self.paths, project, version, progress).await?,
             }
         };
         // The downloaded .mrpack itself is no longer needed.
@@ -515,7 +519,7 @@ impl Core {
             let loaders = ContentKind::from_project_type(&p.hit.project_type).map_or(&[][..], |k| k.loaders(&instance.config.loader));
             return cat.versions(project, loaders, Some(&instance.config.minecraft));
         }
-        let mr = Modrinth { http: &self.http };
+        let mr = Modrinth { http: self.http() };
         let Some(instance) = instance.map(|i| self.instance(i)).transpose()? else {
             return mr.project_versions(project, &[], &[]).await;
         };
@@ -532,7 +536,7 @@ impl Core {
             let instance = self.instance(id)?;
             return tokio::task::spawn_blocking(move || servers::icon(&instance, index, size)).await?;
         }
-        icons::load(&self.http, &self.paths, url, size).await
+        icons::load(self.http(), &self.paths, url, size).await
     }
 }
 
@@ -581,7 +585,7 @@ impl Core {
         if self.demo.is_some() {
             demo::repair_runtime(&self.paths, component, progress)
         } else {
-            crate::java::repair_runtime(&self.http, &self.paths, component, progress).await
+            crate::java::repair_runtime(self.http(), &self.paths, component, progress).await
         }
     }
 

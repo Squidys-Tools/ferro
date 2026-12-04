@@ -102,7 +102,7 @@ switch ($Command) {
     if ($Seed -and $Demo) { throw "-Seed and -Demo are exclusive" }
     if ($Demo) {
       # `ferro demo` only replaces a folder carrying its own marker, so this can't wipe anything else.
-      $force = if (Test-Path (Join-Path $data ".ferro-demo")) { @("--force") } else { @() }
+      $force = @(); if (Test-Path (Join-Path $data ".ferro-demo")) { $force += "--force" }
       & $cliExe demo $data @force *>&1 | Out-File -Append (Join-Path $dir "seed.log")
       if ($LASTEXITCODE -ne 0) { throw "ferro demo failed; see $dir\seed.log" }
     }
