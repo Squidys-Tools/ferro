@@ -223,7 +223,7 @@ switch ($Command) {
         Set-Content (Join-Path (Get-RunDir $Run) "drop-files.txt") $paths
         $W::SendMessageW($h, 0x8002, [IntPtr]0, [IntPtr]0) | Out-Null
       }
-      if ($Key -eq "CtrlAltA") {  } elseif ($Key -ne "") { Send-Key $h $Key }
+      if ($Key -eq "CtrlAltA") { $W::keybd_event(0x11, 0, 0, [UIntPtr]::Zero); $W::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); $W::SendMessageW($h, 0x100, [IntPtr]0x41, [IntPtr]0) | Out-Null; $W::keybd_event(0x12, 0, 2, [UIntPtr]::Zero); $W::keybd_event(0x11, 0, 2, [UIntPtr]::Zero) } elseif ($Key -ne "") { Send-Key $h $Key }
     }
     Start-Sleep -Milliseconds $Wait
     if ($Shot -ne "") { Save-Shot $h (Join-Path $info.evidence "$Shot.png") }
