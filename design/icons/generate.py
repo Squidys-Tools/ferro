@@ -53,8 +53,15 @@ VARIATIONS = {
     "lattice": [
         ("riso", "Riso"),
     ],
+    # more abstract ideas, one style each
+    "ideas": [
+        ("field", "Field (riso)"),
+        ("meteorite", "Meteorite (riso)"),
+        ("sparks", "Sparks (pixel)"),
+        ("damascus", "Damascus (pixel)"),
+    ],
 }
-VARIATION_NAMES = {"temper": "Temper", "lattice": "Lattice"}
+VARIATION_NAMES = {"temper": "Temper", "lattice": "Lattice", "ideas": "More ideas"}
 VARIATION_SIZES = (48, 256, 512)
 
 FONT_REGULAR = r"C:\Windows\Fonts\segoeui.ttf"
