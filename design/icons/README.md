@@ -56,9 +56,9 @@ Three sheared plates (pale steel, accent blue, dark steel), now arranged as an F
 
 **At 16 px.** Drawn pixel by pixel. Each plate is three rows and steps one pixel left on its lower edge, so the lean stays crisp instead of blurring.
 
-## Block-pixel shortlist and new directions
+## Block-pixel shortlist
 
-The owner's shortlist in the block-pixel style, plus two new directions in the same style. Earlier variations, vector and pixel, are in the history at `90cb2bf`, `a6a2a69` and `db0076d`.
+The owner's shortlist in the block-pixel style. Earlier variations, vector and pixel, are in the history at `90cb2bf`, `a6a2a69`, `db0076d` and `cbb7a9b` (Block F and Iron Helm).
 
 How they're built:
 - Every icon is a 29 × 29 grid of 8 px cells that fills the 232 px tile. It is clipped to the tile's rounded corners and drawn with `shape-rendering="crispEdges"`, so cells stay sharp at 256 and 512 px.
@@ -66,17 +66,11 @@ How they're built:
 - Textures are original, seeded noise in block-game colours, not copied from any game.
 - These are the 256 px masters with PNGs at 48, 256 and 512 px. The pixel 16/24/32 versions and the `.ico` come once a design is picked.
 
-![Shortlist and new directions](variations/overview.png)
+![Block-pixel shortlist](variations/overview.png)
 
-**Shortlist**
 - **Spark Core: Pixel Forged.** The nut as an item sprite on 2:1 pixel edges, in a nine-tone steel ramp (`#232A38` to `#EEF2F8`). Its bevels are heated blue (`#A9C0FF` mixed in) toward a glowing `#3155C8` bore. A four-point spark in a blue ramp (`#1C2F78` to `#FFFFFF`) sits in a dithered blue halo. Both have a `#07090E` outline.
 - **Spark Core: Spark Ore.** The whole tile is a bevelled stone block face. The spark breaks out of the middle along dark cracks, with blue ore glints (`#9AB4FF` / `#5580FF` / `#233F9E`) set in the stone around it. It's the only light tile.
 - **Into the Sun: Pixel Dawn.** The banded sky is dithered one row at a time, with a square sun and square rings of glow rising behind far hills. In front is a hillside of grass (`#6FAE3E`), dirt (`#8A5A3A`) and stone (`#7D7E86`), and the grass tops nearest the sun catch the light. The lens flare is square, in Ferro blue.
-
-**New directions**
-- **Block F.** Ferro's initial built from eight iron blocks. Each block is bevelled (lit `#D6DDE8` top and left edges, `#525E73` bottom and right), with lit tops and shaded right sides giving it depth. One block, where the middle bar meets the stem, is lit blue from inside: the spark is in the iron. It stands in a dithered pool of blue light.
-- **Iron Helm.** A front-on great helm: your character, made of iron. The barrel is shaded like a cylinder lit from the left, with a specular stripe, a centre ridge, a brow band, breathing holes and a flared rim. The T-shaped visor glows Ferro blue (`#5580FF` / `#9AB4FF`) with white eyes, and the light spills onto the steel around it.
-
 ## Files
 
 ```text
