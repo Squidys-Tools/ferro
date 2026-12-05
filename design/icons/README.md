@@ -47,7 +47,7 @@ Three sheared plates (pale steel, accent blue, dark steel), now arranged as an F
 
 ## Shortlist
 
-The owner's shortlist: two pixel-art takes on Spark Core, three abstract concepts drawn from iron itself (Temper, Lattice and Damascus), and two more abstract ideas. Earlier variations are in the history at `90cb2bf`, `a6a2a69`, `db0076d`, `cbb7a9b` (Block F and Iron Helm), `bb57ac6` (flat, polished and line styles), `e36efae` (Bloom, Block, Voxel and Glow pixel takes) and `2487f7b` (paper cut, riso and stained glass takes, and Lattice in pixel art) and `1419e91` (Sparks).
+The owner's shortlist: two pixel-art takes on Spark Core, three abstract concepts drawn from iron itself (Temper, Lattice and Damascus), and two more abstract ideas. Earlier variations are in the history at `90cb2bf`, `a6a2a69`, `db0076d`, `cbb7a9b` (Block F and Iron Helm), `bb57ac6` (flat, polished and line styles), `e36efae` (Bloom, Block, Voxel and Glow pixel takes) and `2487f7b` (paper cut, riso and stained glass takes, and Lattice in pixel art) `1419e91` (Sparks) and `bc005df` (Damascus riso, etched and linocut in blue on cream).
 
 How the pixel ones are built:
 - Every icon is a 29 × 29 grid of 8 px cells that fills the 232 px tile. It is clipped to the tile's rounded corners and drawn with `shape-rendering="crispEdges"`, so cells stay sharp at 256 and 512 px.
@@ -65,11 +65,11 @@ All variations are 256 px masters with PNGs at 48, 256 and 512 px, with no filte
 
 **Damascus** (`variations/damascus/`)
 
-Pattern-welded steel: layers of bright steel and blued steel, folded and forged together, then etched so the layers show. Here they flow in rings around a raindrop "eye" and out into waves, and Ferro's blue is the blued steel. Every style uses the same layer pattern. The vector ones trace it as contour lines (marching squares) and draw each blued layer as a stroke as wide as the layer.
+Pattern-welded steel: layers of bright steel and blued steel, folded and forged together, then etched so the layers show. Here they flow in rings around a raindrop "eye" and out into waves. The vector styles are steel grey, with Ferro blue welling up in the layers around the eye; the pixel one alternates bright and blued steel throughout. Every style uses the same layer pattern. The vector ones trace it as contour lines (marching squares) and draw each blued layer as a stroke as wide as the layer.
 - **Pixel.** Bright steel (`#8F9BB0` to `#D6DDE8`) and blued steel (`#1C2F78` to `#3155C8`) in the 29 × 29 grid.
-- **Riso.** A blue `#3A5CE0` halftone on cream paper (`#F3EEE2`), with the layer boundaries printed as fine slate `#2D3443` lines, slightly out of register.
-- **Etched.** Finer layers, as real Damascus has. Blued layers (`#3A5FD6` to `#121D4D`, lit from the top left) sit on a bright steel plate (`#EEF2F8` to `#7F8CA2`). Bright highlights run down the steel layers, with a diagonal sheen and a soft vignette.
-- **Linocut.** A one-ink block print in `#2B49C0` on `#F1EBDD` paper. The layers have slightly uneven carved edges, gouge nicks and stray ink flecks, inside a hand-inked border.
+- **Riso.** Steel grey: slate `#2D3443` halftone layers on grey stock (`#C3C8D0`), with fine slate lines on the layer boundaries. Around the eye the layers switch to blue `#3A5CE0` ink, slightly out of register.
+- **Etched.** Finer layers, as real Damascus has. Dark steel layers (`#565E6D` to `#22262F`, lit from the top left) sit on a steel-grey plate (`#D4D9E1` to `#666F7E`). Around the eye they turn blued (`#4A72F0` to `#1C2F78`), with a faint blue glow, fading back to grey toward the edges. Bright highlights run down the steel layers, with a diagonal sheen and a soft vignette.
+- **Linocut.** A block print on grey paper (`#C3C8D0`) in slate ink, with blue `#2B49C0` rolled in around the eye. The layers have slightly uneven carved edges, gouge nicks and stray ink flecks, inside a hand-inked border.
 
 **More ideas** (`variations/ideas/`), as riso prints:
 - **Field.** "Ferro" as in ferromagnetic: iron filings lining up between two magnetic poles. The filings are dark slate `#2D3443` dashes laid along traced dipole field lines, with loose filings scattered between. The two poles are blue `#3A5CE0` dots in halftone glows, slightly out of register.
