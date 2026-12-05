@@ -58,21 +58,21 @@ Three sheared plates (pale steel, accent blue, dark steel), now arranged as an F
 
 ## Variations: Spark Core and Into the Sun
 
-The two front-runners, four ways each. These are only the 256 px dark masters (same tile, rim and no-filter rules as the concepts above), with PNGs at 48, 256 and 512 px. Small sizes come once a variation is picked.
+The two front-runners, four ways each (Cobalt, Ember, Blue Hour and Aperture were dropped; see commit `90cb2bf`). These are only the 256 px dark masters (same tile, rim and no-filter rules as the concepts above), with PNGs at 48, 256 and 512 px. Small sizes come once a variation is picked.
 
 ![Variations](variations/overview.png)
 
 **Spark Core**
 - **Forged.** The spark lights the nut from inside. Each bevel fades from steel at its outer edge to blue-white (`#A9C0FF` mixed in) at the hole, the hole itself glows `#3A5BD0` → `#0A0D16`, and a `#C9D7FF` line catches the inner edge.
 - **Flat.** Two tones and one blue, nothing soft: upper half `#C9D2DF`, lower half `#7D8AA0`, a solid `#5580FF` star cut out of the nut by a 10 px tile-coloured gap, and a white centre. It's the one most likely to survive being printed on a sticker or shrunk.
-- **Cobalt.** The accent becomes the tile (`#7D9EFF` → `#4C74F2` → `#2A45AD`), the nut turns dark iron (`#77829A` to `#1C222E`), and the spark is white. It stands out most on a busy taskbar, and it's the only variation that isn't on a dark tile.
-- **Ember.** A slightly smaller nut and spark, with three embers thrown off to the upper right along a faint trail, as if the nut has just been struck.
+- **Faceted (3D).** The nut has real thickness: side walls (`#4A5568` → `#262D3B`) show below it, and you can see down into the bore. The spark is a cut gem in eight flat facets lit from the upper left (`#E4ECFF` down to `#233F9E`). It floats, casting a shadow onto the nut.
+- **Isometric (3D).** The nut lies flat and is seen from above at an angle. It has a steel top (`#EEF2F8` → `#7F8CA2`), three lit side walls and a threaded bore. The spark climbs out of the hole on a beam of light and washes the top face blue.
 
 **Into the Sun**
-- **Blue Hour.** The same photograph twenty minutes earlier: the sky shades through `#1B2550` to `#3552B4`, the sun and bloom are white-blue (`#F4F7FF`, `#B9CCFF`), and the ghosts turn violet (`#C48CFF`). It's the most on-brand version.
 - **Sea.** A flat horizon over water. The sun is half set and its reflection breaks into a column of `#FFD08A` glints that fade as they come closer.
 - **Blocky.** The ridge is built from blocks, with sunlit tops (`#FFC27A`) only on the blocks near the sun. It's the one Minecraft nod, made from plain geometry rather than borrowed art.
-- **Aperture.** A six-bladed lens turns the sun into a crisp six-point star. It's less landscape and more of a mark, and it reads best at 48 px.
+- **Pixel Dawn.** Pixel art on a 29 × 29 grid (8 px cells), in block-game colours. A banded sky is dithered one row at a time. A square sun has square rings of glow and rises behind far hills. A hillside of grass (`#6FAE3E`), dirt (`#8A5A3A`) and stone (`#7D7E86`) sits in front, and the grass tops nearest the sun catch the light. The lens flare is square, in Ferro blue. All the textures are original noise, not copied from any game.
+- **Pixel Shore.** The same grid and sky over water blocks (`#2A4594`). The sun's reflection breaks into warm blocks, and a sand-and-grass bank sits on the left.
 
 ## Files
 

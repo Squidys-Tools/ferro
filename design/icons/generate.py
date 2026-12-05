@@ -46,14 +46,14 @@ VARIATIONS = {
     "spark-core": [
         ("forged", "Forged"),
         ("flat", "Flat"),
-        ("cobalt", "Cobalt"),
-        ("ember", "Ember"),
+        ("faceted", "Faceted"),
+        ("isometric", "Isometric"),
     ],
     "into-the-sun": [
-        ("blue-hour", "Blue Hour"),
         ("sea", "Sea"),
         ("blocky", "Blocky"),
-        ("aperture", "Aperture"),
+        ("pixel-dawn", "Pixel Dawn"),
+        ("pixel-shore", "Pixel Shore"),
     ],
 }
 VARIATION_SIZES = (48, 256, 512)
