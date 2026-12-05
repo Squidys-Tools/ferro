@@ -50,6 +50,11 @@ VARIATIONS = {
     "into-the-sun": [
         ("pixel-dawn", "Pixel Dawn"),
     ],
+    # new abstract concepts with no vector master yet
+    "abstract": [
+        ("temper", "Temper"),
+        ("lattice", "Lattice"),
+    ],
 }
 VARIATION_SIZES = (48, 256, 512)
 
@@ -626,11 +631,11 @@ def render_variations() -> None:
     H = top + row_h * len(VARIATIONS) + 20
     base = Image.new("RGBA", (W, H), (17, 18, 22, 255))
     d = ImageDraw.Draw(base)
-    text(d, (left, 28), "Block-pixel shortlist", 32, (238, 241, 247), "semibold")
+    text(d, (left, 28), "Block-pixel shortlist and abstract directions", 32, (238, 241, 247), "semibold")
     text(d, (left, 70), "256 px masters (29 x 29 cells of 8 px), each at 48 px underneath. \"Current\" is the vector master.", 15, (154, 162, 176))
     y = top
     for concept, variants in VARIATIONS.items():
-        text(d, (left, y), names[concept], 20, (143, 172, 255), "semibold")
+        text(d, (left, y), names.get(concept, "Abstract"), 20, (143, 172, 255), "semibold")
         entries = [(ROOT / concept / "icon.svg", "Current")] if concept in names else []
         for slug, label in variants:
             src = ROOT / "variations" / concept / f"{slug}.svg"
