@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Ferro - Into the Sun: Blue Hour</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1c2332"/>
+      <stop offset="1" stop-color="#0c0f15"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4a5675"/>
+      <stop offset=".45" stop-color="#252d3f"/>
+      <stop offset="1" stop-color="#141821"/>
+    </linearGradient>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0d1222"/>
+      <stop offset=".5" stop-color="#1b2550"/>
+      <stop offset=".72" stop-color="#3552b4"/>
+    </linearGradient>
+    <radialGradient id="bloom" gradientUnits="userSpaceOnUse" cx="166" cy="156" r="130">
+      <stop offset="0" stop-color="#f4f7ff" stop-opacity="1"/>
+      <stop offset="0.12" stop-color="#b9ccff" stop-opacity="0.9"/>
+      <stop offset="0.38" stop-color="#5580ff" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#3155c8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="streak" gradientUnits="userSpaceOnUse" x1="12" y1="0" x2="244" y2="0">
+      <stop offset="0" stop-color="#5580ff" stop-opacity="0"/>
+      <stop offset="0.55" stop-color="#b9ccff" stop-opacity=".85"/>
+      <stop offset="0.64" stop-color="#eef3ff"/>
+      <stop offset="0.75" stop-color="#b9ccff" stop-opacity=".85"/>
+      <stop offset="1" stop-color="#5580ff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="land" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#151a26"/>
+      <stop offset="1" stop-color="#07090d"/>
+    </linearGradient>
+    <clipPath id="clip"><rect x="12" y="12" width="232" height="232" rx="52"/></clipPath>
+  </defs>
+  <g clip-path="url(#clip)">
+    <rect x="12" y="12" width="232" height="232" fill="url(#sky)"/>
+    <rect x="12" y="12" width="232" height="232" fill="url(#bloom)"/>
+    <path d="M169.1 156.7L180.6 87.5L162.9 155.3zM166.8 158.3L209.2 140.3L165.2 153.7zM164.8 157.9L194.8 174.0L167.2 154.1zM166.7 153.5L116.0 141.7L165.3 158.5zM164.9 154.3L140.6 171.9L167.1 157.7z" fill="#f4f7ff" fill-opacity=".75"/>
+    <circle cx="166" cy="156" r="36" fill="#eef3ff" fill-opacity=".2"/>
+    <circle cx="166" cy="156" r="21" fill="#f8faff"/>
+    <path d="M12 176c22-8 40-14 62-12s34 10 56 6 30-14 52-14 34 6 62 2V244H12z" fill="url(#land)"/>
+    <path d="M150 159c10-2 20-2 32 0" fill="none" stroke="#b9ccff" stroke-width="3" stroke-linecap="round"/>
+    <path d="M12 154H244v4H12z" fill="url(#streak)"/>
+    <path d="M113.9 114.1L109.3 119.3L102.4 117.8L100.3 111.1L104.9 105.9L111.8 107.4z" fill="#c48cff" fill-opacity="0.25" stroke="#d9b8ff" stroke-opacity="0.55" stroke-width="1.5"/>
+    <path d="M93.3 93.7L82.0 106.4L65.3 102.8L60.1 86.7L71.4 74.0L88.1 77.6z" fill="#c48cff" fill-opacity="0.14" stroke="#d9b8ff" stroke-opacity="0.30" stroke-width="1.5"/>
+    <path d="M59.9 72.7L53.2 80.1L43.4 78.0L40.3 68.5L47.0 61.1L56.8 63.2z" fill="#c48cff" fill-opacity="0.18" stroke="#d9b8ff" stroke-opacity="0.40" stroke-width="1.5"/>
+    <path d="M33.1 56.0L30.4 59.0L26.5 58.2L25.3 54.4L28.0 51.4L31.9 52.2z" fill="#c48cff" fill-opacity="0.27" stroke="#d9b8ff" stroke-opacity="0.60" stroke-width="1.5"/>
+    <circle cx="90.0" cy="100.0" r="30" fill="none" stroke="#ffd08a" stroke-opacity=".16" stroke-width="3"/>
+  </g>
+  <rect x="13" y="13" width="230" height="230" rx="51" fill="none" stroke="url(#rim)" stroke-width="2"/>
+</svg>

@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Ferro - Spark Core: Ember</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1c2332"/>
+      <stop offset="1" stop-color="#0c0f15"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4a5675"/>
+      <stop offset=".45" stop-color="#252d3f"/>
+      <stop offset="1" stop-color="#141821"/>
+    </linearGradient>
+    <linearGradient id="spark" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#c9d7ff"/>
+      <stop offset=".5" stop-color="#6088ff"/>
+      <stop offset="1" stop-color="#3155c8"/>
+    </linearGradient>
+    <radialGradient id="glow" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#6d93ff" stop-opacity=".6"/>
+      <stop offset=".45" stop-color="#5580ff" stop-opacity=".16"/>
+      <stop offset="1" stop-color="#5580ff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="trail" gradientUnits="userSpaceOnUse" x1="140" y1="112" x2="222" y2="32">
+      <stop offset="0" stop-color="#8fb0ff" stop-opacity=".0"/>
+      <stop offset=".35" stop-color="#8fb0ff" stop-opacity=".35"/>
+      <stop offset="1" stop-color="#c9d7ff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#tile)"/>
+  <rect x="13" y="13" width="230" height="230" rx="51" fill="none" stroke="url(#rim)" stroke-width="2"/>
+  <path d="M122 64.6L189.05 103.3L189.05 180.7L122 219.4L54.95 180.7L54.95 103.3z" fill="#04060a" fill-opacity=".45"/>
+  <path d="M122 56.6L189.05 95.3L160.97 111.5L122 89z" fill="#b4bfd0"/>
+  <path d="M189.05 95.3L189.05 172.7L160.97 156.5L160.97 111.5z" fill="#6f7d92"/>
+  <path d="M189.05 172.7L122 211.4L122 179L160.97 156.5z" fill="#465269"/>
+  <path d="M122 211.4L54.95 172.7L83.03 156.5L122 179z" fill="#3a4558"/>
+  <path d="M54.95 172.7L54.95 95.3L83.03 111.5L83.03 156.5z" fill="#7f8ca2"/>
+  <path d="M54.95 95.3L122 56.6L122 89L83.03 111.5z" fill="#d6dde8"/>
+  <path d="M122 56.6L189.05 95.3L189.05 172.7L122 211.4L54.95 172.7L54.95 95.3z" fill="none" stroke="#f2f6fc" stroke-opacity=".22" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M122 89L160.97 111.5L160.97 156.5L122 179L83.03 156.5L83.03 111.5z" fill="#0b0e15"/>
+  <path d="M148 108C166 86 184 66 216 38" fill="none" stroke="url(#trail)" stroke-width="5" stroke-linecap="round"/>
+  <circle cx="122" cy="134" r="62" fill="url(#glow)"/>
+  <path d="M122 54Q127.0 119.5 133 123Q135.6 129.1 194 134Q135.6 138.9 133 145Q127.0 148.5 122 214Q117.0 148.5 111 145Q108.4 138.9 50 134Q108.4 129.1 111 123Q117.0 119.5 122 54z" fill="url(#spark)"/>
+  <path d="M122 102Q124.2 127.9 127 129Q127.4 131.8 148 134Q127.4 136.2 127 139Q124.2 140.1 122 166Q119.8 140.1 117 139Q116.6 136.2 96 134Q116.6 131.8 117 129Q119.8 127.9 122 102z" fill="#eef3ff"/>
+  <circle cx="122" cy="134" r="7.5" fill="#ffffff"/>
+  <path d="M178 49Q179.2 61.0 180.6 61.4Q181.0 62.8 193 64Q181.0 65.2 180.6 66.6Q179.2 67.0 178 79Q176.8 67.0 175.4 66.6Q175.0 65.2 163 64Q175.0 62.8 175.4 61.4Q176.8 61.0 178 49z" fill="#c9d7ff"/>
+  <path d="M202 34Q202.9 41.9 203.9 42.1Q204.1 43.1 212 44Q204.1 44.9 203.9 45.9Q202.9 46.1 202 54Q201.1 46.1 200.1 45.9Q199.9 44.9 192 44Q199.9 43.1 200.1 42.1Q201.1 41.9 202 34z" fill="#c9d7ff"/>
+  <path d="M220 27Q220.6 31.7 221.3 31.7Q221.3 32.4 226 33Q221.3 33.6 221.3 34.3Q220.6 34.3 220 39Q219.4 34.3 218.7 34.3Q218.7 33.6 214 33Q218.7 32.4 218.7 31.7Q219.4 31.7 220 27z" fill="#c9d7ff"/>
+</svg>

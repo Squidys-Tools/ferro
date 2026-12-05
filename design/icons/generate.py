@@ -41,6 +41,23 @@ CONCEPT_SETS = [
 ]
 CONCEPTS = [(slug, name) for slug, name, _ in CONCEPT_SETS]
 
+# Full-size dark variations of the two front-runners: variations/<concept>/<slug>.svg (256 master only).
+VARIATIONS = {
+    "spark-core": [
+        ("forged", "Forged"),
+        ("flat", "Flat"),
+        ("cobalt", "Cobalt"),
+        ("ember", "Ember"),
+    ],
+    "into-the-sun": [
+        ("blue-hour", "Blue Hour"),
+        ("sea", "Sea"),
+        ("blocky", "Blocky"),
+        ("aperture", "Aperture"),
+    ],
+}
+VARIATION_SIZES = (48, 256, 512)
+
 FONT_REGULAR = r"C:\Windows\Fonts\segoeui.ttf"
 FONT_SEMIBOLD = r"C:\Windows\Fonts\seguisb.ttf"
 FONT_BOLD = r"C:\Windows\Fonts\segoeuib.ttf"
@@ -605,7 +622,45 @@ def overview() -> None:
     base.convert("RGB").save(out, optimize=True)
 
 
+def render_variations() -> None:
+    """PNGs for each variation plus variations/overview.png: the current master beside its variations."""
+    names = dict(CONCEPTS)
+    cell, gap, left, top, row_h = 256, 28, 48, 120, 400
+    cols = 1 + max(len(v) for v in VARIATIONS.values())
+    W = left * 2 + cols * cell + (cols - 1) * gap
+    H = top + row_h * len(VARIATIONS) + 20
+    base = Image.new("RGBA", (W, H), (17, 18, 22, 255))
+    d = ImageDraw.Draw(base)
+    text(d, (left, 28), "Spark Core and Into the Sun: variations", 32, (238, 241, 247), "semibold")
+    text(d, (left, 70), "256 px masters on Ferro's dark canvas, with each at 48 px underneath. The first column is the current master.", 15, (154, 162, 176))
+    y = top
+    for concept, variants in VARIATIONS.items():
+        text(d, (left, y), names[concept], 20, (143, 172, 255), "semibold")
+        entries = [(ROOT / concept / "icon.svg", "Current")]
+        for slug, label in variants:
+            src = ROOT / "variations" / concept / f"{slug}.svg"
+            out_dir = ROOT / "variations" / concept / "png"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            for size in VARIATION_SIZES:
+                render_svg(str(src.resolve()), size).save(out_dir / f"{slug}-{size}.png", optimize=True)
+            entries.append((src, label))
+        for i, (src, label) in enumerate(entries):
+            x = left + i * (cell + gap)
+            text(d, (x, y + 36), label, 15, (220, 224, 232) if i else (137, 145, 160), "semibold")
+            paste(base, render_svg(str(src.resolve()), 256), (x, y + 62))
+            d.rounded_rectangle((x, y + 326, x + 64, y + 390), radius=10, fill=(32, 33, 38))
+            paste(base, render_svg(str(src.resolve()), 48), (x + 8, y + 334))
+        y += row_h
+    base.convert("RGB").save(ROOT / "variations" / "overview.png", optimize=True)
+
+
 def validate_sources() -> None:
+    for concept, variants in VARIATIONS.items():
+        for slug, _ in variants:
+            src = ROOT / "variations" / concept / f"{slug}.svg"
+            body = src.read_text(encoding="utf-8")
+            if "<image" in body or "<filter" in body:
+                raise SystemExit(f"{src}: rasters and filters are not allowed")
     for slug, _ in CONCEPTS:
         for file in (ROOT / slug).glob("icon*.svg"):
             # Parse and rasterise once as a validation pass; small files are cheap.
@@ -624,7 +679,8 @@ def main() -> None:
     for slug, name in CONCEPTS:
         mockup(slug, name)
     overview()
-    print(f"regenerated {len(CONCEPTS)} concepts in {ROOT}")
+    render_variations()
+    print(f"regenerated {len(CONCEPTS)} concepts and {sum(map(len, VARIATIONS.values()))} variations in {ROOT}")
 
 
 if __name__ == "__main__":

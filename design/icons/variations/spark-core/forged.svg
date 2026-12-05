@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Ferro - Spark Core: Forged</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1c2332"/>
+      <stop offset="1" stop-color="#0c0f15"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4a5675"/>
+      <stop offset=".45" stop-color="#252d3f"/>
+      <stop offset="1" stop-color="#141821"/>
+    </linearGradient>
+    <linearGradient id="spark" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#c9d7ff"/>
+      <stop offset=".5" stop-color="#6088ff"/>
+      <stop offset="1" stop-color="#3155c8"/>
+    </linearGradient>
+    <linearGradient id="f0" gradientUnits="userSpaceOnUse" x1="149.7" y1="90.5" x2="165.2" y2="63.5">
+      <stop offset="0" stop-color="#adc0ed"/>
+      <stop offset=".5" stop-color="#b4bfd0"/>
+      <stop offset="1" stop-color="#969fae"/>
+    </linearGradient>
+    <linearGradient id="f1" gradientUnits="userSpaceOnUse" x1="171.3" y1="128.0" x2="202.5" y2="128.0">
+      <stop offset="0" stop-color="#93a7d6"/>
+      <stop offset=".5" stop-color="#6f7d92"/>
+      <stop offset="1" stop-color="#5d697c"/>
+    </linearGradient>
+    <linearGradient id="f2" gradientUnits="userSpaceOnUse" x1="149.7" y1="165.5" x2="165.2" y2="192.5">
+      <stop offset="0" stop-color="#8396c6"/>
+      <stop offset=".5" stop-color="#465269"/>
+      <stop offset="1" stop-color="#3c465a"/>
+    </linearGradient>
+    <linearGradient id="f3" gradientUnits="userSpaceOnUse" x1="106.3" y1="165.5" x2="90.8" y2="192.5">
+      <stop offset="0" stop-color="#7f91c0"/>
+      <stop offset=".5" stop-color="#3a4558"/>
+      <stop offset="1" stop-color="#323b4c"/>
+    </linearGradient>
+    <linearGradient id="f4" gradientUnits="userSpaceOnUse" x1="84.7" y1="128.0" x2="53.5" y2="128.0">
+      <stop offset="0" stop-color="#99acdc"/>
+      <stop offset=".5" stop-color="#7f8ca2"/>
+      <stop offset="1" stop-color="#6a7689"/>
+    </linearGradient>
+    <linearGradient id="f5" gradientUnits="userSpaceOnUse" x1="106.3" y1="90.5" x2="90.8" y2="63.5">
+      <stop offset="0" stop-color="#bacbf6"/>
+      <stop offset=".5" stop-color="#d6dde8"/>
+      <stop offset="1" stop-color="#b2b8c2"/>
+    </linearGradient>
+    <radialGradient id="hole" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#3a5bd0"/>
+      <stop offset=".55" stop-color="#16224a"/>
+      <stop offset="1" stop-color="#0a0d16"/>
+    </radialGradient>
+    <radialGradient id="glow" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#8fb0ff" stop-opacity=".7"/>
+      <stop offset=".4" stop-color="#5580ff" stop-opacity=".22"/>
+      <stop offset="1" stop-color="#5580ff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#tile)"/>
+  <rect x="13" y="13" width="230" height="230" rx="51" fill="none" stroke="url(#rim)" stroke-width="2"/>
+  <path d="M128 50L202.5 93L202.5 179L128 222L53.5 179L53.5 93z" fill="#04060a" fill-opacity=".45"/>
+  <path d="M128 42L202.5 85L171.3 103L128 78z" fill="url(#f0)"/>
+  <path d="M202.5 85L202.5 171L171.3 153L171.3 103z" fill="url(#f1)"/>
+  <path d="M202.5 171L128 214L128 178L171.3 153z" fill="url(#f2)"/>
+  <path d="M128 214L53.5 171L84.7 153L128 178z" fill="url(#f3)"/>
+  <path d="M53.5 171L53.5 85L84.7 103L84.7 153z" fill="url(#f4)"/>
+  <path d="M53.5 85L128 42L128 78L84.7 103z" fill="url(#f5)"/>
+  <path d="M128 42L202.5 85L202.5 171L128 214L53.5 171L53.5 85z" fill="none" stroke="#f2f6fc" stroke-opacity=".22" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M128 78L171.3 103L171.3 153L128 178L84.7 153L84.7 103z" fill="url(#hole)"/>
+  <path d="M128 78L171.3 103L171.3 153L128 178L84.7 153L84.7 103z" fill="none" stroke="#c9d7ff" stroke-opacity=".75" stroke-width="2" stroke-linejoin="round"/>
+  <circle cx="128" cy="128" r="70" fill="url(#glow)"/>
+  <path d="M128 32Q133.8 110.6 141 115Q144.2 122.2 214 128Q144.2 133.8 141 141Q133.8 145.4 128 224Q122.2 145.4 115 141Q111.8 133.8 42 128Q111.8 122.2 115 115Q122.2 110.6 128 32z" fill="url(#spark)"/>
+  <path d="M128 90Q130.7 120.7 134 122Q134.3 125.3 158 128Q134.3 130.7 134 134Q130.7 135.3 128 166Q125.3 135.3 122 134Q121.7 130.7 98 128Q121.7 125.3 122 122Q125.3 120.7 128 90z" fill="#eef3ff"/>
+  <circle cx="128" cy="128" r="8" fill="#ffffff"/>
+</svg>
