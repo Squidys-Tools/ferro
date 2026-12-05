@@ -52,14 +52,16 @@ VARIATIONS = {
     ],
     # new abstract concepts with no master yet
     "temper": [
-        ("pixel", "Plate"),
-        ("bloom", "Bloom"),
-        ("block", "Block"),
+        ("pixel", "Pixel"),
+        ("paper", "Paper cut"),
+        ("riso", "Riso"),
+        ("glass", "Stained glass"),
     ],
     "lattice": [
-        ("pixel", "Spheres"),
-        ("voxel", "Voxel"),
-        ("glow", "Glow"),
+        ("pixel", "Pixel"),
+        ("paper", "Paper cut"),
+        ("riso", "Riso"),
+        ("glass", "Stained glass"),
     ],
 }
 VARIATION_NAMES = {"temper": "Temper", "lattice": "Lattice"}
@@ -639,8 +641,8 @@ def render_variations() -> None:
     H = top + row_h * len(VARIATIONS) + 20
     base = Image.new("RGBA", (W, H), (17, 18, 22, 255))
     d = ImageDraw.Draw(base)
-    text(d, (left, 28), "Block-pixel shortlist, Temper and Lattice", 32, (238, 241, 247), "semibold")
-    text(d, (left, 70), "256 px masters (29 x 29 cells of 8 px), each at 48 px underneath. \"Current\" is the concept's vector master.", 15, (154, 162, 176))
+    text(d, (left, 28), "Pixel shortlist, Temper and Lattice", 32, (238, 241, 247), "semibold")
+    text(d, (left, 70), "256 px masters, each at 48 px underneath. Pixel ones are 29 x 29 cells of 8 px. \"Current\" is the concept's vector master.", 15, (154, 162, 176))
     y = top
     for concept, variants in VARIATIONS.items():
         text(d, (left, y), names[concept], 20, (143, 172, 255), "semibold")

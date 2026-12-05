@@ -56,17 +56,18 @@ Three sheared plates (pale steel, accent blue, dark steel), now arranged as an F
 
 **At 16 px.** Drawn pixel by pixel. Each plate is three rows and steps one pixel left on its lower edge, so the lean stays crisp instead of blurring.
 
-## Block-pixel shortlist, Temper and Lattice
+## Pixel shortlist, Temper and Lattice
 
-The owner's shortlist in the block-pixel style, plus two abstract concepts, Temper and Lattice, in three takes each. Earlier variations, vector and pixel, are in the history at `90cb2bf`, `a6a2a69`, `db0076d`, `cbb7a9b` (Block F and Iron Helm) and `bb57ac6` (flat, polished and line vector styles of Temper and Lattice).
+The owner's shortlist in the block-pixel style, plus two abstract concepts, Temper and Lattice, each in pixel art and three other styles. Earlier variations are in the history at `90cb2bf`, `a6a2a69`, `db0076d`, `cbb7a9b` (Block F and Iron Helm), `bb57ac6` (flat, polished and line styles) and `e36efae` (Bloom, Block, Voxel and Glow pixel takes).
 
-How they're built:
+How the pixel ones are built:
 - Every icon is a 29 × 29 grid of 8 px cells that fills the 232 px tile. It is clipped to the tile's rounded corners and drawn with `shape-rendering="crispEdges"`, so cells stay sharp at 256 and 512 px.
 - Only flat colour per cell: no gradients, filters or images.
 - Textures are original, seeded noise in block-game colours, not copied from any game.
-- These are the 256 px masters with PNGs at 48, 256 and 512 px. The pixel 16/24/32 versions and the `.ico` come once a design is picked.
 
-![Block-pixel shortlist, Temper and Lattice](variations/overview.png)
+All variations are 256 px masters with PNGs at 48, 256 and 512 px, with no filters or embedded images. The hand-tuned 16/24/32 versions and the `.ico` come once a design is picked.
+
+![Shortlist, Temper and Lattice](variations/overview.png)
 
 **Shortlist**
 - **Spark Core: Pixel Forged.** The nut as an item sprite on 2:1 pixel edges, in a nine-tone steel ramp (`#232A38` to `#EEF2F8`). Its bevels are heated blue (`#A9C0FF` mixed in) toward a glowing `#3155C8` bore. A four-point spark in a blue ramp (`#1C2F78` to `#FFFFFF`) sits in a dithered blue halo. Both have a `#07090E` outline.
@@ -75,17 +76,19 @@ How they're built:
 
 **Temper** (`variations/temper/`)
 
-When steel is heated, a thin oxide layer colours it straw, then bronze, purple and finally blue: Ferro's accent is the colour of tempered steel. The temper colours, hottest first: pale blue `#C9D7FF`, Ferro blue `#5580FF`, dark blue `#2F4CC0`, purple `#5A3AA6`, brown-purple `#7C4566`, bronze `#A5683A`, straw `#C99B4C` and pale straw `#DCC58A`. They sit on brushed steel (`#525E73` to `#EEF2F8`), and the grain shows through them.
-- **Plate** (`pixel.svg`). A wavy heat line runs corner to corner across the plate, with bands of temper colour stepping out from it.
-- **Bloom.** A heat spot in the middle of the plate, with a white-hot centre. Its rings are half square, half round, with ragged edges.
-- **Block.** A steel cube heated from below, standing in a dithered blue forge glow. The temper bands climb its two side faces from a blue base to straw, and the top face stays bare, lit steel.
+When steel is heated, a thin oxide layer colours it straw, then bronze, purple and finally blue: Ferro's accent is the colour of tempered steel. The temper colours, hottest first: pale blue `#C9D7FF`, Ferro blue `#5580FF`, dark blue `#2F4CC0`, purple `#5B3BA8`, brown-purple `#7F4568`, bronze `#A96A3C`, straw `#CFA257` and pale straw `#E3CF98`.
+- **Pixel.** A wavy heat line runs corner to corner across a brushed-steel plate, with ragged bands of temper colour stepping out from it.
+- **Paper cut.** A heat spot as nine stacked layers of cut paper, from pale straw out at the edge to a white centre. Each layer is a slightly wobbly round shape and casts a soft three-step shadow on the one below. The steel plate behind is `#C3CBD8` to `#8994A8`.
+- **Riso.** A risograph print on cream paper (`#F3EEE2`) in three halftone inks: yellow `#FFD84A`, fluorescent pink `#F0609E` and blue `#3A5CE0`. Each ink has its own screen angle and is slightly out of register. Where the inks overprint (multiply), they mix into the temper colours: pink over yellow makes bronze, and blue over pink makes purple. The centre is bare paper, white-hot.
+- **Stained glass.** A rose window: nine rings of glass in the temper colours, cut into more pieces toward the edge. Each piece is a slightly different shade, held in `#0C0F16` lead lines, with light falling from the top left.
 
 **Lattice** (`variations/lattice/`)
 
-Iron's crystal is body-centred cubic: a cube of atoms with one more atom at its centre. The corner atoms are steel; the centre atom is Ferro blue, joined to the corners by blue bonds.
-- **Spheres** (`pixel.svg`). The cube turned slightly toward the viewer. Shaded steel spheres, smaller and darker toward the back, surround a glowing blue sphere (`#3155C8` to `#EEF3FF`) in a dithered blue glow.
-- **Voxel.** The front face square-on and the back face up and to the right, so the centre sits clear of every corner. Each atom is a small isometric block: steel at the corners, a larger blue block at the centre.
-- **Glow.** The same view as a neon wireframe on a near-black tile. The edges are lit blue (`#6F93FF`, dimmer `#2F4CC0` at the back) with a dithered spill. The atoms are bright pixel nodes, and the centre atom is a white-hot pixel diamond.
+Iron's crystal is body-centred cubic: a cube of atoms with one more atom at its centre. The corner atoms are steel; the centre atom is Ferro blue, joined to the corners by blue bonds. Except for the pixel version, the cube is drawn with its front face square-on and its back face up and to the right, so the centre atom sits clear of every corner.
+- **Pixel.** The cube turned slightly toward the viewer: shaded steel spheres around a glowing blue sphere in a dithered blue glow.
+- **Paper cut.** Layers of paper strips and discs, each with a soft shadow: two navy glow discs, the back frame, blue bond strips, the blue centre atom, then the pale front frame and its atoms on top.
+- **Riso.** Two inks on cream paper. Dark slate `#2D3443` draws the edges and halftone-shaded atoms. Blue `#3A5CE0` draws the bonds, a halftone glow and the centre atom, slightly out of register.
+- **Stained glass.** The cube as glass panes (a lit top, a shaded side, and four blue front panes split by the bonds), set in a navy sunburst. The atoms are domed jewels: steel `#FFFFFF` to `#3E4859`, and blue `#EEF3FF` to `#1C2F78` at the centre.
 
 ## Files
 

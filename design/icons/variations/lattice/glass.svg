@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Ferro - Lattice Glass</title>
+  <defs>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4a5675"/>
+      <stop offset=".45" stop-color="#252d3f"/>
+      <stop offset="1" stop-color="#141821"/>
+    </linearGradient>
+    <clipPath id="clip"><rect x="12" y="12" width="232" height="232" rx="52"/></clipPath>
+    <radialGradient id="steelj" cx=".35" cy=".3" r=".8">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset=".35" stop-color="#b4bfd0"/>
+      <stop offset="1" stop-color="#3e4859"/>
+    </radialGradient>
+    <radialGradient id="bluej" cx=".35" cy=".3" r=".8">
+      <stop offset="0" stop-color="#eef3ff"/>
+      <stop offset=".35" stop-color="#6f93ff"/>
+      <stop offset="1" stop-color="#1c2f78"/>
+    </radialGradient>
+    <radialGradient id="light" cx=".25" cy=".2" r=".9">
+      <stop offset="0" stop-color="#ffffff" stop-opacity=".22"/>
+      <stop offset=".6" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <g clip-path="url(#clip)">
+    <rect x="12" y="12" width="232" height="232" rx="52" fill="#0c0f16"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L183.5 177L189.4 169.3L194.2 161L198 152L200.5 142.7Z" fill="#374c94"/>
+    <path d="M200.5 142.7L198 152L194.2 161L189.4 169.3L183.5 177L292.9 273.7L310.5 250.9L325 226L336.1 199.5L343.6 171.7Z" fill="#252f4f"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L151.5 198.2L160.5 194.5L168.9 189.7L176.6 183.8L183.5 177Z" fill="#4961ae"/>
+    <path d="M183.5 177L176.6 183.8L168.9 189.7L160.5 194.5L151.5 198.2L198 336.6L224.6 325.7L249.6 311.4L272.5 293.9L292.9 273.7Z" fill="#2a3867"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L113.3 200.5L122.9 201.8L132.6 201.9L142.2 200.6L151.5 198.2Z" fill="#374d95"/>
+    <path d="M151.5 198.2L142.2 200.6L132.6 201.9L122.9 201.8L113.3 200.5L84.3 343.6L112.8 347.5L141.6 347.6L170.1 343.9L198 336.6Z" fill="#262f50"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L79 183.5L86.7 189.4L95 194.2L104 198L113.3 200.5Z" fill="#3d57a9"/>
+    <path d="M113.3 200.5L104 198L95 194.2L86.7 189.4L79 183.5L-17.7 292.9L5.1 310.5L30 325L56.5 336.1L84.3 343.6Z" fill="#2b3867"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L57.8 151.5L61.5 160.5L66.3 168.9L72.2 176.6L79 183.5Z" fill="#394e96"/>
+    <path d="M79 183.5L72.2 176.6L66.3 168.9L61.5 160.5L57.8 151.5L-80.6 198L-69.7 224.6L-55.4 249.6L-37.9 272.5L-17.7 292.9Z" fill="#293353"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L55.5 113.3L54.2 122.9L54.1 132.6L55.4 142.2L57.8 151.5Z" fill="#3b55a9"/>
+    <path d="M57.8 151.5L55.4 142.2L54.1 132.6L54.2 122.9L55.5 113.3L-87.6 84.3L-91.5 112.8L-91.6 141.6L-87.9 170.1L-80.6 198Z" fill="#273565"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L72.5 79L66.6 86.7L61.8 95L58 104L55.5 113.3Z" fill="#314691"/>
+    <path d="M55.5 113.3L58 104L61.8 95L66.6 86.7L72.5 79L-36.9 -17.7L-54.5 5.1L-69 30L-80.1 56.5L-87.6 84.3Z" fill="#2a3353"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L104.5 57.8L95.5 61.5L87.1 66.3L79.4 72.2L72.5 79Z" fill="#455dad"/>
+    <path d="M72.5 79L79.4 72.2L87.1 66.3L95.5 61.5L104.5 57.8L58 -80.6L31.4 -69.7L6.4 -55.4L-16.5 -37.9L-36.9 -17.7Z" fill="#233162"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L142.7 55.5L133.1 54.2L123.4 54.1L113.8 55.4L104.5 57.8Z" fill="#3f5499"/>
+    <path d="M104.5 57.8L113.8 55.4L123.4 54.1L133.1 54.2L142.7 55.5L171.7 -87.6L143.2 -91.5L114.4 -91.6L85.9 -87.9L58 -80.6Z" fill="#2d3655"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L177 72.5L169.3 66.6L161 61.8L152 58L142.7 55.5Z" fill="#445dad"/>
+    <path d="M142.7 55.5L152 58L161 61.8L169.3 66.6L177 72.5L273.7 -36.9L250.9 -54.5L226 -69L199.5 -80.1L171.7 -87.6Z" fill="#2d3a69"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L198.2 104.5L194.5 95.5L189.7 87.1L183.8 79.4L177 72.5Z" fill="#324791"/>
+    <path d="M177 72.5L183.8 79.4L189.7 87.1L194.5 95.5L198.2 104.5L336.6 58L325.7 31.4L311.4 6.4L293.9 -16.5L273.7 -36.9Z" fill="#1b2547"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L200.5 142.7L201.8 133.1L201.9 123.4L200.6 113.8L198.2 104.5Z" fill="#425bac"/>
+    <path d="M198.2 104.5L200.6 113.8L201.9 123.4L201.8 133.1L200.5 142.7L343.6 171.7L347.5 143.2L347.6 114.4L343.9 85.9L336.6 58Z" fill="#233162"/>
+    <path d="M128 128L343.6 171.7M128 128L292.9 273.7M128 128L198 336.6M128 128L84.3 343.6M128 128L-17.7 292.9M128 128L-80.6 198M128 128L-87.6 84.3M128 128L-36.9 -17.7M128 128L58 -80.6M128 128L171.7 -87.6M128 128L273.7 -36.9M128 128L336.6 58M54 128a74 74 0 1 0 148 0a74 74 0 1 0 -148 0Z" fill="none" stroke="#0c0f16" stroke-width="4.5"/>
+    <path d="M56.8 91.2L156.8 91.2L199.2 64.8L99.2 64.8Z" fill="#c9d2e0" stroke="#0c0f16" stroke-width="4.5" stroke-linejoin="round"/>
+    <path d="M156.8 91.2L199.2 64.8L199.2 164.8L156.8 191.2Z" fill="#56627a" stroke="#0c0f16" stroke-width="4.5" stroke-linejoin="round"/>
+    <path d="M128 128L56.8 91.2L156.8 91.2Z" fill="#a9bcef" stroke="#0c0f16" stroke-width="4.5" stroke-linejoin="round"/>
+    <path d="M128 128L156.8 91.2L156.8 191.2Z" fill="#7f97dc" stroke="#0c0f16" stroke-width="4.5" stroke-linejoin="round"/>
+    <path d="M128 128L156.8 191.2L56.8 191.2Z" fill="#6a83cc" stroke="#0c0f16" stroke-width="4.5" stroke-linejoin="round"/>
+    <path d="M128 128L56.8 191.2L56.8 91.2Z" fill="#8ea5e4" stroke="#0c0f16" stroke-width="4.5" stroke-linejoin="round"/>
+    <circle cx="99.2" cy="64.8" r="13" fill="url(#steelj)" stroke="#0c0f16" stroke-width="4"/>
+    <circle cx="199.2" cy="64.8" r="13" fill="url(#steelj)" stroke="#0c0f16" stroke-width="4"/>
+    <circle cx="199.2" cy="164.8" r="13" fill="url(#steelj)" stroke="#0c0f16" stroke-width="4"/>
+    <circle cx="56.8" cy="91.2" r="17" fill="url(#steelj)" stroke="#0c0f16" stroke-width="4"/>
+    <circle cx="56.8" cy="191.2" r="17" fill="url(#steelj)" stroke="#0c0f16" stroke-width="4"/>
+    <circle cx="156.8" cy="91.2" r="17" fill="url(#steelj)" stroke="#0c0f16" stroke-width="4"/>
+    <circle cx="156.8" cy="191.2" r="17" fill="url(#steelj)" stroke="#0c0f16" stroke-width="4"/>
+    <circle cx="128" cy="128" r="26" fill="url(#bluej)" stroke="#0c0f16" stroke-width="4.5"/>
+    <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#light)"/>
+  </g>
+  <rect x="13" y="13" width="230" height="230" rx="51" fill="none" stroke="url(#rim)" stroke-width="2"/>
+</svg>
