@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Ferro - Lattice Flat</title>
+  <defs>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4a5675"/>
+      <stop offset=".45" stop-color="#252d3f"/>
+      <stop offset="1" stop-color="#141821"/>
+    </linearGradient>
+    <clipPath id="clip"><rect x="12" y="12" width="232" height="232" rx="52"/></clipPath>
+
+  </defs>
+  <g clip-path="url(#clip)">
+    <rect x="12" y="12" width="232" height="232" rx="52" fill="#141925"/>
+    <circle cx="128" cy="128" r="58" fill="#1d2a52"/>
+    <path d="M128 128L99.2 164.8" stroke="#3155c8" stroke-width="4" stroke-linecap="round"/>
+    <path d="M128 128L99.2 64.8" stroke="#3155c8" stroke-width="4" stroke-linecap="round"/>
+    <path d="M128 128L199.2 164.8" stroke="#3155c8" stroke-width="4" stroke-linecap="round"/>
+    <path d="M128 128L199.2 64.8" stroke="#3155c8" stroke-width="4" stroke-linecap="round"/>
+    <path d="M99.2 164.8L99.2 64.8" stroke="#3e4859" stroke-width="6" stroke-linecap="round"/>
+    <path d="M99.2 164.8L199.2 164.8" stroke="#3e4859" stroke-width="6" stroke-linecap="round"/>
+    <path d="M99.2 64.8L199.2 64.8" stroke="#3e4859" stroke-width="6" stroke-linecap="round"/>
+    <path d="M199.2 164.8L199.2 64.8" stroke="#3e4859" stroke-width="6" stroke-linecap="round"/>
+    <circle cx="99.2" cy="164.8" r="14" fill="#525e73"/>
+    <circle cx="95" cy="160.6" r="5.9" fill="#6f7d92"/>
+    <circle cx="99.2" cy="64.8" r="14" fill="#525e73"/>
+    <circle cx="95" cy="60.6" r="5.9" fill="#6f7d92"/>
+    <circle cx="199.2" cy="164.8" r="14" fill="#525e73"/>
+    <circle cx="195" cy="160.6" r="5.9" fill="#6f7d92"/>
+    <circle cx="199.2" cy="64.8" r="14" fill="#525e73"/>
+    <circle cx="195" cy="60.6" r="5.9" fill="#6f7d92"/>
+    <path d="M128 128L56.8 191.2" stroke="#3155c8" stroke-width="4" stroke-linecap="round"/>
+    <path d="M128 128L56.8 91.2" stroke="#3155c8" stroke-width="4" stroke-linecap="round"/>
+    <path d="M128 128L156.8 191.2" stroke="#3155c8" stroke-width="4" stroke-linecap="round"/>
+    <path d="M128 128L156.8 91.2" stroke="#3155c8" stroke-width="4" stroke-linecap="round"/>
+    <path d="M56.8 191.2L99.2 164.8" stroke="#3e4859" stroke-width="6" stroke-linecap="round"/>
+    <path d="M56.8 91.2L99.2 64.8" stroke="#3e4859" stroke-width="6" stroke-linecap="round"/>
+    <path d="M156.8 191.2L199.2 164.8" stroke="#3e4859" stroke-width="6" stroke-linecap="round"/>
+    <path d="M156.8 91.2L199.2 64.8" stroke="#3e4859" stroke-width="6" stroke-linecap="round"/>
+    <circle cx="128" cy="128" r="22" fill="#5580ff"/>
+    <circle cx="120" cy="120" r="8" fill="#c9d7ff"/>
+    <path d="M56.8 191.2L56.8 91.2" stroke="#6f7d92" stroke-width="6" stroke-linecap="round"/>
+    <path d="M56.8 191.2L156.8 191.2" stroke="#6f7d92" stroke-width="6" stroke-linecap="round"/>
+    <path d="M56.8 91.2L156.8 91.2" stroke="#6f7d92" stroke-width="6" stroke-linecap="round"/>
+    <path d="M156.8 191.2L156.8 91.2" stroke="#6f7d92" stroke-width="6" stroke-linecap="round"/>
+    <circle cx="56.8" cy="191.2" r="20" fill="#b4bfd0"/>
+    <circle cx="50.8" cy="185.2" r="8.4" fill="#e2e8f1"/>
+    <circle cx="56.8" cy="91.2" r="20" fill="#b4bfd0"/>
+    <circle cx="50.8" cy="85.2" r="8.4" fill="#e2e8f1"/>
+    <circle cx="156.8" cy="191.2" r="20" fill="#b4bfd0"/>
+    <circle cx="150.8" cy="185.2" r="8.4" fill="#e2e8f1"/>
+    <circle cx="156.8" cy="91.2" r="20" fill="#b4bfd0"/>
+    <circle cx="150.8" cy="85.2" r="8.4" fill="#e2e8f1"/>
+  </g>
+  <rect x="13" y="13" width="230" height="230" rx="51" fill="none" stroke="url(#rim)" stroke-width="2"/>
+</svg>

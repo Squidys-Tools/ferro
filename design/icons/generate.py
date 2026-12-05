@@ -41,7 +41,7 @@ CONCEPT_SETS = [
 ]
 CONCEPTS = [(slug, name) for slug, name, _ in CONCEPT_SETS]
 
-# Block-pixel variations of the two front-runners: variations/<concept>/<slug>.svg (256 master only).
+# Variations: variations/<concept>/<slug>.svg (256 master only).
 VARIATIONS = {
     "spark-core": [
         ("pixel-forged", "Pixel Forged"),
@@ -50,12 +50,21 @@ VARIATIONS = {
     "into-the-sun": [
         ("pixel-dawn", "Pixel Dawn"),
     ],
-    # new abstract concepts with no vector master yet
-    "abstract": [
-        ("temper", "Temper"),
-        ("lattice", "Lattice"),
+    # new abstract concepts with no master yet, each in four styles
+    "temper": [
+        ("pixel", "Pixel"),
+        ("flat", "Flat"),
+        ("polished", "Polished"),
+        ("line", "Line"),
+    ],
+    "lattice": [
+        ("pixel", "Pixel"),
+        ("flat", "Flat"),
+        ("polished", "Polished"),
+        ("line", "Line"),
     ],
 }
+VARIATION_NAMES = {"temper": "Temper", "lattice": "Lattice"}
 VARIATION_SIZES = (48, 256, 512)
 
 FONT_REGULAR = r"C:\Windows\Fonts\segoeui.ttf"
@@ -624,19 +633,20 @@ def overview() -> None:
 
 def render_variations() -> None:
     """PNGs for each variation plus variations/overview.png: the current master beside its variations."""
-    names = dict(CONCEPTS)
+    masters = dict(CONCEPTS)
+    names = masters | VARIATION_NAMES
     cell, gap, left, top, row_h = 256, 28, 48, 120, 400
-    cols = max(len(v) + (k in names) for k, v in VARIATIONS.items())
+    cols = max(len(v) + (k in masters) for k, v in VARIATIONS.items())
     W = left * 2 + cols * cell + (cols - 1) * gap
     H = top + row_h * len(VARIATIONS) + 20
     base = Image.new("RGBA", (W, H), (17, 18, 22, 255))
     d = ImageDraw.Draw(base)
-    text(d, (left, 28), "Block-pixel shortlist and abstract directions", 32, (238, 241, 247), "semibold")
-    text(d, (left, 70), "256 px masters (29 x 29 cells of 8 px), each at 48 px underneath. \"Current\" is the vector master.", 15, (154, 162, 176))
+    text(d, (left, 28), "Block-pixel shortlist, Temper and Lattice", 32, (238, 241, 247), "semibold")
+    text(d, (left, 70), "256 px masters, each at 48 px underneath. Pixel ones are 29 x 29 cells of 8 px. \"Current\" is the concept's vector master.", 15, (154, 162, 176))
     y = top
     for concept, variants in VARIATIONS.items():
-        text(d, (left, y), names.get(concept, "Abstract"), 20, (143, 172, 255), "semibold")
-        entries = [(ROOT / concept / "icon.svg", "Current")] if concept in names else []
+        text(d, (left, y), names[concept], 20, (143, 172, 255), "semibold")
+        entries = [(ROOT / concept / "icon.svg", "Current")] if concept in masters else []
         for slug, label in variants:
             src = ROOT / "variations" / concept / f"{slug}.svg"
             out_dir = ROOT / "variations" / concept / "png"

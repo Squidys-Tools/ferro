@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Ferro - Lattice Polished</title>
+  <defs>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4a5675"/>
+      <stop offset=".45" stop-color="#252d3f"/>
+      <stop offset="1" stop-color="#141821"/>
+    </linearGradient>
+    <clipPath id="clip"><rect x="12" y="12" width="232" height="232" rx="52"/></clipPath>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1c2332"/>
+      <stop offset="1" stop-color="#0c0f15"/>
+    </linearGradient>
+    <radialGradient id="glow" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#6d93ff" stop-opacity=".6"/>
+      <stop offset=".45" stop-color="#5580ff" stop-opacity=".18"/>
+      <stop offset="1" stop-color="#5580ff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="steel" cx=".36" cy=".32" r=".75">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset=".18" stop-color="#d6dde8"/>
+      <stop offset=".6" stop-color="#6f7d92"/>
+      <stop offset="1" stop-color="#232a38"/>
+    </radialGradient>
+    <radialGradient id="core" cx=".36" cy=".32" r=".75">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset=".2" stop-color="#c9d7ff"/>
+      <stop offset=".6" stop-color="#5580ff"/>
+      <stop offset="1" stop-color="#1c2f78"/>
+    </radialGradient>
+  </defs>
+  <g clip-path="url(#clip)">
+    <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#tile)"/>
+    <circle cx="128" cy="128" r="96" fill="url(#glow)"/>
+    <path d="M128 128L99.2 164.8" stroke="#5580ff" stroke-opacity=".35" stroke-width="6" stroke-linecap="round"/>
+    <path d="M128 128L99.2 164.8" stroke="#9ab4ff" stroke-opacity=".7" stroke-width="1.6" stroke-linecap="round"/>
+    <path d="M128 128L99.2 64.8" stroke="#5580ff" stroke-opacity=".35" stroke-width="6" stroke-linecap="round"/>
+    <path d="M128 128L99.2 64.8" stroke="#9ab4ff" stroke-opacity=".7" stroke-width="1.6" stroke-linecap="round"/>
+    <path d="M128 128L199.2 164.8" stroke="#5580ff" stroke-opacity=".35" stroke-width="6" stroke-linecap="round"/>
+    <path d="M128 128L199.2 164.8" stroke="#9ab4ff" stroke-opacity=".7" stroke-width="1.6" stroke-linecap="round"/>
+    <path d="M128 128L199.2 64.8" stroke="#5580ff" stroke-opacity=".35" stroke-width="6" stroke-linecap="round"/>
+    <path d="M128 128L199.2 64.8" stroke="#9ab4ff" stroke-opacity=".7" stroke-width="1.6" stroke-linecap="round"/>
+    <path d="M99.2 164.8L99.2 64.8" stroke="#1d2330" stroke-width="7" stroke-linecap="round"/>
+    <path d="M99.2 164.8L99.2 64.8" stroke="#3e4859" stroke-width="2.5" stroke-linecap="round"/>
+    <path d="M99.2 164.8L199.2 164.8" stroke="#1d2330" stroke-width="7" stroke-linecap="round"/>
+    <path d="M99.2 164.8L199.2 164.8" stroke="#3e4859" stroke-width="2.5" stroke-linecap="round"/>
+    <path d="M99.2 64.8L199.2 64.8" stroke="#1d2330" stroke-width="7" stroke-linecap="round"/>
+    <path d="M99.2 64.8L199.2 64.8" stroke="#3e4859" stroke-width="2.5" stroke-linecap="round"/>
+    <path d="M199.2 164.8L199.2 64.8" stroke="#1d2330" stroke-width="7" stroke-linecap="round"/>
+    <path d="M199.2 164.8L199.2 64.8" stroke="#3e4859" stroke-width="2.5" stroke-linecap="round"/>
+    <circle cx="101.2" cy="167.8" r="13" fill="#04060a" fill-opacity=".45"/>
+    <circle cx="99.2" cy="164.8" r="13" fill="url(#steel)"/>
+    <circle cx="99.2" cy="164.8" r="13" fill="#0c0f15" fill-opacity="0.55"/>
+    <circle cx="101.2" cy="67.8" r="13" fill="#04060a" fill-opacity=".45"/>
+    <circle cx="99.2" cy="64.8" r="13" fill="url(#steel)"/>
+    <circle cx="99.2" cy="64.8" r="13" fill="#0c0f15" fill-opacity="0.55"/>
+    <circle cx="201.2" cy="167.8" r="13" fill="#04060a" fill-opacity=".45"/>
+    <circle cx="199.2" cy="164.8" r="13" fill="url(#steel)"/>
+    <circle cx="199.2" cy="164.8" r="13" fill="#0c0f15" fill-opacity="0.55"/>
+    <circle cx="201.2" cy="67.8" r="13" fill="#04060a" fill-opacity=".45"/>
+    <circle cx="199.2" cy="64.8" r="13" fill="url(#steel)"/>
+    <circle cx="199.2" cy="64.8" r="13" fill="#0c0f15" fill-opacity="0.55"/>
+    <path d="M128 128L56.8 191.2" stroke="#5580ff" stroke-opacity=".35" stroke-width="6" stroke-linecap="round"/>
+    <path d="M128 128L56.8 191.2" stroke="#9ab4ff" stroke-opacity=".7" stroke-width="1.6" stroke-linecap="round"/>
+    <path d="M128 128L56.8 91.2" stroke="#5580ff" stroke-opacity=".35" stroke-width="6" stroke-linecap="round"/>
+    <path d="M128 128L56.8 91.2" stroke="#9ab4ff" stroke-opacity=".7" stroke-width="1.6" stroke-linecap="round"/>
+    <path d="M128 128L156.8 191.2" stroke="#5580ff" stroke-opacity=".35" stroke-width="6" stroke-linecap="round"/>
+    <path d="M128 128L156.8 191.2" stroke="#9ab4ff" stroke-opacity=".7" stroke-width="1.6" stroke-linecap="round"/>
+    <path d="M128 128L156.8 91.2" stroke="#5580ff" stroke-opacity=".35" stroke-width="6" stroke-linecap="round"/>
+    <path d="M128 128L156.8 91.2" stroke="#9ab4ff" stroke-opacity=".7" stroke-width="1.6" stroke-linecap="round"/>
+    <path d="M56.8 191.2L99.2 164.8" stroke="#1d2330" stroke-width="7" stroke-linecap="round"/>
+    <path d="M56.8 191.2L99.2 164.8" stroke="#3e4859" stroke-width="2.5" stroke-linecap="round"/>
+    <path d="M56.8 91.2L99.2 64.8" stroke="#1d2330" stroke-width="7" stroke-linecap="round"/>
+    <path d="M56.8 91.2L99.2 64.8" stroke="#3e4859" stroke-width="2.5" stroke-linecap="round"/>
+    <path d="M156.8 191.2L199.2 164.8" stroke="#1d2330" stroke-width="7" stroke-linecap="round"/>
+    <path d="M156.8 191.2L199.2 164.8" stroke="#3e4859" stroke-width="2.5" stroke-linecap="round"/>
+    <path d="M156.8 91.2L199.2 64.8" stroke="#1d2330" stroke-width="7" stroke-linecap="round"/>
+    <path d="M156.8 91.2L199.2 64.8" stroke="#3e4859" stroke-width="2.5" stroke-linecap="round"/>
+    <circle cx="128" cy="128" r="40" fill="url(#glow)"/>
+    <circle cx="128" cy="128" r="22" fill="url(#core)"/>
+    <path d="M56.8 191.2L56.8 91.2" stroke="#2f3848" stroke-width="7" stroke-linecap="round"/>
+    <path d="M56.8 191.2L56.8 91.2" stroke="#8f9bb0" stroke-width="2.5" stroke-linecap="round"/>
+    <path d="M56.8 191.2L156.8 191.2" stroke="#2f3848" stroke-width="7" stroke-linecap="round"/>
+    <path d="M56.8 191.2L156.8 191.2" stroke="#8f9bb0" stroke-width="2.5" stroke-linecap="round"/>
+    <path d="M56.8 91.2L156.8 91.2" stroke="#2f3848" stroke-width="7" stroke-linecap="round"/>
+    <path d="M56.8 91.2L156.8 91.2" stroke="#8f9bb0" stroke-width="2.5" stroke-linecap="round"/>
+    <path d="M156.8 191.2L156.8 91.2" stroke="#2f3848" stroke-width="7" stroke-linecap="round"/>
+    <path d="M156.8 191.2L156.8 91.2" stroke="#8f9bb0" stroke-width="2.5" stroke-linecap="round"/>
+    <circle cx="58.8" cy="194.2" r="20" fill="#04060a" fill-opacity=".45"/>
+    <circle cx="56.8" cy="191.2" r="20" fill="url(#steel)"/>
+    <circle cx="58.8" cy="94.2" r="20" fill="#04060a" fill-opacity=".45"/>
+    <circle cx="56.8" cy="91.2" r="20" fill="url(#steel)"/>
+    <circle cx="158.8" cy="194.2" r="20" fill="#04060a" fill-opacity=".45"/>
+    <circle cx="156.8" cy="191.2" r="20" fill="url(#steel)"/>
+    <circle cx="158.8" cy="94.2" r="20" fill="#04060a" fill-opacity=".45"/>
+    <circle cx="156.8" cy="91.2" r="20" fill="url(#steel)"/>
+  </g>
+  <rect x="13" y="13" width="230" height="230" rx="51" fill="none" stroke="url(#rim)" stroke-width="2"/>
+</svg>

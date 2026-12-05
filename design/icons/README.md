@@ -56,26 +56,40 @@ Three sheared plates (pale steel, accent blue, dark steel), now arranged as an F
 
 **At 16 px.** Drawn pixel by pixel. Each plate is three rows and steps one pixel left on its lower edge, so the lean stays crisp instead of blurring.
 
-## Block-pixel shortlist and abstract directions
+## Block-pixel shortlist, Temper and Lattice
 
-The owner's shortlist in the block-pixel style, plus two abstract directions in the same style. Earlier variations, vector and pixel, are in the history at `90cb2bf`, `a6a2a69`, `db0076d` and `cbb7a9b` (Block F and Iron Helm).
+The owner's shortlist in the block-pixel style, plus two abstract concepts, Temper and Lattice, each in four styles. Earlier variations, vector and pixel, are in the history at `90cb2bf`, `a6a2a69`, `db0076d` and `cbb7a9b` (Block F and Iron Helm).
 
-How they're built:
+How the pixel ones are built:
 - Every icon is a 29 × 29 grid of 8 px cells that fills the 232 px tile. It is clipped to the tile's rounded corners and drawn with `shape-rendering="crispEdges"`, so cells stay sharp at 256 and 512 px.
 - Only flat colour per cell: no gradients, filters or images.
 - Textures are original, seeded noise in block-game colours, not copied from any game.
-- These are the 256 px masters with PNGs at 48, 256 and 512 px. The pixel 16/24/32 versions and the `.ico` come once a design is picked.
 
-![Block-pixel shortlist and abstract directions](variations/overview.png)
+All variations are 256 px masters with PNGs at 48, 256 and 512 px. The hand-tuned 16/24/32 versions and the `.ico` come once a design is picked.
+
+![Block-pixel shortlist, Temper and Lattice](variations/overview.png)
 
 **Shortlist**
 - **Spark Core: Pixel Forged.** The nut as an item sprite on 2:1 pixel edges, in a nine-tone steel ramp (`#232A38` to `#EEF2F8`). Its bevels are heated blue (`#A9C0FF` mixed in) toward a glowing `#3155C8` bore. A four-point spark in a blue ramp (`#1C2F78` to `#FFFFFF`) sits in a dithered blue halo. Both have a `#07090E` outline.
 - **Spark Core: Spark Ore.** The whole tile is a bevelled stone block face. The spark breaks out of the middle along dark cracks, with blue ore glints (`#9AB4FF` / `#5580FF` / `#233F9E`) set in the stone around it. It's the only light tile.
 - **Into the Sun: Pixel Dawn.** The banded sky is dithered one row at a time, with a square sun and square rings of glow rising behind far hills. In front is a hillside of grass (`#6FAE3E`), dirt (`#8A5A3A`) and stone (`#7D7E86`), and the grass tops nearest the sun catch the light. The lens flare is square, in Ferro blue.
 
-**Abstract** (in `variations/abstract/`)
-- **Temper.** When steel is heated, a thin oxide layer colours it straw, then bronze, purple and finally blue: Ferro's accent is the colour of tempered steel. A heat line runs corner to corner across a brushed-steel plate (`#525E73` to `#EEF2F8`). Bands of temper colour step out from it: pale blue `#C9D7FF`, Ferro blue `#5580FF`, dark blue `#2F4CC0`, purple `#5A3AA6`, brown-purple `#7C4566`, bronze `#A5683A`, straw `#C99B4C` and pale straw `#DCC58A`. Each band has ragged, grainy edges.
-- **Lattice.** Iron's crystal is body-centred cubic: a cube of atoms with one more atom at its centre. The cube is turned slightly toward the viewer. Its eight corner atoms are shaded steel spheres, smaller and darker toward the back, on thin steel edges. The centre atom is a glowing Ferro-blue sphere (`#3155C8` to `#EEF3FF`), joined to the corners by faint blue bonds and set in a dithered blue glow.
+**Temper** (`variations/temper/`)
+
+When steel is heated, a thin oxide layer colours it straw, then bronze, purple and finally blue: Ferro's accent is the colour of tempered steel. A wavy heat line runs corner to corner across a steel plate. Bands of temper colour step out from it: pale blue `#C9D7FF`, Ferro blue `#5580FF`, dark blue `#2F4CC0`, purple `#5B3BA8`, brown-purple `#7F4568`, bronze `#A96A3C`, straw `#CFA257` and pale straw `#E3CF98`.
+- **Pixel.** Brushed steel in the 29 × 29 grid. The bands have ragged, grainy edges, and the grain shows through the oxide.
+- **Flat.** Eight solid bands on a two-tone plate (`#B4BDCC` upper half, `#A3ADBF` lower). No gradients.
+- **Polished.** The colours run as a continuous ramp out from a white-hot centre line, across a brushed plate (`#E6EBF3` to `#6C788D`) with hairline grain, a diagonal sheen and an inner highlight.
+- **Line.** Isotherms on the dark tile: four pairs of contour lines in pale straw, bronze, purple and Ferro blue around a glowing `#EEF3FF` heat line.
+
+**Lattice** (`variations/lattice/`)
+
+Iron's crystal is body-centred cubic: a cube of atoms with one more atom at its centre. The corner atoms are steel; the centre atom is Ferro blue, joined to the corners by blue bonds. The pixel version turns the cube slightly; the vector styles use the textbook oblique view (front face square-on, back face up and to the right), so the centre atom sits clear of every corner.
+- **Pixel.** Shaded steel spheres, smaller and darker toward the back, around a glowing blue sphere (`#3155C8` to `#EEF3FF`) in a dithered blue glow.
+- **Flat.** Solid circles with one offset highlight each, front atoms `#B4BFD0` and back `#525E73`, on a `#1D2A52` disc. No gradients.
+- **Polished.** Radial-gradient steel balls (`#FFFFFF` to `#232A38`) with drop shadows, on two-tone rods. The blue core (`#FFFFFF` to `#1C2F78`) sits in a soft radial glow.
+- **Line.** A wireframe: front edges `#B4BFD0`, back edges dashed `#525E73`. Atoms are rings, and the core is a `#9AB4FF` ring around a white dot.
+
 ## Files
 
 ```text
