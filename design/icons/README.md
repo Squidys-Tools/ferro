@@ -47,7 +47,7 @@ Three sheared plates (pale steel, accent blue, dark steel), now arranged as an F
 
 ## Shortlist
 
-The owner's shortlist: two pixel-art takes on Spark Core, two abstract concepts drawn from iron itself (Temper and Lattice), and four more abstract ideas. Earlier variations are in the history at `90cb2bf`, `a6a2a69`, `db0076d`, `cbb7a9b` (Block F and Iron Helm), `bb57ac6` (flat, polished and line styles), `e36efae` (Bloom, Block, Voxel and Glow pixel takes) and `2487f7b` (paper cut, riso and stained glass takes, and Lattice in pixel art).
+The owner's shortlist: two pixel-art takes on Spark Core, three abstract concepts drawn from iron itself (Temper, Lattice and Damascus), and two more abstract ideas. Earlier variations are in the history at `90cb2bf`, `a6a2a69`, `db0076d`, `cbb7a9b` (Block F and Iron Helm), `bb57ac6` (flat, polished and line styles), `e36efae` (Bloom, Block, Voxel and Glow pixel takes) and `2487f7b` (paper cut, riso and stained glass takes, and Lattice in pixel art) and `1419e91` (Sparks).
 
 How the pixel ones are built:
 - Every icon is a 29 × 29 grid of 8 px cells that fills the 232 px tile. It is clipped to the tile's rounded corners and drawn with `shape-rendering="crispEdges"`, so cells stay sharp at 256 and 512 px.
@@ -63,11 +63,17 @@ All variations are 256 px masters with PNGs at 48, 256 and 512 px, with no filte
 - **Temper: Pixel** (`variations/temper/pixel.svg`). When steel is heated, a thin oxide layer colours it straw, then bronze, purple and finally blue: Ferro's accent is the colour of tempered steel. A wavy heat line runs corner to corner across a brushed-steel plate (`#525E73` to `#EEF2F8`). Ragged bands of temper colour step out from it: pale blue `#C9D7FF`, Ferro blue `#5580FF`, dark blue `#2F4CC0`, purple `#5A3AA6`, brown-purple `#7C4566`, bronze `#A5683A`, straw `#C99B4C` and pale straw `#DCC58A`.
 - **Lattice: Riso** (`variations/lattice/riso.svg`). Iron's crystal is body-centred cubic: a cube of atoms with one more atom at its centre. It is printed risograph-style in two halftone inks on cream paper (`#F3EEE2`). Dark slate `#2D3443` draws the cube's edges and the halftone-shaded corner atoms. Blue `#3A5CE0` draws the centre atom, its bonds to every corner and a halftone glow, slightly out of register. The front face is square-on with the back face up and to the right, so the centre atom sits clear of every corner.
 
-**More ideas** (`variations/ideas/`), each in pixel art or riso:
-- **Field (riso).** "Ferro" as in ferromagnetic: iron filings lining up between two magnetic poles. The filings are dark slate `#2D3443` dashes laid along traced dipole field lines, with loose filings scattered between. The two poles are blue `#3A5CE0` dots in halftone glows, slightly out of register.
-- **Meteorite (riso).** Iron that fell from the sky. A lumpy slice of iron meteorite, etched to show its Widmanstätten pattern: three families of crystal plates crossing at 60°, in slate over a blue halftone sheen. It casts a soft shadow on cream paper.
-- **Sparks (pixel).** A spray of sparks off ground steel, arcing up and to the right from a white-hot point. The streaks run from white through Ferro blue, and three burst into crosses at their ends, as sparks from carbon steel do.
-- **Damascus (pixel).** Pattern-welded steel: layers of bright steel (`#8F9BB0` to `#D6DDE8`) and blued steel (`#1C2F78` to `#3155C8`) flow in rings around a raindrop "eye", then out into waves.
+**Damascus** (`variations/damascus/`)
+
+Pattern-welded steel: layers of bright steel and blued steel, folded and forged together, then etched so the layers show. Here they flow in rings around a raindrop "eye" and out into waves, and Ferro's blue is the blued steel. Every style uses the same layer pattern. The vector ones trace it as contour lines (marching squares) and draw each blued layer as a stroke as wide as the layer.
+- **Pixel.** Bright steel (`#8F9BB0` to `#D6DDE8`) and blued steel (`#1C2F78` to `#3155C8`) in the 29 × 29 grid.
+- **Riso.** A blue `#3A5CE0` halftone on cream paper (`#F3EEE2`), with the layer boundaries printed as fine slate `#2D3443` lines, slightly out of register.
+- **Etched.** Finer layers, as real Damascus has. Blued layers (`#3A5FD6` to `#121D4D`, lit from the top left) sit on a bright steel plate (`#EEF2F8` to `#7F8CA2`). Bright highlights run down the steel layers, with a diagonal sheen and a soft vignette.
+- **Linocut.** A one-ink block print in `#2B49C0` on `#F1EBDD` paper. The layers have slightly uneven carved edges, gouge nicks and stray ink flecks, inside a hand-inked border.
+
+**More ideas** (`variations/ideas/`), as riso prints:
+- **Field.** "Ferro" as in ferromagnetic: iron filings lining up between two magnetic poles. The filings are dark slate `#2D3443` dashes laid along traced dipole field lines, with loose filings scattered between. The two poles are blue `#3A5CE0` dots in halftone glows, slightly out of register.
+- **Meteorite.** Iron that fell from the sky. A lumpy slice of iron meteorite, etched to show its Widmanstätten pattern: three families of crystal plates crossing at 60°, in slate over a blue halftone sheen. It casts a soft shadow on cream paper.
 
 ## Files
 
