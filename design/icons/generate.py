@@ -44,16 +44,16 @@ CONCEPTS = [(slug, name) for slug, name, _ in CONCEPT_SETS]
 # Block-pixel variations of the two front-runners: variations/<concept>/<slug>.svg (256 master only).
 VARIATIONS = {
     "spark-core": [
-        ("pixel-spark", "Pixel Spark"),
         ("pixel-forged", "Pixel Forged"),
-        ("pixel-iso", "Pixel Iso"),
         ("spark-ore", "Spark Ore"),
     ],
     "into-the-sun": [
         ("pixel-dawn", "Pixel Dawn"),
-        ("pixel-shore", "Pixel Shore"),
-        ("pixel-peaks", "Pixel Peaks"),
-        ("pixel-forest", "Pixel Forest"),
+    ],
+    # new concepts with no vector master yet
+    "directions": [
+        ("block-f", "Block F"),
+        ("iron-helm", "Iron Helm"),
     ],
 }
 VARIATION_SIZES = (48, 256, 512)
@@ -626,17 +626,17 @@ def render_variations() -> None:
     """PNGs for each variation plus variations/overview.png: the current master beside its variations."""
     names = dict(CONCEPTS)
     cell, gap, left, top, row_h = 256, 28, 48, 120, 400
-    cols = 1 + max(len(v) for v in VARIATIONS.values())
+    cols = max(len(v) + (k in names) for k, v in VARIATIONS.items())
     W = left * 2 + cols * cell + (cols - 1) * gap
     H = top + row_h * len(VARIATIONS) + 20
     base = Image.new("RGBA", (W, H), (17, 18, 22, 255))
     d = ImageDraw.Draw(base)
-    text(d, (left, 28), "Spark Core and Into the Sun: variations", 32, (238, 241, 247), "semibold")
-    text(d, (left, 70), "Block-pixel 256 px masters (29 x 29 cells of 8 px), with each at 48 px underneath. The first column is the current vector master.", 15, (154, 162, 176))
+    text(d, (left, 28), "Block-pixel shortlist and new directions", 32, (238, 241, 247), "semibold")
+    text(d, (left, 70), "256 px masters (29 x 29 cells of 8 px), each at 48 px underneath. \"Current\" is the vector master.", 15, (154, 162, 176))
     y = top
     for concept, variants in VARIATIONS.items():
-        text(d, (left, y), names[concept], 20, (143, 172, 255), "semibold")
-        entries = [(ROOT / concept / "icon.svg", "Current")]
+        text(d, (left, y), names.get(concept, "New directions"), 20, (143, 172, 255), "semibold")
+        entries = [(ROOT / concept / "icon.svg", "Current")] if concept in names else []
         for slug, label in variants:
             src = ROOT / "variations" / concept / f"{slug}.svg"
             out_dir = ROOT / "variations" / concept / "png"
@@ -646,7 +646,7 @@ def render_variations() -> None:
             entries.append((src, label))
         for i, (src, label) in enumerate(entries):
             x = left + i * (cell + gap)
-            text(d, (x, y + 36), label, 15, (220, 224, 232) if i else (137, 145, 160), "semibold")
+            text(d, (x, y + 36), label, 15, (137, 145, 160) if label == "Current" else (220, 224, 232), "semibold")
             paste(base, render_svg(str(src.resolve()), 256), (x, y + 62))
             d.rounded_rectangle((x, y + 326, x + 64, y + 390), radius=10, fill=(32, 33, 38))
             paste(base, render_svg(str(src.resolve()), 48), (x + 8, y + 334))
