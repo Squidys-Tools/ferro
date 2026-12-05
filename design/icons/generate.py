@@ -29,13 +29,12 @@ SIZES = (16, 24, 32, 48, 64, 128, 256, 512)
 ICO_SIZES = (16, 24, 32, 48, 64, 256)
 HAND_TUNED = (16, 24, 32)
 
-# (slug, display name, set). Only the owner's four favourites remain; the rest are in git history.
+# (slug, display name, set). Only the owner's three favourites remain; the rest are in git history.
 SETS = {
     "favourites": "Owner's favourites",
 }
 CONCEPT_SETS = [
     ("spark-core", "Spark Core", "favourites"),
-    ("into-the-sun", "Into the Sun", "favourites"),
     ("ferrofluid", "Ferrofluid", "favourites"),
     ("strata", "Strata", "favourites"),
 ]
@@ -47,21 +46,12 @@ VARIATIONS = {
         ("pixel-forged", "Pixel Forged"),
         ("spark-ore", "Spark Ore"),
     ],
-    "into-the-sun": [
-        ("pixel-dawn", "Pixel Dawn"),
-    ],
     # new abstract concepts with no master yet
     "temper": [
         ("pixel", "Pixel"),
-        ("paper", "Paper cut"),
-        ("riso", "Riso"),
-        ("glass", "Stained glass"),
     ],
     "lattice": [
-        ("pixel", "Pixel"),
-        ("paper", "Paper cut"),
         ("riso", "Riso"),
-        ("glass", "Stained glass"),
     ],
 }
 VARIATION_NAMES = {"temper": "Temper", "lattice": "Lattice"}
@@ -641,8 +631,8 @@ def render_variations() -> None:
     H = top + row_h * len(VARIATIONS) + 20
     base = Image.new("RGBA", (W, H), (17, 18, 22, 255))
     d = ImageDraw.Draw(base)
-    text(d, (left, 28), "Pixel shortlist, Temper and Lattice", 32, (238, 241, 247), "semibold")
-    text(d, (left, 70), "256 px masters, each at 48 px underneath. Pixel ones are 29 x 29 cells of 8 px. \"Current\" is the concept's vector master.", 15, (154, 162, 176))
+    text(d, (left, 28), "Shortlist", 32, (238, 241, 247), "semibold")
+    text(d, (left, 70), "256 px masters, each at 48 px underneath. \"Current\" is the concept's vector master.", 15, (154, 162, 176))
     y = top
     for concept, variants in VARIATIONS.items():
         text(d, (left, y), names[concept], 20, (143, 172, 255), "semibold")
