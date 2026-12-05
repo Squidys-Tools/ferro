@@ -56,23 +56,29 @@ Three sheared plates (pale steel, accent blue, dark steel), now arranged as an F
 
 **At 16 px.** Drawn pixel by pixel. Each plate is three rows and steps one pixel left on its lower edge, so the lean stays crisp instead of blurring.
 
-## Variations: Spark Core and Into the Sun
+## Variations: Spark Core and Into the Sun, block-pixel style
 
-The two front-runners, four ways each (Cobalt, Ember, Blue Hour and Aperture were dropped; see commit `90cb2bf`). These are only the 256 px dark masters (same tile, rim and no-filter rules as the concepts above), with PNGs at 48, 256 and 512 px. Small sizes come once a variation is picked.
+The two front-runners redrawn as block-game pixel art, four ways each. Earlier vector variations (Forged, Flat, Faceted, Isometric, Cobalt, Ember, Sea, Blocky, Blue Hour, Aperture) are in the history at `90cb2bf` and `a6a2a69`.
+
+How they're built:
+- Every icon is a 29 × 29 grid of 8 px cells that fills the 232 px tile. It is clipped to the tile's rounded corners and drawn with `shape-rendering="crispEdges"`, so cells stay sharp at 256 and 512 px.
+- Only flat colour per cell: no gradients, filters or images.
+- Textures are original, seeded noise in block-game colours, not copied from any game.
+- These are the 256 px masters with PNGs at 48, 256 and 512 px. The pixel 16/24/32 versions and the `.ico` come once a variation is picked.
 
 ![Variations](variations/overview.png)
 
 **Spark Core**
-- **Forged.** The spark lights the nut from inside. Each bevel fades from steel at its outer edge to blue-white (`#A9C0FF` mixed in) at the hole, the hole itself glows `#3A5BD0` → `#0A0D16`, and a `#C9D7FF` line catches the inner edge.
-- **Flat.** Two tones and one blue, nothing soft: upper half `#C9D2DF`, lower half `#7D8AA0`, a solid `#5580FF` star cut out of the nut by a 10 px tile-coloured gap, and a white centre. It's the one most likely to survive being printed on a sticker or shrunk.
-- **Faceted (3D).** The nut has real thickness: side walls (`#4A5568` → `#262D3B`) show below it, and you can see down into the bore. The spark is a cut gem in eight flat facets lit from the upper left (`#E4ECFF` down to `#233F9E`). It floats, casting a shadow onto the nut.
-- **Isometric (3D).** The nut lies flat and is seen from above at an angle. It has a steel top (`#EEF2F8` → `#7F8CA2`), three lit side walls and a threaded bore. The spark climbs out of the hole on a beam of light and washes the top face blue.
+- **Pixel Spark.** The current icon as an item sprite. The hex nut is drawn with clean 2:1 pixel edges, its six faces stepping through a nine-tone steel ramp (`#232A38` to `#EEF2F8`) with speckle. A four-point spark sits in a blue ramp (`#1C2F78` to `#FFFFFF`), its right and lower arm halves a step darker. Both have a near-black `#07090E` outline.
+- **Pixel Forged.** The same sprite with the bevels heated blue (`#A9C0FF` mixed in) toward a glowing `#3155C8` bore, inside a dithered blue halo.
+- **Pixel Iso.** The nut lies flat in isometric pixels: a lit steel top, three shaded walls, a bore, and the spark climbing out of it on a beam, washing the top face blue.
+- **Spark Ore.** The whole tile is a bevelled stone block face. The spark breaks out of the middle along dark cracks, with blue ore glints (`#9AB4FF` / `#5580FF` / `#233F9E`) set in the stone around it. It's the only light tile in this set.
 
 **Into the Sun**
-- **Sea.** A flat horizon over water. The sun is half set and its reflection breaks into a column of `#FFD08A` glints that fade as they come closer.
-- **Blocky.** The ridge is built from blocks, with sunlit tops (`#FFC27A`) only on the blocks near the sun. It's the one Minecraft nod, made from plain geometry rather than borrowed art.
-- **Pixel Dawn.** Pixel art on a 29 × 29 grid (8 px cells), in block-game colours. A banded sky is dithered one row at a time. A square sun has square rings of glow and rises behind far hills. A hillside of grass (`#6FAE3E`), dirt (`#8A5A3A`) and stone (`#7D7E86`) sits in front, and the grass tops nearest the sun catch the light. The lens flare is square, in Ferro blue. All the textures are original noise, not copied from any game.
-- **Pixel Shore.** The same grid and sky over water blocks (`#2A4594`). The sun's reflection breaks into warm blocks, and a sand-and-grass bank sits on the left.
+- **Pixel Dawn.** The banded sky is dithered one row at a time, with a square sun and square rings of glow rising behind far hills. In front is a hillside of grass (`#6FAE3E`), dirt (`#8A5A3A`) and stone (`#7D7E86`), and the grass tops nearest the sun catch the light. The lens flare is square, in Ferro blue.
+- **Pixel Shore.** The same sky over water blocks (`#2A4594`). The sun's reflection breaks into warm blocks, with a grass bank and a strip of sand on the left.
+- **Pixel Peaks.** Two snow-capped stone peaks (`#EEF2F8` snow). The sun rises in the notch between them, and the faces turned toward it pick up warm light while the far sides fall into blue shade.
+- **Pixel Forest.** Square-canopied block trees in silhouette (`#14241A`), backlit by the sunrise, with warm rim light on the edges facing the sun.
 
 ## Files
 

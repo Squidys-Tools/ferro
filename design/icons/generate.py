@@ -41,19 +41,19 @@ CONCEPT_SETS = [
 ]
 CONCEPTS = [(slug, name) for slug, name, _ in CONCEPT_SETS]
 
-# Full-size dark variations of the two front-runners: variations/<concept>/<slug>.svg (256 master only).
+# Block-pixel variations of the two front-runners: variations/<concept>/<slug>.svg (256 master only).
 VARIATIONS = {
     "spark-core": [
-        ("forged", "Forged"),
-        ("flat", "Flat"),
-        ("faceted", "Faceted"),
-        ("isometric", "Isometric"),
+        ("pixel-spark", "Pixel Spark"),
+        ("pixel-forged", "Pixel Forged"),
+        ("pixel-iso", "Pixel Iso"),
+        ("spark-ore", "Spark Ore"),
     ],
     "into-the-sun": [
-        ("sea", "Sea"),
-        ("blocky", "Blocky"),
         ("pixel-dawn", "Pixel Dawn"),
         ("pixel-shore", "Pixel Shore"),
+        ("pixel-peaks", "Pixel Peaks"),
+        ("pixel-forest", "Pixel Forest"),
     ],
 }
 VARIATION_SIZES = (48, 256, 512)
@@ -632,7 +632,7 @@ def render_variations() -> None:
     base = Image.new("RGBA", (W, H), (17, 18, 22, 255))
     d = ImageDraw.Draw(base)
     text(d, (left, 28), "Spark Core and Into the Sun: variations", 32, (238, 241, 247), "semibold")
-    text(d, (left, 70), "256 px masters on Ferro's dark canvas, with each at 48 px underneath. The first column is the current master.", 15, (154, 162, 176))
+    text(d, (left, 70), "Block-pixel 256 px masters (29 x 29 cells of 8 px), with each at 48 px underneath. The first column is the current vector master.", 15, (154, 162, 176))
     y = top
     for concept, variants in VARIATIONS.items():
         text(d, (left, y), names[concept], 20, (143, 172, 255), "semibold")
