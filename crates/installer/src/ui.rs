@@ -514,11 +514,18 @@ unsafe fn install_clicked(hwnd: HWND, state: *mut WindowState) {
             state_ref.finished = true;
             state_ref.installed_target = Some(outcome.target.clone());
             let text = if outcome.upgraded_from.is_some() {
-                "Upgrade complete."
+                "Upgrade complete.".to_string()
             } else {
-                "Installation complete."
+                "Installation complete.".to_string()
             };
-            set_status(state, text);
+            let text = if outcome.warnings.is_empty() {
+                text
+            } else {
+                format!(
+                    "{text} Some temporary installer files are still in use and will be removed by a later setup run."
+                )
+            };
+            set_status(state, &text);
             unsafe {
                 SendMessageW(state_ref.progress, PBM_SETPOS, 100, 0);
                 SetWindowTextW(state_ref.action, wide("Finish").as_ptr());
