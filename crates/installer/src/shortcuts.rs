@@ -12,7 +12,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR};
 
-use crate::paths::same_process_path;
+use crate::paths::{canonicalize_path, same_process_path};
 use crate::util::{string_from_wide, wide_path};
 
 const IID_ISHELLLINKW: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
@@ -120,19 +120,21 @@ fn known_folder(id: &GUID) -> Result<PathBuf> {
 }
 
 pub fn create_shortcuts(target: &Path, desktop: bool) -> Result<()> {
+    let target = canonicalize_path(target)?;
     let start = start_menu_shortcut()?;
     if let Some(parent) = start.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("couldn't create Start menu folder {}", parent.display()))?;
     }
-    create_shortcut(&start, target)?;
+    create_shortcut(&start, &target)?;
     if desktop {
-        create_shortcut(&desktop_shortcut()?, target)?;
+        create_shortcut(&desktop_shortcut()?, &target)?;
     }
     Ok(())
 }
 
 pub fn remove_shortcuts(target: &Path) -> Result<()> {
+    let target = canonicalize_path(target)?;
     let expected = target.join("ferro-ui.exe");
     let mut errors = Vec::new();
     for path in [start_menu_shortcut(), desktop_shortcut()] {
@@ -278,6 +280,10 @@ mod tests {
         let shortcut = root.join("Ferro.lnk");
         create_shortcut(&shortcut, &install).unwrap();
         let target = read_shortcut_target(&shortcut).unwrap();
+        assert_eq!(
+            target,
+            canonicalize_path(&install).unwrap().join("ferro-ui.exe")
+        );
         assert!(same_process_path(&target, &install.join("ferro-ui.exe")));
         std::fs::remove_dir_all(root).unwrap();
     }

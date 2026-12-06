@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use ferro_installer::args::{self, Args};
 use ferro_installer::install::{install_now, uninstall_now};
 use ferro_installer::paths::{
-    choose_install_target, choose_uninstall_target, default_target, same_process_path,
+    choose_install_target, choose_uninstall_target, default_target, same_process_path, validate_install_dir,
 };
 use ferro_installer::registry;
 use ferro_installer::ui;
@@ -46,6 +46,7 @@ fn run() -> Result<()> {
     if args.uninstall {
         let target =
             choose_uninstall_target(args.target.clone(), registered, &current_exe, default);
+        let target = validate_install_dir(&target)?;
         if relaunch_uninstaller_copy(&args, &target, &current_exe)? {
             return Ok(());
         }
@@ -62,6 +63,7 @@ fn run() -> Result<()> {
     }
 
     let target = choose_install_target(args.target.clone(), registered, default);
+    let target = validate_install_dir(&target)?;
     if args.silent {
         let payload = payload_entries()?;
         let mut progress = |_: &str, _: usize, _: usize| {};
@@ -92,12 +94,14 @@ fn relaunch_uninstaller_copy(args: &Args, target: &Path, current_exe: &Path) -> 
             .unwrap()
             .as_nanos()
     );
-    let copy = std::env::temp_dir().join(unique);
+    let temp_dir = std::env::temp_dir();
+    let copy = temp_dir.join(unique);
     std::fs::copy(current_exe, &copy)
         .with_context(|| format!("couldn't copy the uninstaller to {}", copy.display()))?;
 
     let mut command = Command::new(&copy);
     command
+        .current_dir(&temp_dir)
         .arg("/uninstall")
         .arg("/copied")
         .arg(format!("/D={}", target.display()));

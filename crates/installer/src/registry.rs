@@ -8,7 +8,7 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegGetValueW, RegSetValueExW,
 };
 
-use crate::paths::{quiet_uninstall_command, same_process_path, uninstall_command};
+use crate::paths::{canonicalize_path, quiet_uninstall_command, same_process_path, uninstall_command};
 use crate::util::{string_from_wide, wide};
 
 pub const UNINSTALL_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Ferro";
@@ -51,7 +51,8 @@ fn reg_error(action: &str, code: u32) -> anyhow::Error {
 }
 
 pub fn write_uninstall_entry(target: &Path, version: &str, installed_bytes: u64) -> Result<()> {
-    let entry = uninstall_entry(target, version, installed_bytes);
+    let target = canonicalize_path(target)?;
+    let entry = uninstall_entry(&target, version, installed_bytes);
     let subkey = wide(UNINSTALL_SUBKEY);
     let mut raw: HKEY = std::ptr::null_mut();
     let code = unsafe {
@@ -131,12 +132,12 @@ fn set_dword(key: HKEY, name: &str, value: u32) -> Result<()> {
     Ok(())
 }
 
-pub fn remove_uninstall_entry_for_target(target: &Path) -> Result<()> {
-    if !registered_install_location()
+pub fn registered_install_matches(target: &Path) -> bool {
+    registered_install_location()
         .is_some_and(|registered| same_process_path(&registered, target))
-    {
-        return Ok(());
-    }
+}
+
+pub fn remove_uninstall_entry() -> Result<()> {
     let subkey = wide(UNINSTALL_SUBKEY);
     let code = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, subkey.as_ptr()) };
     if code != ERROR_SUCCESS && code != 2 {
@@ -144,6 +145,7 @@ pub fn remove_uninstall_entry_for_target(target: &Path) -> Result<()> {
     }
     Ok(())
 }
+
 
 pub fn registered_install_location() -> Option<PathBuf> {
     let subkey = wide(UNINSTALL_SUBKEY);

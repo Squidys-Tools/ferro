@@ -26,20 +26,21 @@ pub fn read_manifest(target: &Path) -> Result<Option<InstallManifest>> {
     }
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("couldn't read install manifest {}", path.display()))?;
-    let manifest: InstallManifest = serde_json::from_str(&text)
-        .with_context(|| format!("install manifest {} is invalid", path.display()))?;
-    for file in &manifest.files {
-        validate_archive_path(file).map_err(|error| {
-            anyhow::anyhow!(
-                "install manifest {} has an unsafe file entry: {error}",
-                path.display()
-            )
-        })?;
-    }
-    Ok(Some(manifest))
+    parse_manifest(&text, &path.display().to_string()).map(Some)
 }
 
-pub fn write_manifest(target: &Path, version: &str, files: &[String]) -> Result<()> {
+pub fn parse_manifest(text: &str, source: &str) -> Result<InstallManifest> {
+    let manifest: InstallManifest = serde_json::from_str(text)
+        .with_context(|| format!("install manifest {source} is invalid"))?;
+    for file in &manifest.files {
+        validate_archive_path(file).map_err(|error| {
+            anyhow::anyhow!("install manifest {source} has an unsafe file entry: {error}")
+        })?;
+    }
+    Ok(manifest)
+}
+
+pub fn manifest_text(version: &str, files: &[String]) -> Result<String> {
     let mut files = files.to_vec();
     files.sort();
     files.dedup();
@@ -47,9 +48,7 @@ pub fn write_manifest(target: &Path, version: &str, files: &[String]) -> Result<
         version: version.to_string(),
         files,
     };
-    let text =
-        serde_json::to_string_pretty(&manifest).context("couldn't serialize install manifest")?;
-    std::fs::write(manifest_path(target), text).context("couldn't write install manifest")
+    serde_json::to_string_pretty(&manifest).context("couldn't serialize install manifest")
 }
 
 /// Files an older installed manifest had that the new payload no longer ships.
@@ -85,12 +84,9 @@ mod tests {
     fn manifest_round_trips() {
         let root = temp_test_dir("manifest");
         std::fs::create_dir_all(&root).unwrap();
-        write_manifest(
-            &root,
-            "1.2.3",
-            &["ferro-ui.exe".into(), "licenses/a.txt".into()],
-        )
-        .unwrap();
+        let text = manifest_text("1.2.3", &["ferro-ui.exe".into(), "licenses/a.txt".into()])
+            .unwrap();
+        std::fs::write(manifest_path(&root), text).unwrap();
         let manifest = read_manifest(&root).unwrap().unwrap();
         assert_eq!(manifest.version, "1.2.3");
         assert_eq!(manifest.files, vec!["ferro-ui.exe", "licenses/a.txt"]);
