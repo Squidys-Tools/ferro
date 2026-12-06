@@ -181,7 +181,9 @@ pub(crate) async fn install(paths: &Paths, request: &InstallRequest<'_>, progres
             url: url.clone(),
             path: installer.clone(),
             sha1: Some(sha1),
+            sha512: None,
             size: None,
+            max_size: None,
         }],
         Verify::Hash,
         1,
@@ -295,18 +297,17 @@ fn parse_sha1_sidecar(text: &str) -> Option<String> {
 
 async fn sha1_sidecar(http: &ExecutableClient, url: &str) -> Result<String> {
     let sidecar = format!("{url}.sha1");
-    let text = http.text(&sidecar).await.with_context(|| format!("fetching {sidecar}"))?;
-    parse_sha1_sidecar(&text).with_context(|| format!("{sidecar} does not contain a valid sha1"))
+    let safe = download::redacted_url(&sidecar);
+    let text = http.text(&sidecar).await.with_context(|| format!("fetching {safe}"))?;
+    parse_sha1_sidecar(&text).with_context(|| format!("{safe} does not contain a valid sha1"))
 }
 
-async fn artifact_sha1(http: &ExecutableClient, artifact: &Artifact) -> Result<String> {
-    if let Some(sha1) = &artifact.sha1 {
-        if valid_sha1(sha1) {
-            return Ok(sha1.clone());
-        }
-        bail!("{} has invalid sha1 `{sha1}`", artifact.url);
+fn embedded_sha1(artifact: &Artifact) -> Result<Option<String>> {
+    let Some(sha1) = &artifact.sha1 else { return Ok(None) };
+    if valid_sha1(sha1) {
+        return Ok(Some(sha1.clone()));
     }
-    sha1_sidecar(http, &artifact.url).await
+    bail!("{} has invalid sha1 `{sha1}`", download::redacted_url(&artifact.url));
 }
 
 fn executable_url_allowed(url: &reqwest::Url) -> bool {
@@ -314,9 +315,10 @@ fn executable_url_allowed(url: &reqwest::Url) -> bool {
 }
 
 fn validate_executable_url(url: &str) -> Result<()> {
-    let parsed = reqwest::Url::parse(url).with_context(|| format!("invalid executable download URL `{url}`"))?;
+    let safe = download::redacted_url(url);
+    let parsed = reqwest::Url::parse(url).with_context(|| format!("invalid executable download URL `{safe}`"))?;
     if !executable_url_allowed(&parsed) {
-        bail!("unsupported executable download URL `{url}`");
+        bail!("unsupported executable download URL `{safe}`");
     }
     Ok(())
 }
@@ -347,9 +349,14 @@ impl ExecutableClient {
         download::get_json(&self.inner, url).await
     }
 
+    pub(crate) async fn get_json_sha1<T: serde::de::DeserializeOwned>(&self, url: &str, sha1: &str) -> Result<T> {
+        validate_executable_url(url)?;
+        download::get_json_sha1(&self.inner, url, sha1).await
+    }
+
     async fn text(&self, url: &str) -> Result<String> {
         validate_executable_url(url)?;
-        Ok(self.inner.get(url).send().await?.error_for_status()?.text().await?)
+        download::get_text(&self.inner, url).await
     }
 }
 
@@ -364,7 +371,7 @@ pub(crate) fn executable_client() -> &'static ExecutableClient {
                 } else {
                     attempt.error(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
-                        format!("unsupported executable redirect target `{url}`"),
+                        format!("unsupported executable redirect target `{}`", download::redacted_url(url.as_str())),
                     ))
                 }
             }))
@@ -494,7 +501,7 @@ async fn run_processors(
             if artifact.url.is_empty() {
                 continue;
             }
-            let sha1 = artifact_sha1(http, artifact).await?;
+            let sha1 = embedded_sha1(artifact)?;
             let rel = match &artifact.path {
                 Some(path) => meta::contained_path(path)?,
                 None => PathBuf::from(meta::maven_path(&lib.name)?),
@@ -502,8 +509,10 @@ async fn run_processors(
             downloads.push(Download {
                 url: artifact.url.clone(),
                 path: paths.libraries().join(rel),
-                sha1: Some(sha1),
+                sha1,
+                sha512: None,
                 size: artifact.size,
+                max_size: None,
             });
         }
     }
@@ -913,15 +922,15 @@ mod tests {
         assert_eq!(parse_sha1_sidecar("0123456789abcdef\n"), None);
     }
 
-    #[tokio::test]
-    async fn malformed_processor_artifact_sha1_is_rejected() {
+    #[test]
+    fn malformed_processor_artifact_sha1_is_rejected() {
         let artifact = Artifact {
             path: None,
             sha1: Some("not-a-sha".into()),
             size: None,
             url: "https://maven.neoforged.net/releases/example.jar".into(),
         };
-        let err = artifact_sha1(executable_client(), &artifact).await.unwrap_err();
+        let err = embedded_sha1(&artifact).unwrap_err();
         assert!(err.to_string().contains("invalid sha1"), "{err}");
     }
 
@@ -955,11 +964,11 @@ mod tests {
         ];
         for (source, rest) in sources {
             for url in [format!("http://{rest}"), format!("https://evil.example/{rest}")] {
-                let item = Download { url: url.clone(), path: path.clone(), sha1: None, size: None };
+                let item = Download { url: url.clone(), path: path.clone(), sha1: None, sha512: None, size: None, max_size: None };
                 let err = executable_client().ensure_all("test", vec![item], Verify::Size, 1, &progress).await.unwrap_err();
                 assert!(err.to_string().contains("unsupported executable download URL"), "{source}: {err}");
             }
-            let item = Download { url: format!("https://{rest}"), path: path.clone(), sha1: None, size: None };
+            let item = Download { url: format!("https://{rest}"), path: path.clone(), sha1: None, sha512: None, size: None, max_size: None };
             executable_client().ensure_all("test", vec![item], Verify::Size, 1, &progress).await.unwrap();
         }
         let err = executable_client()

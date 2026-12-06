@@ -394,7 +394,7 @@ async fn main() -> Result<()> {
             }
         },
         Cmd::Launch { instance, account, server, verify, detach } => {
-            let verify = if verify { Verify::Hash } else { Verify::Size };
+            let verify = if verify { Verify::Strict } else { Verify::Size };
             let mut launched = core.launch(&instance, account.as_deref(), server.as_deref(), verify, &progress_bar()).await?;
             let _ = core.record_play(&instance, None);
             let t = launched.timings;

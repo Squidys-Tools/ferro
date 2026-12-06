@@ -106,8 +106,7 @@ pub struct SearchFilter<'a> {
 
 impl Modrinth<'_> {
     async fn get<T: serde::de::DeserializeOwned>(&self, url: &str, query: &[(&str, String)]) -> Result<T> {
-        let resp = self.http.get(url).query(query).send().await?.error_for_status().with_context(|| format!("Modrinth {url}"))?;
-        Ok(resp.json().await?)
+        crate::download::get_json_query(self.http, url, query).await.with_context(|| format!("Modrinth {}", crate::download::redacted_url(url)))
     }
 
     pub async fn search(&self, query: &str, filter: &SearchFilter<'_>, offset: u32, limit: u32) -> Result<SearchResults> {
@@ -164,14 +163,8 @@ impl Modrinth<'_> {
         if hashes.is_empty() {
             return Ok(HashMap::new());
         }
-        let resp = self
-            .http
-            .post(format!("{API}/version_files"))
-            .json(&json!({ "hashes": hashes, "algorithm": "sha1" }))
-            .send()
-            .await?
-            .error_for_status()?;
-        Ok(resp.json().await?)
+        let body = json!({ "hashes": hashes, "algorithm": "sha1" });
+        crate::download::post_json(self.http, &format!("{API}/version_files"), &body).await
     }
 
     /// For each file hash, the newest version compatible with `loaders` and `game_versions`.
@@ -183,8 +176,7 @@ impl Modrinth<'_> {
         if !loaders.is_empty() {
             body["loaders"] = json!(loaders);
         }
-        let resp = self.http.post(format!("{API}/version_files/update")).json(&body).send().await?.error_for_status()?;
-        Ok(resp.json().await?)
+        crate::download::post_json(self.http, &format!("{API}/version_files/update"), &body).await
     }
 }
 
