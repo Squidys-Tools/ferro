@@ -17,9 +17,76 @@ class LicenseExpressionTests(unittest.TestCase):
         self.assertEqual(licenses.parse_license_ids("MIT/Apache-2.0"), ["MIT", "Apache-2.0"])
         self.assertEqual(licenses.parse_license_ids("Apache-2.0 / MIT"), ["Apache-2.0", "MIT"])
 
-    def test_unknown_license_id_is_rejected(self):
+    def test_plain_allowed_license_passes(self):
+        self.assertEqual(licenses.validate_license_ids("MIT"), ["MIT"])
+
+    def test_plain_disallowed_license_is_rejected(self):
         with self.assertRaises(licenses.LicenseError):
-            licenses.validate_license_ids("MIT OR LicenseRef-Proprietary")
+            licenses.validate_license_ids("LicenseRef-Proprietary")
+
+    def test_or_passes_when_one_side_is_allowed(self):
+        self.assertEqual(licenses.validate_license_ids("MIT OR LicenseRef-Proprietary"), ["MIT"])
+
+    def test_and_fails_when_one_side_is_disallowed(self):
+        with self.assertRaises(licenses.LicenseError):
+            licenses.validate_license_ids("MIT AND LicenseRef-Proprietary")
+
+    def test_with_is_a_single_term_and_rejected_alone(self):
+        expression = "GPL-2.0 WITH Classpath-exception-2.0"
+        self.assertEqual(licenses.parse_license_ids(expression), [expression])
+        with self.assertRaises(licenses.LicenseError):
+            licenses.validate_license_ids(expression)
+
+    def test_malformed_terms_fail_closed_even_inside_or(self):
+        for expression in (
+            "MIT OR GPL-2.0++",
+            "MIT OR MIT+foo",
+            "MIT OR LicenseRef-",
+            "MIT OR DocumentRef-x:LicenseRef-",
+            "MIT OR GPL-2.0 WITH Classpath-exception-2.0+",
+            "MIT OR GPL-2.0 WITH LicenseRef-",
+        ):
+            with self.subTest(expression=expression):
+                with self.assertRaises(licenses.LicenseError):
+                    licenses.validate_license_ids(expression)
+
+    def test_well_formed_plus_and_refs_parse(self):
+        self.assertEqual(licenses.parse_license_ids("GPL-2.0+ OR MIT"), ["GPL-2.0+", "MIT"])
+        self.assertEqual(
+            licenses.validate_license_ids("LicenseRef-Custom OR MIT"), ["MIT"]
+        )
+
+    def test_with_inside_or_passes_when_another_side_is_allowed(self):
+        self.assertEqual(
+            licenses.validate_license_ids("MIT OR GPL-2.0 WITH Classpath-exception-2.0"),
+            ["MIT"],
+        )
+        self.assertEqual(
+            licenses.validate_license_ids("Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"),
+            ["Apache-2.0", "MIT"],
+        )
+
+    def test_with_term_can_be_allowed_as_an_exact_combination(self):
+        expression = "GPL-2.0 WITH Classpath-exception-2.0"
+        with mock.patch.dict(
+            licenses.STANDARD_LICENSES,
+            {expression: "GPL-2.0-with-classpath-exception.txt"},
+        ):
+            self.assertEqual(licenses.validate_license_ids(expression), [expression])
+
+    def test_nested_parentheses_group_operands(self):
+        self.assertEqual(
+            licenses.validate_license_ids(
+                "((MIT OR LicenseRef-Proprietary) AND (Apache-2.0 OR Unicode-3.0))"
+            ),
+            ["MIT", "Apache-2.0", "Unicode-3.0"],
+        )
+
+    def test_and_binds_tighter_than_or(self):
+        self.assertEqual(
+            licenses.validate_license_ids("Apache-2.0 OR MIT AND LicenseRef-Proprietary"),
+            ["Apache-2.0"],
+        )
 
 
 class CargoSelectionTests(unittest.TestCase):

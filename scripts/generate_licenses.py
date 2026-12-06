@@ -133,7 +133,16 @@ def lex_license_expression(expression):
     return tokens
 
 
-def parse_license_ids(expression):
+# SPDX idstrings: letters, digits, '.' and '-'. Licence ids may end in one '+';
+# LicenseRef-/DocumentRef- need a non-empty suffix. Anything else fails closed,
+# even inside an OR whose other side is allowed.
+_IDSTRING = r"[A-Za-z0-9.\-]+"
+_REF = rf"(?:DocumentRef-{_IDSTRING}:)?LicenseRef-{_IDSTRING}"
+LICENSE_ID_RE = re.compile(rf"(?!(?:DocumentRef|LicenseRef)-?$)(?:{_REF}|(?!(?:DocumentRef|LicenseRef)-){_IDSTRING}\+?)")
+EXCEPTION_ID_RE = re.compile(rf"(?:{_REF}|(?!(?:DocumentRef|LicenseRef)-){_IDSTRING})")
+
+
+def parse_license_expression(expression):
     tokens = lex_license_expression(expression)
     if not tokens:
         raise LicenseError("empty licence expression")
@@ -157,45 +166,110 @@ def parse_license_ids(expression):
     def primary():
         if peek() == "(":
             take("(")
-            ids = or_expression()
+            node = or_expression()
             take(")")
-            return ids
+            return node
         token = take()
-        if not is_license_token(token):
+        if not is_license_token(token) or not LICENSE_ID_RE.fullmatch(token):
             raise LicenseError(f"invalid licence expression {expression!r}: expected a licence id")
+        exception = None
         if peek() == "WITH":
             take("WITH")
             exception = take()
-            raise LicenseError(f"unsupported licence exception in {expression!r}: {exception}")
-        return [token]
+            if not is_license_token(exception) or not EXCEPTION_ID_RE.fullmatch(exception):
+                raise LicenseError(
+                    f"invalid licence expression {expression!r}: expected a licence exception id"
+                )
+        return ("term", token, exception)
 
     def and_expression():
-        ids = primary()
+        nodes = [primary()]
         while peek() == "AND":
             take("AND")
-            ids.extend(primary())
-        return ids
+            nodes.append(primary())
+        return nodes[0] if len(nodes) == 1 else ("and", tuple(nodes))
 
     def or_expression():
-        ids = and_expression()
+        nodes = [and_expression()]
         while peek() in ("OR", "/"):
             take()
-            ids.extend(and_expression())
-        return ids
+            nodes.append(and_expression())
+        return nodes[0] if len(nodes) == 1 else ("or", tuple(nodes))
 
-    ids = or_expression()
+    node = or_expression()
     if position != len(tokens):
         raise LicenseError(f"invalid licence expression {expression!r}: trailing tokens")
-    return list(dict.fromkeys(ids))
+    return node
+
+
+def license_term_label(license_id, exception=None):
+    return license_id if exception is None else f"{license_id} WITH {exception}"
+
+
+def license_term_allowed(license_id, exception=None):
+    return license_term_label(license_id, exception) in STANDARD_LICENSES
+
+
+def flatten_license_term_labels(node):
+    kind = node[0]
+    if kind == "term":
+        return [license_term_label(node[1], node[2])]
+    labels = []
+    for child in node[1]:
+        labels.extend(flatten_license_term_labels(child))
+    return labels
+
+
+def parse_license_ids(expression):
+    return list(dict.fromkeys(flatten_license_term_labels(parse_license_expression(expression))))
+
+
+def evaluate_license_expression(node):
+    kind = node[0]
+    if kind == "term":
+        license_id, exception = node[1], node[2]
+        label = license_term_label(license_id, exception)
+        return (license_term_allowed(license_id, exception), [label])
+
+    results = [evaluate_license_expression(child) for child in node[1]]
+    if kind == "and":
+        if not all(passed for passed, _ in results):
+            return (False, [])
+    else:
+        results = [result for result in results if result[0]]
+        if not results:
+            return (False, [])
+
+    ids = []
+    for _, child_ids in results:
+        for license_id in child_ids:
+            if license_id not in ids:
+                ids.append(license_id)
+    return (True, ids)
+
+
+def license_expression_terms(node):
+    if node[0] == "term":
+        return [node]
+    terms = []
+    for child in node[1]:
+        terms.extend(license_expression_terms(child))
+    return terms
 
 
 def validate_license_ids(expression):
-    ids = parse_license_ids(expression)
-    unsupported = [license_id for license_id in ids if license_id not in STANDARD_LICENSES]
-    if unsupported:
-        raise LicenseError(
-            f"licence expression {expression!r} uses unsupported licence ids: {', '.join(unsupported)}"
+    node = parse_license_expression(expression)
+    passed, ids = evaluate_license_expression(node)
+    if not passed:
+        unsupported = sorted(
+            {
+                license_term_label(child[1], child[2])
+                for child in license_expression_terms(node)
+                if not license_term_allowed(child[1], child[2])
+            }
         )
+        detail = f": {', '.join(unsupported)}" if unsupported else ""
+        raise LicenseError(f"licence expression {expression!r} uses unsupported licence ids{detail}")
     return ids
 
 
