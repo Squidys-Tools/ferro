@@ -209,6 +209,25 @@ pub(crate) fn contained_path(path: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(path))
 }
 
+pub(crate) fn url_path_segment(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len());
+    for &b in value.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+pub(crate) fn url_path(path: &str) -> String {
+    path.split('/').map(url_path_segment).collect::<Vec<_>>().join("/")
+}
+
 /// Maven coordinate `group:artifact:version[:classifier][@ext]` to its repository-relative path.
 pub fn maven_path(coord: &str) -> Result<String> {
     let (coord, ext) = coord.split_once('@').unwrap_or((coord, "jar"));
@@ -318,7 +337,9 @@ impl Meta<'_> {
         if let Ok(p) = read_json(&path) {
             return Ok(p);
         }
-        let url = format!("{}/{minecraft}/{version}/profile/json", kind.meta_base());
+        let minecraft_url = url_path_segment(minecraft);
+        let version_url = url_path_segment(version);
+        let url = format!("{}/{minecraft_url}/{version_url}/profile/json", kind.meta_base());
         let profile: VersionJson = get_json(self.http, &url).await.with_context(|| format!("{} {version} for {minecraft}", kind.as_str()))?;
         write_json(&path, &profile)?;
         Ok(profile)
@@ -343,7 +364,7 @@ impl Meta<'_> {
             #[serde(default)]
             stable: Option<bool>,
         }
-        let url = format!("{}/{minecraft}", kind.meta_base());
+        let url = format!("{}/{}", kind.meta_base(), url_path_segment(minecraft));
         let entries: Vec<Entry> = get_json(self.http, &url).await?;
         let mut versions: Vec<LoaderVersion> = entries
             .into_iter()
@@ -513,6 +534,14 @@ mod tests {
         assert!(contained_path("../escaped").is_err());
         assert!(contained_path("C:/escaped").is_err());
         assert!(contained_path("safe/path.jar").is_ok());
+    }
+
+    #[test]
+    fn url_path_segments_escape_spaces_and_url_syntax() {
+        assert_eq!(url_path_segment("1.14 Pre-Release 1"), "1.14%20Pre-Release%201");
+        assert_eq!(url_path_segment("3D Shareware v1.34"), "3D%20Shareware%20v1.34");
+        assert_eq!(url_path_segment("x/y?#%"), "x%2Fy%3F%23%25");
+        assert_eq!(url_path("net/example/lib/1.14 Pre-Release 1/lib.jar"), "net/example/lib/1.14%20Pre-Release%201/lib.jar");
     }
 
     #[test]
