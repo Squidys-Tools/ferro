@@ -29,12 +29,11 @@ SIZES = (16, 24, 32, 48, 64, 128, 256, 512)
 ICO_SIZES = (16, 24, 32, 48, 64, 256)
 HAND_TUNED = (16, 24, 32)
 
-# (slug, display name, set). Only the owner's three favourites remain; the rest are in git history.
+# (slug, display name, set). Only the owner's two favourites remain; the rest are in git history.
 SETS = {
     "favourites": "Owner's favourites",
 }
 CONCEPT_SETS = [
-    ("spark-core", "Spark Core", "favourites"),
     ("ferrofluid", "Ferrofluid", "favourites"),
     ("strata", "Strata", "favourites"),
 ]
@@ -42,11 +41,10 @@ CONCEPTS = [(slug, name) for slug, name, _ in CONCEPT_SETS]
 
 # Variations: variations/<concept>/<slug>.svg (256 master only).
 VARIATIONS = {
+    # concepts with no vector master
     "spark-core": [
         ("pixel-forged", "Pixel Forged"),
-        ("spark-ore", "Spark Ore"),
     ],
-    # new abstract concepts with no master yet
     "temper": [
         ("pixel", "Pixel"),
     ],
@@ -54,10 +52,7 @@ VARIATIONS = {
         ("riso", "Riso"),
     ],
     "damascus": [
-        ("pixel", "Pixel"),
-        ("riso", "Riso"),
         ("etched", "Etched"),
-        ("linocut", "Linocut"),
     ],
     # more abstract ideas, one style each
     "ideas": [
@@ -65,7 +60,7 @@ VARIATIONS = {
         ("meteorite", "Meteorite (riso)"),
     ],
 }
-VARIATION_NAMES = {"temper": "Temper", "lattice": "Lattice", "damascus": "Damascus", "ideas": "More ideas"}
+VARIATION_NAMES = {"spark-core": "Spark Core", "temper": "Temper", "lattice": "Lattice", "damascus": "Damascus", "ideas": "More ideas"}
 VARIATION_SIZES = (48, 256, 512)
 
 FONT_REGULAR = r"C:\Windows\Fonts\segoeui.ttf"
@@ -643,7 +638,7 @@ def render_variations() -> None:
     base = Image.new("RGBA", (W, H), (17, 18, 22, 255))
     d = ImageDraw.Draw(base)
     text(d, (left, 28), "Shortlist", 32, (238, 241, 247), "semibold")
-    text(d, (left, 70), "256 px masters, each at 48 px underneath. \"Current\" is the concept's vector master.", 15, (154, 162, 176))
+    text(d, (left, 70), "256 px masters, each at 48 px underneath.", 15, (154, 162, 176))
     y = top
     for concept, variants in VARIATIONS.items():
         text(d, (left, y), names[concept], 20, (143, 172, 255), "semibold")
