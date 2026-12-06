@@ -634,7 +634,7 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
         }
         Command::Launch { instance, account, server, verify } => {
             let progress = throttled_progress(sink.clone(), request);
-            let verify = if verify { Verify::Hash } else { Verify::Size };
+            let verify = if verify { Verify::Strict } else { Verify::Size };
             let mut launched = core.launch(&instance, account.as_deref(), server.as_deref(), verify, &progress).await?;
             // Stats are a nicety: failing to write them never fails the launch.
             let _ = core.record_play(&instance, None);

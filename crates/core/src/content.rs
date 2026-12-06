@@ -336,10 +336,10 @@ pub async fn install(
         .iter()
         .map(|p| {
             let f = p.version.primary_file().ok_or_else(|| anyhow!("{} {} has no files", p.title, p.version.version_number))?;
-            Ok(Download { url: f.url.clone(), path: store_path(paths, &f.hashes.sha1), sha1: Some(f.hashes.sha1.clone()), size: Some(f.size) })
+            Ok(Download { url: f.url.clone(), path: store_path(paths, &f.hashes.sha1), sha1: Some(f.hashes.sha1.clone()), sha512: f.hashes.sha512.clone(), size: Some(f.size), max_size: None })
         })
         .collect::<Result<_>>()?;
-    download::ensure_all(http, "downloading", files, Verify::Size, 16, progress).await?;
+    download::ensure_all(http, "downloading", files, Verify::Hash, 16, progress).await?;
 
     let game = instance.game_dir();
     for p in planned {

@@ -312,7 +312,7 @@ impl Meta<'_> {
     /// Vanilla version JSON, cached by its content hash.
     pub async fn vanilla(&self, entry: &ManifestEntry) -> Result<VersionJson> {
         let path = self.paths.meta().join("versions").join(format!("{}.json", entry.id));
-        let item = download::Download { url: entry.url.clone(), path: path.clone(), sha1: Some(entry.sha1.clone()), size: None };
+        let item = download::Download { url: entry.url.clone(), path: path.clone(), sha1: Some(entry.sha1.clone()), sha512: None, size: None, max_size: None };
         let noop: download::ProgressFn = std::sync::Arc::new(|_, _, _| {});
         download::ensure_all(self.http, "metadata", vec![item], download::Verify::Hash, 1, &noop).await?;
         read_json(&path)
@@ -389,7 +389,7 @@ impl Meta<'_> {
     }
 
     async fn forge_versions(&self, minecraft: &str) -> Result<Vec<LoaderVersion>> {
-        let xml = self.http.get("https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml").send().await?.error_for_status()?.text().await?;
+        let xml = download::get_text(self.http, "https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml").await?;
         #[derive(Deserialize)]
         struct Promotions {
             promos: HashMap<String, String>,

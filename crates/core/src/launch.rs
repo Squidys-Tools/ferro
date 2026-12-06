@@ -184,7 +184,7 @@ async fn prepare(
             let client_jar = paths.client_jar(&vanilla_id);
             file_http.ensure_all(
                 "game files",
-                vec![Download { url: client.url.clone(), path: client_jar.clone(), sha1: Some(client.sha1.clone()), size: Some(client.size) }],
+                vec![Download { url: client.url.clone(), path: client_jar.clone(), sha1: Some(client.sha1.clone()), sha512: None, size: Some(client.size), max_size: None }],
                 Verify::Hash,
                 1,
                 progress,
@@ -231,7 +231,7 @@ async fn prepare(
                     None => meta::maven_path(&format!("{}:{classifier}", lib.name))?,
                 };
                 let path = libraries.join(rel);
-                files.push(Download { url: art.url.clone(), path: path.clone(), sha1: art.sha1.clone(), size: art.size });
+                files.push(Download { url: art.url.clone(), path: path.clone(), sha1: art.sha1.clone(), sha512: None, size: art.size, max_size: None });
                 natives.push(NativeJar { path, exclude: lib.extract.clone().unwrap_or_default().exclude });
             }
         }
@@ -253,26 +253,26 @@ async fn prepare(
         };
         let path = libraries.join(rel);
         if !url.is_empty() {
-            files.push(Download { url, path: path.clone(), sha1, size });
+            files.push(Download { url, path: path.clone(), sha1, sha512: None, size, max_size: None });
         }
         classpath.push(path);
     }
 
     let client = version.downloads.as_ref().and_then(|d| d.client.as_ref()).context("version has no client download")?;
     let client_jar = paths.client_jar(&vanilla_id);
-    files.push(Download { url: client.url.clone(), path: client_jar.clone(), sha1: Some(client.sha1.clone()), size: Some(client.size) });
+    files.push(Download { url: client.url.clone(), path: client_jar.clone(), sha1: Some(client.sha1.clone()), sha512: None, size: Some(client.size), max_size: None });
     classpath.push(client_override.unwrap_or(client_jar));
 
     let mut logging_arg = None;
     if let Some(log) = version.logging.as_ref().and_then(|l| l.client.as_ref()) {
         let path = paths.assets().join("log_configs").join(&log.file.id);
         logging_arg = Some(log.argument.replace("${path}", &path.display().to_string()));
-        files.push(Download { url: log.file.url.clone(), path, sha1: Some(log.file.sha1.clone()), size: Some(log.file.size) });
+        files.push(Download { url: log.file.url.clone(), path, sha1: Some(log.file.sha1.clone()), sha512: None, size: Some(log.file.size), max_size: None });
     }
 
     let index_ref = version.asset_index.as_ref().context("version has no asset index")?;
     let index_path = paths.assets().join("indexes").join(format!("{}.json", index_ref.id));
-    let index_file = Download { url: index_ref.url.clone(), path: index_path.clone(), sha1: Some(index_ref.sha1.clone()), size: Some(index_ref.size) };
+    let index_file = Download { url: index_ref.url.clone(), path: index_path.clone(), sha1: Some(index_ref.sha1.clone()), sha512: None, size: Some(index_ref.size), max_size: None };
     file_http.ensure_all("metadata", vec![index_file.clone()], Verify::Hash, 1, progress).await?;
     let index: AssetIndex = read_json(&index_path)?;
     let objects = paths.assets().join("objects");
@@ -282,7 +282,9 @@ async fn prepare(
             url: format!("{RESOURCES_URL}/{prefix}/{}", o.hash),
             path: objects.join(prefix).join(&o.hash),
             sha1: Some(o.hash.clone()),
+            sha512: None,
             size: Some(o.size),
+            max_size: None,
         }
     });
 
@@ -486,6 +488,62 @@ mod tests {
         let old: meta::VersionJson = serde_json::from_str(r#"{"id":"1.19.4","arguments":{"game":["--demo"]}}"#).unwrap();
         assert!(supports_quick_play_multiplayer(&modern));
         assert!(!supports_quick_play_multiplayer(&old));
+    }
+
+    #[tokio::test]
+    async fn fully_present_cached_launch_does_not_touch_the_network() {
+        let root = std::env::temp_dir().join(format!("ferro-offline-launch-{}", uuid::Uuid::new_v4().simple()));
+        let paths = Paths { root: root.clone() };
+        let instance = crate::instance::create(
+            &paths,
+            crate::instance::InstanceConfig {
+                name: "offline".into(),
+                minecraft: "1.20.1".into(),
+                loader: crate::instance::Loader::Vanilla,
+                java: crate::instance::JavaSettings::default(),
+                window: None,
+                modpack: None,
+                group: None,
+                created: 0,
+            },
+        )
+        .unwrap();
+
+        let manifest = meta::Manifest {
+            latest: meta::Latest { release: "1.20.1".into(), snapshot: "1.20.1".into() },
+            versions: vec![meta::ManifestEntry {
+                id: "1.20.1".into(),
+                kind: "release".into(),
+                url: "http://127.0.0.1:9/version.json".into(),
+                sha1: "0".repeat(40),
+                release_time: String::new(),
+            }],
+        };
+        write_json(&paths.meta().join("version_manifest_v2.json"), &manifest).unwrap();
+
+        let checked = root.join("checked.bin");
+        std::fs::write(&checked, b"ok").unwrap();
+        let cmd = std::env::var_os("COMSPEC").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        let plan = LaunchPlan {
+            key: plan_key(&instance),
+            java: cmd,
+            java_major: 17,
+            main_class: "offline.Main".into(),
+            jvm_args: vec!["/c".into(), "exit".into(), "0".into()],
+            game_args: vec![],
+            quick_play_multiplayer: false,
+            natives: vec![],
+            check: vec![FileCheck { path: checked, size: Some(2) }],
+        };
+        write_json(&instance.plan_path(), &plan).unwrap();
+        let progress: ProgressFn = std::sync::Arc::new(|_, _, _| {});
+        let auth = LaunchAuth { name: "Offline".into(), uuid: "0".repeat(32), access_token: String::new(), user_type: "offline" };
+        let launched = launch(&crate::download::client(), &paths, &instance, &auth, None, Verify::Size, &progress).await.unwrap();
+        assert!(launched.timings.fast_path);
+        let mut child = launched.child;
+        let _ = child.kill();
+        let _ = child.wait();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

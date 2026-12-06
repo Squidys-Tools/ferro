@@ -29,7 +29,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
-fn extended_path(path: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn extended_path(path: &Path) -> std::io::Result<PathBuf> {
     use std::path::{Component, Prefix};
     let verbatim = matches!(
         path.components().next(),
@@ -246,9 +246,15 @@ fn os_error_is(error: &std::io::Error, codes: &[u32]) -> bool {
     error.raw_os_error().is_some_and(|code| codes.contains(&(code as u32)))
 }
 
+pub(crate) fn rename_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    rename_write_through(from, to)
+}
+
 fn rename_write_through(from: &Path, to: &Path) -> std::io::Result<()> {
-    let from = wide_null(from);
-    let to = wide_null(to);
+    let from = extended_path(from)?;
+    let to = extended_path(to)?;
+    let from = wide_null(&from);
+    let to = wide_null(&to);
     let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
     for attempt in 0..200 {
         if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } != 0 {

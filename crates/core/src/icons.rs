@@ -1,13 +1,14 @@
 //! Project icons. Downloaded once into `<root>/cache/icons`, then decoded (PNG, WebP, JPEG, GIF) and scaled to the
 //! square size the UI asks for, so the UI only ever deals with raw RGBA.
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use image::imageops::FilterType;
 use sha1::{Digest, Sha1};
 
+use crate::download::{self, Download, Verify};
 use crate::paths::Paths;
 
-const MAX_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// `size` x `size` pixels, RGBA8, straight alpha.
 pub struct Icon {
@@ -21,19 +22,35 @@ pub async fn load(http: &reqwest::Client, paths: &Paths, url: &str, size: u32) -
     }
     let size = size.clamp(16, 256);
     let path = paths.root.join("cache").join("icons").join(hex::encode(Sha1::digest(url.as_bytes())));
-    let bytes = match tokio::fs::read(&path).await {
-        Ok(b) => b,
-        Err(_) => {
-            let b = http.get(url).send().await?.error_for_status()?.bytes().await?;
-            if b.len() > MAX_BYTES {
-                bail!("icon is too large ({} bytes)", b.len());
-            }
-            tokio::fs::create_dir_all(path.parent().expect("cache path has a parent")).await?;
-            tokio::fs::write(&path, &b).await?;
-            b.to_vec()
-        }
+    let noop: crate::download::ProgressFn = std::sync::Arc::new(|_, _, _| {});
+    let item = Download {
+        url: url.to_string(),
+        path: path.clone(),
+        sha1: None,
+        sha512: None,
+        size: None,
+        max_size: Some(MAX_BYTES),
     };
-    tokio::task::spawn_blocking(move || decode(&bytes, size)).await?
+    crate::download::ensure_all(http, "icon", vec![item], Verify::Size, 1, &noop).await?;
+    let bytes = tokio::fs::read(&path).await?;
+    if bytes.len() as u64 > MAX_BYTES {
+        bail!("icon is too large ({} bytes)", bytes.len());
+    }
+    let decoded = tokio::task::spawn_blocking(move || decode(&bytes, size)).await?;
+    match decoded {
+        Ok(icon) => Ok(icon),
+        Err(error) => {
+            let _ = tokio::fs::remove_file(&path).await;
+            let name = reqwest::Url::parse(url)
+                .ok()
+                .and_then(|u| u.path_segments()?.rfind(|part| !part.is_empty()).map(str::to_string))
+                .unwrap_or_else(|| "project icon".to_string());
+            let host = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| download::redacted_url(url));
+            Err(anyhow!(
+                "could not download `{name}` from `{host}`: the response was not a supported image: {error}. Try again; if it keeps failing, the project icon is broken."
+            ))
+        }
+    }
 }
 
 pub(crate) fn decode(bytes: &[u8], size: u32) -> Result<Icon> {

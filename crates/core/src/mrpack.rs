@@ -668,8 +668,8 @@ fn read_pack(pack: &Path) -> Result<(Index, HashMap<String, String>)> {
 async fn download_pack(http: &reqwest::Client, paths: &Paths, version: &crate::modrinth::Version, progress: &ProgressFn) -> Result<PathBuf> {
     let file = version.files.iter().find(|f| f.filename.ends_with(".mrpack")).context("modpack version has no .mrpack file")?;
     let pack = store_path(paths, &file.hashes.sha1);
-    let item = Download { url: file.url.clone(), path: pack.clone(), sha1: Some(file.hashes.sha1.clone()), size: Some(file.size) };
-    download::ensure_all(http, "modpack", vec![item], Verify::Size, 1, progress).await?;
+    let item = Download { url: file.url.clone(), path: pack.clone(), sha1: Some(file.hashes.sha1.clone()), sha512: file.hashes.sha512.clone(), size: Some(file.size), max_size: None };
+    download::ensure_all(http, "modpack", vec![item], Verify::Hash, 1, progress).await?;
     Ok(pack)
 }
 
@@ -776,13 +776,13 @@ async fn populate(http: &reqwest::Client, paths: &Paths, instance: &Instance, in
         let rel = safe_relative(&f.path).ok_or_else(|| anyhow!("modpack file has an unsafe path: {}", f.path))?;
         let url = f.downloads.iter().find(|u| allowed_url(u)).ok_or_else(|| anyhow!("{} has no download from an allowed host", f.path))?;
         let sha1 = f.hashes.get("sha1").ok_or_else(|| anyhow!("{} has no sha1", f.path))?;
-        downloads.push(Download { url: url.clone(), path: store_path(paths, sha1), sha1: Some(sha1.clone()), size: Some(f.file_size) });
+        downloads.push(Download { url: url.clone(), path: store_path(paths, sha1), sha1: Some(sha1.clone()), sha512: f.hashes.get("sha512").cloned(), size: Some(f.file_size), max_size: None });
         placements.push((store_path(paths, sha1), instance.game_dir().join(rel)));
     }
     if offline && !downloads.is_empty() {
         bail!("demo data is offline, so modpacks with downloaded files can't be imported");
     }
-    download::ensure_all(http, "modpack files", downloads, Verify::Size, 16, progress).await?;
+    download::ensure_all(http, "modpack files", downloads, Verify::Hash, 16, progress).await?;
     let game = instance.game_dir();
     let pack = mrpack.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<()> {
@@ -826,8 +826,8 @@ pub async fn install_from_modrinth(
     };
     let file = version.files.iter().find(|f| f.filename.ends_with(".mrpack")).context("modpack version has no .mrpack file")?;
     let pack = store_path(paths, &file.hashes.sha1);
-    let item = Download { url: file.url.clone(), path: pack.clone(), sha1: Some(file.hashes.sha1.clone()), size: Some(file.size) };
-    download::ensure_all(http, "modpack", vec![item], Verify::Size, 1, progress).await?;
+    let item = Download { url: file.url.clone(), path: pack.clone(), sha1: Some(file.hashes.sha1.clone()), sha512: file.hashes.sha512.clone(), size: Some(file.size), max_size: None };
+    download::ensure_all(http, "modpack", vec![item], Verify::Hash, 1, progress).await?;
     let mut instance = import(http, paths, &pack, Some(&project.title), false, progress).await?;
     if let Some(info) = instance.config.modpack.as_mut() {
         info.project_id = Some(project.id);
@@ -993,7 +993,9 @@ pub async fn apply_update(
             url: url.clone(),
             path: store_path(paths, sha1),
             sha1: Some(sha1.clone()),
+            sha512: f.hashes.get("sha512").cloned(),
             size: Some(f.file_size),
+            max_size: None,
         });
         placements.push((
             store_path(paths, sha1),
@@ -1002,7 +1004,7 @@ pub async fn apply_update(
         ));
     }
     // Replacement bytes are all in the store before the first instance file is moved.
-    download::ensure_all(http, "modpack files", downloads, Verify::Size, 16, progress).await?;
+    download::ensure_all(http, "modpack files", downloads, Verify::Hash, 16, progress).await?;
 
     let block_instance = instance.clone();
     let game = instance.game_dir();
