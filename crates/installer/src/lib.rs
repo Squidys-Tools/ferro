@@ -8,6 +8,7 @@ pub mod registry;
 pub mod shortcuts;
 pub mod ui;
 pub mod util;
+pub mod winfs;
 
 use anyhow::{Result, bail};
 
