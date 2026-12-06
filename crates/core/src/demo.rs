@@ -999,6 +999,8 @@ fn build_catalog() -> Catalog {
     ];
     let mut minecraft = vec![entry("26.4-snapshot-2", "snapshot", 0), entry("26.4-snapshot-1", "snapshot", 6)];
     minecraft.extend(releases.iter().enumerate().map(|(i, id)| entry(id, "release", 14 + i as u64 * 40)));
+    minecraft.push(entry("1.14.2 Pre-Release 4", "snapshot", 2500));
+    minecraft.push(entry("3D Shareware v1.34", "snapshot", 2600));
     minecraft.push(entry("b1.7.3", "old_beta", 5000));
     let stable = |v: &str, s: bool| LoaderVersion { version: v.into(), stable: s };
     let loaders = HashMap::from([
@@ -1014,7 +1016,7 @@ fn entry(id: &str, kind: &str, days_ago: u64) -> ManifestEntry {
     ManifestEntry {
         id: id.into(),
         kind: kind.into(),
-        url: format!("{HOST}/versions/{id}.json"),
+        url: format!("{HOST}/versions/{}.json", crate::meta::url_path_segment(id)),
         sha1: sha1_hex(id.as_bytes()),
         release_time: date(days_ago),
     }

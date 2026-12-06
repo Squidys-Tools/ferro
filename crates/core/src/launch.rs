@@ -248,7 +248,7 @@ async fn prepare(
             None => {
                 let rel = meta::maven_path(&lib.name)?;
                 let base = lib.url.as_deref().unwrap_or("https://libraries.minecraft.net/");
-                (format!("{}/{rel}", base.trim_end_matches('/')), rel, lib.sha1.clone(), lib.size)
+                (format!("{}/{}", base.trim_end_matches('/'), meta::url_path(&rel)), rel, lib.sha1.clone(), lib.size)
             }
         };
         let path = libraries.join(rel);

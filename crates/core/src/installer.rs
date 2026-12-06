@@ -114,12 +114,13 @@ fn cache_path(paths: &Paths, kind: LoaderKind, minecraft: &str, loader: &str) ->
 }
 
 fn installer_url(kind: LoaderKind, minecraft: &str, loader: &str) -> String {
+    let loader = meta::url_path_segment(loader);
     match kind {
         LoaderKind::NeoForge => format!(
             "https://maven.neoforged.net/releases/net/neoforged/neoforge/{loader}/neoforge-{loader}-installer.jar"
         ),
         LoaderKind::Forge => {
-            let full = format!("{minecraft}-{loader}");
+            let full = format!("{}-{loader}", meta::url_path_segment(minecraft));
             format!(
                 "https://maven.minecraftforge.net/net/minecraftforge/forge/{full}/forge-{full}-installer.jar"
             )
@@ -130,7 +131,7 @@ fn installer_url(kind: LoaderKind, minecraft: &str, loader: &str) -> String {
 
 fn cache_valid(paths: &Paths, path: &Path) -> Option<InstalledLoader> {
     let cache: InstallCache = read_json(path).ok()?;
-    if cache.format != 3 {
+    if cache.format != 3 || version_component("loader profile", &cache.version.id).is_err() {
         return None;
     }
     let mut files = Vec::new();
@@ -210,6 +211,7 @@ pub(crate) async fn install(paths: &Paths, request: &InstallRequest<'_>, progres
         let json_name = json.trim_start_matches('/');
         read_zip_json(&mut archive, json_name).with_context(|| format!("{file_name} has no usable {json_name}"))?
     };
+    version_component("loader profile", &version.id)?;
 
     if let Some(legacy) = legacy {
         extract_legacy_universal(&mut archive, paths, legacy)?;
@@ -1061,6 +1063,18 @@ mod tests {
         assert_eq!(
             installer_url(LoaderKind::Forge, "1.8.9", "11.15.1.2318-1.8.9"),
             "https://maven.minecraftforge.net/net/minecraftforge/forge/1.8.9-11.15.1.2318-1.8.9/forge-1.8.9-11.15.1.2318-1.8.9-installer.jar"
+        );
+    }
+
+    #[test]
+    fn installer_urls_escape_version_spaces() {
+        assert_eq!(
+            installer_url(LoaderKind::Forge, "1.14 Pre-Release 1", "47 example"),
+            "https://maven.minecraftforge.net/net/minecraftforge/forge/1.14%20Pre-Release%201-47%20example/forge-1.14%20Pre-Release%201-47%20example-installer.jar"
+        );
+        assert_eq!(
+            installer_url(LoaderKind::NeoForge, "1.21.1", "21.1 beta"),
+            "https://maven.neoforged.net/releases/net/neoforged/neoforge/21.1%20beta/neoforge-21.1%20beta-installer.jar"
         );
     }
 }

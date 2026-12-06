@@ -108,9 +108,20 @@ impl Loader {
 
 /// A version that can be used as one literal path or URL component.
 pub(crate) fn version_component(kind: &str, value: &str) -> Result<()> {
+    const MAX_LEN: usize = 128;
+    let stem = value.split('.').next().unwrap_or(value).trim_end_matches(' ').to_ascii_uppercase();
+    let reserved_device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].into_iter().any(|prefix| {
+            stem.strip_prefix(prefix).is_some_and(|suffix| suffix.len() == 1 && suffix.bytes().all(|b| b.is_ascii_digit() && b != b'0'))
+        });
     let safe = !value.is_empty()
+        && value.len() <= MAX_LEN
+        && value.trim() == value
         && !value.starts_with('.')
-        && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'));
+        && !value.ends_with('.')
+        && !value.contains("..")
+        && !reserved_device
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '+' | '-'));
     if !safe {
         bail!("unsafe {kind} version `{value}`");
     }
@@ -315,12 +326,69 @@ mod tests {
 
     #[test]
     fn version_components_are_single_safe_components() {
-        for good in ["1.21.1", "47.4.29", "11.15.1.2318-1.8.9", "21.1.268", "0.16.10+build.1"] {
+        for good in [
+            "1.21.1",
+            "47.4.29",
+            "11.15.1.2318-1.8.9",
+            "21.1.268",
+            "0.16.10+build.1",
+            "1.14 Pre-Release 1",
+            "1.14.2 Pre-Release 4",
+            "3D Shareware v1.34",
+        ] {
             assert!(version_component("test", good).is_ok(), "{good}");
         }
-        for bad in ["", ".hidden", "../x", "x/y", r"x\y", "x:y", r"x\..\..\..\instances\seed\minecraft\seed"] {
-            assert!(version_component("test", bad).is_err(), "{bad}");
+        let absurdly_long = "x".repeat(129);
+        for bad in [
+            "",
+            " ",
+            ".hidden",
+            "trailing ",
+            "trailing.",
+            "..",
+            "../x",
+            "x..y",
+            "x/y",
+            "COM\u{00B9}",
+            "LPT\u{00B2}",
+            "LPT\u{00B3}",
+            "1.21\u{2024}1",
+            "caf\u{00E9}",
+            r"x\y",
+            "x:y",
+            "x?y",
+            "x;y",
+            "${classpath}",
+            "x\0y",
+            "x\ny",
+            "CON",
+            "com1.txt",
+            absurdly_long.as_str(),
+            r"x\..\..\..\instances\seed\minecraft\seed",
+        ] {
+            assert!(version_component("test", bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn create_accepts_mojang_versions_with_spaces() {
+        let root = std::env::temp_dir().join(format!("ferro-create-space-{}", uuid::Uuid::new_v4().simple()));
+        let paths = Paths { root: root.clone() };
+        for minecraft in ["1.14 Pre-Release 1", "3D Shareware v1.34"] {
+            let config = InstanceConfig {
+                name: format!("space {minecraft}"),
+                minecraft: minecraft.into(),
+                loader: Loader::Vanilla,
+                java: JavaSettings::default(),
+                window: None,
+                modpack: None,
+                group: None,
+                created: 0,
+            };
+            let instance = create(&paths, config).unwrap();
+            assert_eq!(instance.config.minecraft, minecraft);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
