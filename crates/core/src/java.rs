@@ -94,7 +94,7 @@ pub(crate) async fn ensure_runtime(http: &ExecutableClient, paths: &Paths, compo
 
     let (dir, manifest_sha, files) = download_plan(http, paths, component).await?;
     http.ensure_all("java", files, Verify::Size, 32, progress).await?;
-    std::fs::write(dir.join(MARKER), manifest_sha)?;
+    crate::fs::write_atomic(&dir.join(MARKER), manifest_sha.as_bytes())?;
     Ok(javaw)
 }
 
@@ -102,7 +102,7 @@ pub(crate) async fn ensure_runtime(http: &ExecutableClient, paths: &Paths, compo
 pub(crate) async fn repair_runtime(http: &ExecutableClient, paths: &Paths, component: &str, progress: &ProgressFn) -> Result<()> {
     let (dir, manifest_sha, files) = download_plan(http, paths, component).await?;
     http.ensure_all("java", files, Verify::Hash, 32, progress).await?;
-    std::fs::write(dir.join(MARKER), manifest_sha)?;
+    crate::fs::write_atomic(&dir.join(MARKER), manifest_sha.as_bytes())?;
     Ok(())
 }
 

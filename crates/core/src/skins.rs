@@ -108,7 +108,7 @@ pub fn add_image(paths: &Paths, name: &str, image: &RgbaImage, model: Option<Ski
     std::fs::create_dir_all(out.parent().expect("skin path has a parent"))?;
     let mut png = Vec::new();
     image::DynamicImage::ImageRgba8(processed).write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)?;
-    std::fs::write(&out, png).with_context(|| format!("writing {}", out.display()))?;
+    crate::fs::write_atomic(&out, &png).with_context(|| format!("writing {}", out.display()))?;
     library.skins.push(entry.clone());
     save(paths, &library)?;
     Ok((library, entry))

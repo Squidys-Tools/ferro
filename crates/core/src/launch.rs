@@ -438,7 +438,7 @@ fn extract_natives(plan: &LaunchPlan, instance: &Instance) -> Result<()> {
     for jar in &plan.natives {
         extract_jar(&jar.path, &dir, &jar.exclude).with_context(|| format!("extracting {}", jar.path.display()))?;
     }
-    std::fs::write(marker, &plan.key)?;
+    crate::fs::write_atomic(&marker, plan.key.as_bytes())?;
     Ok(())
 }
 

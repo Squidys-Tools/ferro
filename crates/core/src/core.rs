@@ -202,7 +202,8 @@ impl Core {
     pub fn update_config(&self, edit: impl FnOnce(&mut Config)) -> Result<Config> {
         let mut config = self.config.lock().expect("config lock");
         edit(&mut config);
-        std::fs::write(self.paths.config(), toml::to_string_pretty(&*config)?)?;
+        let bytes = toml::to_string_pretty(&*config)?;
+        crate::fs::write_atomic(&self.paths.config(), bytes.as_bytes())?;
         Ok(config.clone())
     }
 

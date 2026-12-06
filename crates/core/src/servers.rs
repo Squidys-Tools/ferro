@@ -98,9 +98,8 @@ fn read_document(instance: &Instance) -> Result<Document> {
 fn write_document(instance: &Instance, document: &Document) -> Result<()> {
     let path = path(instance);
     std::fs::create_dir_all(path.parent().expect("servers.dat has a parent"))?;
-    let tmp = path.with_extension("dat.tmp");
-    std::fs::write(&tmp, document.write()?)?;
-    std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
+    let bytes = document.write()?;
+    crate::fs::write_atomic(&path, &bytes).with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
 }
 

@@ -535,9 +535,8 @@ impl UpdateBackup {
                 if *existed {
                     let src = backup.instance_dir.join(name);
                     let dst = backup.dir.join("meta").join(name);
-                    let tmp = dst.with_extension("part");
-                    std::fs::copy(&src, &tmp)?;
-                    std::fs::rename(&tmp, &dst)?;
+                    let bytes = std::fs::read(&src)?;
+                    crate::fs::write_atomic(&dst, &bytes)?;
                 }
             }
             let mut paths: Vec<&String> = touched.iter().collect();
