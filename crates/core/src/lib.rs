@@ -5,6 +5,7 @@ pub mod core;
 pub mod demo;
 pub mod download;
 pub mod duplicate;
+mod fs;
 pub mod gc;
 pub mod icons;
 pub mod instance;

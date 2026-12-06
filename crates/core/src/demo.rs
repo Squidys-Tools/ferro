@@ -772,7 +772,8 @@ pub fn generate(root: &Path, force: bool) -> Result<Summary> {
     }
 
     let config = Config { demo: true, on_launch: OnLaunch::KeepOpen, ..Config::default() };
-    std::fs::write(paths.config(), toml::to_string_pretty(&config)?)?;
+    let config_text = toml::to_string_pretty(&config)?;
+    crate::fs::write_atomic(&paths.config(), config_text.as_bytes())?;
 
     let names = ["DemoPlayer", "Alex_Builds", "x", "Sixteen_Chars_16"];
     let accounts: Vec<auth::Account> = names.iter().map(|n| auth::offline(n)).collect();

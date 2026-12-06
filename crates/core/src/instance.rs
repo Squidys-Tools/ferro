@@ -218,18 +218,8 @@ impl Instance {
         std::fs::create_dir_all(&self.dir)?;
         // Replace by rename so a crash mid-write never leaves an unreadable `instance.toml` that hides the instance.
         // Each save gets its own temp file so two writers can't publish each other's half-written file.
-        let tmp = self.dir.join(format!("instance.toml.{}.tmp", uuid::Uuid::new_v4().simple()));
         let text = toml::to_string_pretty(&self.config)?;
-        let written = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))
-            .and_then(|_| std::fs::rename(&tmp, self.dir.join(CONFIG_FILE)));
-        if written.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        written?;
+        crate::fs::write_atomic(&self.dir.join(CONFIG_FILE), text.as_bytes())?;
         Ok(())
     }
 
@@ -241,7 +231,8 @@ impl Instance {
     pub fn update_stats(&self, edit: impl FnOnce(&mut PlayStats)) -> Result<PlayStats> {
         let mut stats = self.stats();
         edit(&mut stats);
-        std::fs::write(self.dir.join(STATS_FILE), serde_json::to_vec(&stats)?)?;
+        let bytes = serde_json::to_vec(&stats)?;
+        crate::fs::write_atomic(&self.dir.join(STATS_FILE), &bytes)?;
         Ok(stats)
     }
 }

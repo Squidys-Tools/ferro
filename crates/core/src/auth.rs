@@ -48,7 +48,8 @@ impl AccountStore {
 
     pub fn save(&self, paths: &Paths) -> Result<()> {
         std::fs::create_dir_all(&paths.root)?;
-        std::fs::write(paths.accounts(), crate::win::protect(&serde_json::to_vec(self)?)?)?;
+        let bytes = crate::win::protect(&serde_json::to_vec(self)?)?;
+        crate::fs::write_atomic(&paths.accounts(), &bytes)?;
         Ok(())
     }
 
