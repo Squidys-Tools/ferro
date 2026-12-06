@@ -485,6 +485,14 @@ pub fn same_process_path(a: &Path, b: &Path) -> bool {
     canonical_path_form(a) == canonical_path_form(b)
 }
 
+pub fn process_path_is_within(path: &Path, root: &Path) -> bool {
+    let path = canonical_path_form(path);
+    let root = canonical_path_form(root);
+    path.len() > root.len()
+        && path.starts_with(&root)
+        && path.as_bytes().get(root.len()) == Some(&b'\\')
+}
+
 fn canonical_path_form(path: &Path) -> String {
     let canonical = canonicalize_path(path).unwrap_or_else(|_| without_extended_prefix(path));
     normalize_process_path(&canonical)

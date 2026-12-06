@@ -9,10 +9,36 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 
-use crate::paths::same_process_path;
+use crate::paths::{process_path_is_within, same_process_path};
 use crate::util::string_from_wide;
 
 pub fn running_processes_using(exe: &Path) -> Result<Vec<u32>> {
+    Ok(running_processes_using_any(&[exe])?
+        .into_iter()
+        .map(|(_, pid)| pid)
+        .collect())
+}
+
+pub fn running_processes_using_any(exes: &[&Path]) -> Result<Vec<(usize, u32)>> {
+    let mut out = Vec::new();
+    for (pid, image) in process_images()? {
+        for (index, exe) in exes.iter().enumerate() {
+            if same_process_path(&image, exe) {
+                out.push((index, pid));
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn running_processes_under(root: &Path) -> Result<Vec<(u32, std::path::PathBuf)>> {
+    Ok(process_images()?
+        .into_iter()
+        .filter(|(_, image)| process_path_is_within(image, root))
+        .collect())
+}
+
+fn process_images() -> Result<Vec<(u32, std::path::PathBuf)>> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         return Err(std::io::Error::last_os_error()).context("couldn't list running processes");
@@ -26,10 +52,8 @@ pub fn running_processes_using(exe: &Path) -> Result<Vec<u32>> {
     };
     let mut has_entry = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
     while has_entry {
-        if let Some(image) = process_image(entry.th32ProcessID)
-            && same_process_path(&image, exe)
-        {
-            out.push(entry.th32ProcessID);
+        if let Some(image) = process_image(entry.th32ProcessID) {
+            out.push((entry.th32ProcessID, image));
         }
         has_entry = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
     }

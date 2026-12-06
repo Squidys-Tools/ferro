@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod args;
 pub mod install;
+mod install_lock;
 pub mod manifest;
 pub mod paths;
 pub mod processes;

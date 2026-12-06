@@ -1,24 +1,25 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
 
 use crate::archive::{PayloadEntry, validate_archive_path};
+use crate::install_lock::InstallLock;
 use crate::manifest::{
-    InstallManifest, MANIFEST_NAME, UNINSTALLER_NAME, manifest_text, obsolete_files,
-    parse_manifest,
+    InstallManifest, MANIFEST_NAME, UNINSTALLER_NAME, manifest_text, parse_manifest,
 };
 use crate::paths::{
     data_root, is_plausible_ferro_data_root, same_process_path, validate_install_dir,
 };
-use crate::processes::refuse_if_running;
+use crate::processes::running_processes_under;
 use crate::registry;
 use crate::shortcuts;
 use crate::util::{string_from_wide, wide, wide_path};
-use crate::winfs::SecureDir;
+use crate::winfs::{SecureDir, is_backup_file_name, is_write_temp_file_name};
 
 pub type Progress<'a> = dyn FnMut(&str, usize, usize) + 'a;
 
@@ -28,6 +29,7 @@ pub struct FileInstallOutcome {
     pub upgraded_from: Option<String>,
     pub files: Vec<String>,
     pub installed_bytes: u64,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +38,7 @@ pub struct InstallOutcome {
     pub upgraded_from: Option<String>,
     pub installed_files: usize,
     pub installed_bytes: u64,
+    pub warnings: Vec<String>,
 }
 
 fn read_manifest_secure(secure: &SecureDir) -> Result<Option<InstallManifest>> {
@@ -52,6 +55,495 @@ fn write_manifest_secure(secure: &SecureDir, version: &str, files: &[String]) ->
     secure.write_file(MANIFEST_NAME, text.as_bytes())
 }
 
+fn write_manifest_value_secure(secure: &SecureDir, manifest: &InstallManifest) -> Result<()> {
+    write_manifest_secure(secure, &manifest.version, &manifest.files)
+}
+
+const UPGRADE_JOURNAL_NAME: &str = ".ferro-upgrade.json";
+const UPGRADE_JOURNAL_FORMAT: u32 = 1;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum UpgradeJournalState {
+    Switching,
+    RollingBack,
+    FilesSwitched,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct UpgradeJournalEntry {
+    target: String,
+    staged: Option<String>,
+    backup: String,
+    had_target: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct UpgradeJournal {
+    format: u32,
+    state: UpgradeJournalState,
+    id: String,
+    entries: Vec<UpgradeJournalEntry>,
+    old_manifest: Option<InstallManifest>,
+    new_manifest: InstallManifest,
+}
+
+fn validate_journal_manifest(manifest: &InstallManifest) -> Result<()> {
+    for file in &manifest.files {
+        validate_archive_path(file)
+            .map_err(|error| anyhow!("upgrade journal has an unsafe manifest entry: {error}"))?;
+    }
+    Ok(())
+}
+
+fn validate_upgrade_journal(journal: &UpgradeJournal) -> Result<()> {
+    if journal.format != UPGRADE_JOURNAL_FORMAT {
+        bail!("upgrade journal has unsupported format {}", journal.format);
+    }
+    if journal.entries.is_empty() {
+        bail!("upgrade journal has no file entries");
+    }
+    validate_journal_manifest(&journal.new_manifest)?;
+    if let Some(old) = &journal.old_manifest {
+        validate_journal_manifest(old)?;
+    }
+
+    let mut targets = BTreeSet::new();
+    let mut temporaries = BTreeSet::new();
+    for entry in &journal.entries {
+        validate_archive_path(&entry.target)
+            .map_err(|error| anyhow!("upgrade journal has an unsafe target entry: {error}"))?;
+        validate_archive_path(&entry.backup)
+            .map_err(|error| anyhow!("upgrade journal has an unsafe backup entry: {error}"))?;
+        if let Some(staged) = &entry.staged {
+            validate_archive_path(staged)
+                .map_err(|error| anyhow!("upgrade journal has an unsafe staged entry: {error}"))?;
+            if !is_write_temp_file_name(archive_leaf(staged)) {
+                bail!("upgrade journal staged path {staged:?} is not an installer temporary file");
+            }
+            if !temporaries.insert(staged.clone()) {
+                bail!("upgrade journal uses staged path {staged:?} more than once");
+            }
+        }
+        if !is_backup_file_name(archive_leaf(&entry.backup)) {
+            bail!(
+                "upgrade journal backup path {:?} is not an installer backup file",
+                entry.backup
+            );
+        }
+        if !targets.insert(entry.target.clone()) {
+            bail!(
+                "upgrade journal mentions target {:?} more than once",
+                entry.target
+            );
+        }
+        if !temporaries.insert(entry.backup.clone()) {
+            bail!(
+                "upgrade journal uses backup path {:?} more than once",
+                entry.backup
+            );
+        }
+    }
+    Ok(())
+}
+
+fn archive_leaf(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn read_upgrade_journal(secure: &SecureDir) -> Result<Option<UpgradeJournal>> {
+    let Some(bytes) = secure.read_file(UPGRADE_JOURNAL_NAME)? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("upgrade journal {UPGRADE_JOURNAL_NAME} is not UTF-8"))?;
+    let journal: UpgradeJournal = serde_json::from_str(&text)
+        .with_context(|| format!("upgrade journal {UPGRADE_JOURNAL_NAME} is invalid"))?;
+    validate_upgrade_journal(&journal)?;
+    Ok(Some(journal))
+}
+
+fn write_upgrade_journal(secure: &SecureDir, journal: &UpgradeJournal) -> Result<()> {
+    let text =
+        serde_json::to_string_pretty(journal).context("couldn't serialize the upgrade journal")?;
+    secure.write_file(UPGRADE_JOURNAL_NAME, text.as_bytes())
+}
+
+fn backup_path(target: &str, id: &str, index: usize) -> String {
+    let name = format!(".ferro-backup-{id}-{index}.tmp");
+    if let Some((parent, _)) = target.rsplit_once('/') {
+        format!("{parent}/{name}")
+    } else {
+        name
+    }
+}
+
+/// Refuses process images running from the install tree. Windows can report a renamed running
+/// image by either its original target path or its moved-aside `.ferro-backup-*` path; both are
+/// inside the install tree, so this prefix check catches either form. A process can still start
+/// after this preflight, and a DLL can be loaded by a host executable outside the install tree;
+/// Windows permits those images to be renamed aside, so setup accepts that replace-while-running
+/// race and treats their undeletable backups as deferred cleanup rather than failing the committed
+/// upgrade. Setup never terminates another process.
+fn refuse_running_from_target(target: &Path) -> Result<()> {
+    let current = std::process::id();
+    let running = running_processes_under(target)?
+        .into_iter()
+        .filter(|(pid, _)| *pid != current)
+        .map(|(pid, image)| format!("{} (pid {pid})", image.display()))
+        .collect::<Vec<_>>();
+    if running.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "Ferro is currently running from this installation: {}. Close it, then run setup again.",
+        running.join("; ")
+    )
+}
+
+fn ensure_files_replaceable(secure: &SecureDir, targets: &BTreeSet<String>) -> Result<()> {
+    for file in targets
+        .iter()
+        .map(String::as_str)
+        .chain([MANIFEST_NAME, UPGRADE_JOURNAL_NAME])
+    {
+        secure.ensure_replaceable(file).with_context(|| {
+            format!(
+                "{file} is locked or cannot be replaced; close every running Ferro process, then run setup again"
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn cleanup_staged_files(secure: &SecureDir, journal: &UpgradeJournal) {
+    for entry in &journal.entries {
+        if let Some(staged) = &entry.staged {
+            let _ = secure.delete_file_or_link(staged);
+        }
+    }
+    cleanup_empty_dirs(
+        secure,
+        journal.entries.iter().map(|entry| entry.target.as_str()),
+    );
+}
+
+fn restore_journal_manifest(secure: &SecureDir, journal: &UpgradeJournal) -> Result<()> {
+    let live = read_manifest_secure(secure)?;
+    if live == journal.old_manifest {
+        return Ok(());
+    }
+    if let Some(old) = &journal.old_manifest {
+        write_manifest_value_secure(secure, old)
+    } else {
+        secure.delete_file_or_link(MANIFEST_NAME)?;
+        Ok(())
+    }
+}
+
+fn rollback_journal(secure: &SecureDir, journal: &UpgradeJournal) -> Result<()> {
+    rollback_journal_impl(secure, journal, None)
+}
+
+fn rollback_journal_impl(
+    secure: &SecureDir,
+    journal: &UpgradeJournal,
+    failure: Option<FailureInjection>,
+) -> Result<()> {
+    let mut errors = Vec::new();
+    for (rollback_index, entry) in journal.entries.iter().rev().enumerate() {
+        if failure.and_then(|failure| failure.crash_rollback) == Some(rollback_index) {
+            panic!("injected upgrade crash during rollback {rollback_index}");
+        }
+        match secure.rename_file_if_exists(&entry.backup, &entry.target, true) {
+            Ok(true) => {}
+            Ok(false) => {
+                // A missing backup means this target had not been moved yet. If the target did not
+                // exist before the upgrade, only a newly installed replacement should be removed.
+                if !entry.had_target
+                    && entry.staged.is_some()
+                    && let Err(error) = secure.delete_file_or_link(&entry.target)
+                {
+                    errors.push(format!(
+                        "couldn't remove new file {}: {error:#}",
+                        entry.target
+                    ));
+                }
+            }
+            Err(error) => errors.push(format!(
+                "couldn't restore {} from {}: {error:#}",
+                entry.target, entry.backup
+            )),
+        }
+        if let Some(staged) = &entry.staged
+            && let Err(error) = secure.delete_file_or_link(staged)
+        {
+            errors.push(format!("couldn't remove staged file {staged}: {error:#}"));
+        }
+    }
+
+    if let Err(error) = restore_journal_manifest(secure, journal) {
+        errors.push(format!("couldn't restore the install manifest: {error:#}"));
+    }
+    cleanup_empty_dirs(
+        secure,
+        journal.entries.iter().map(|entry| entry.target.as_str()),
+    );
+    if !errors.is_empty() {
+        bail!(errors.join("\n"));
+    }
+    secure
+        .delete_file_or_link(UPGRADE_JOURNAL_NAME)
+        .context("couldn't remove the upgrade journal after rollback")?;
+    Ok(())
+}
+
+fn cleanup_committed_journal(secure: &SecureDir, journal: &UpgradeJournal) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for entry in &journal.entries {
+        if let Err(error) = secure.delete_file_or_link(&entry.backup) {
+            warnings.push(format!(
+                "couldn't remove backup {}: {error:#}; setup will try again later",
+                entry.backup
+            ));
+        }
+        if let Some(staged) = &entry.staged
+            && let Err(error) = secure.delete_file_or_link(staged)
+        {
+            warnings.push(format!(
+                "couldn't remove staged file {staged}: {error:#}; setup will try again later"
+            ));
+        }
+    }
+    if let Err(error) = secure.delete_file_or_link(UPGRADE_JOURNAL_NAME) {
+        warnings.push(format!(
+            "couldn't remove the upgrade journal: {error:#}; setup will finish cleanup later"
+        ));
+    }
+    cleanup_empty_dirs(
+        secure,
+        journal.entries.iter().map(|entry| entry.target.as_str()),
+    );
+    warnings
+}
+
+fn recover_interrupted_upgrade(secure: &SecureDir) -> Result<Vec<String>> {
+    let Some(journal) = read_upgrade_journal(secure)? else {
+        return Ok(Vec::new());
+    };
+    match journal.state {
+        UpgradeJournalState::Switching | UpgradeJournalState::RollingBack => {
+            rollback_journal(secure, &journal)
+                .context("couldn't finish restoring the previous installation")?;
+            Ok(Vec::new())
+        }
+        UpgradeJournalState::FilesSwitched => {
+            write_manifest_value_secure(secure, &journal.new_manifest)
+                .context("couldn't finish writing the install manifest")?;
+            Ok(cleanup_committed_journal(secure, &journal))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailurePoint {
+    WriteJournal,
+    Backup(usize),
+    Install(usize),
+    WriteFilesSwitched,
+    WriteManifest,
+    CrashBackup(usize),
+    CrashInstall(usize),
+    CrashAfterFilesSwitched,
+    CrashAfterManifest,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FailureInjection {
+    point: Option<FailurePoint>,
+    crash_rollback: Option<usize>,
+    lock_backup_after_commit: Option<usize>,
+}
+
+#[cfg(test)]
+impl FailureInjection {
+    fn at(point: FailurePoint) -> Self {
+        Self {
+            point: Some(point),
+            ..Self::default()
+        }
+    }
+}
+
+fn injected_failure(point: FailurePoint) -> anyhow::Error {
+    anyhow!("injected test failure at {point:?}")
+}
+
+fn failure_hit(failure: Option<FailureInjection>, point: FailurePoint) -> bool {
+    failure.and_then(|failure| failure.point) == Some(point)
+}
+
+fn switch_files(
+    secure: &SecureDir,
+    journal: &mut UpgradeJournal,
+    failure: Option<FailureInjection>,
+) -> Result<()> {
+    for (index, entry) in journal.entries.iter_mut().enumerate() {
+        if failure_hit(failure, FailurePoint::CrashBackup(index)) {
+            panic!("injected upgrade crash at backup {index}");
+        }
+        if failure_hit(failure, FailurePoint::Backup(index)) {
+            return Err(injected_failure(FailurePoint::Backup(index)));
+        }
+        entry.had_target = secure
+            .rename_file_if_exists(&entry.target, &entry.backup, false)
+            .with_context(|| format!("couldn't move {} aside as a backup", entry.target))?;
+    }
+
+    // A target can appear or disappear between the preflight and its rename. Persist the actual
+    // backup results before any new file is exposed at a target. If setup crashes while moving
+    // old files aside, no replacement has been installed yet, so the earlier conservative journal
+    // is still sufficient; after this write, rollback knows exactly which targets need removal.
+    write_upgrade_journal(secure, journal)
+        .context("couldn't record the backup results in the upgrade journal")?;
+
+    let mut install_index = 0usize;
+    for entry in &journal.entries {
+        let Some(staged) = &entry.staged else {
+            continue;
+        };
+        if failure_hit(failure, FailurePoint::CrashInstall(install_index)) {
+            panic!("injected upgrade crash at install {install_index}");
+        }
+        if failure_hit(failure, FailurePoint::Install(install_index)) {
+            return Err(injected_failure(FailurePoint::Install(install_index)));
+        }
+        secure
+            .rename_file(staged, &entry.target, true)
+            .with_context(|| format!("couldn't move the staged file into {}", entry.target))?;
+        install_index += 1;
+    }
+    Ok(())
+}
+
+fn rollback_after_failure(
+    secure: &SecureDir,
+    journal: &UpgradeJournal,
+    error: anyhow::Error,
+    failure: Option<FailureInjection>,
+) -> anyhow::Error {
+    match rollback_journal_impl(secure, journal, failure) {
+        Ok(()) => anyhow!("{error:#}\nThe previous installation was restored."),
+        Err(rollback) => anyhow!(
+            "upgrade failed: {error:#}\nrollback failed: {rollback:#}\nRun setup again after closing Ferro; it will finish restoring the previous installation."
+        ),
+    }
+}
+
+fn rollback_after_committed_failure(
+    secure: &SecureDir,
+    journal: &UpgradeJournal,
+    error: anyhow::Error,
+    failure: Option<FailureInjection>,
+) -> anyhow::Error {
+    let mut rolling_back = journal.clone();
+    rolling_back.state = UpgradeJournalState::RollingBack;
+    if let Err(mark) = write_upgrade_journal(secure, &rolling_back) {
+        return anyhow!(
+            "upgrade failed: {error:#}\ncouldn't mark the upgrade journal for rollback: {mark:#}\nThe committed file switch was left in place; run setup again to finish the upgrade."
+        );
+    }
+    rollback_after_failure(secure, &rolling_back, error, failure)
+}
+
+#[cfg(test)]
+fn hold_backup_for_test(secure: &SecureDir, backup: &str) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    let mut path = secure.path().to_path_buf();
+    for part in backup.split('/') {
+        path.push(part);
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(path)
+        .ok()
+}
+
+#[cfg(not(test))]
+fn hold_backup_for_test(_secure: &SecureDir, _backup: &str) -> Option<std::fs::File> {
+    None
+}
+
+fn execute_upgrade_transaction(
+    secure: &SecureDir,
+    journal: &UpgradeJournal,
+    failure: Option<FailureInjection>,
+) -> Result<Vec<String>> {
+    let initial_write = if failure_hit(failure, FailurePoint::WriteJournal) {
+        Err(injected_failure(FailurePoint::WriteJournal))
+    } else {
+        write_upgrade_journal(secure, journal)
+    };
+    if let Err(error) = initial_write {
+        cleanup_staged_files(secure, journal);
+        return Err(error)
+            .context("couldn't prepare the upgrade journal; no installed files were changed");
+    }
+
+    let mut working = journal.clone();
+    if let Err(error) = switch_files(secure, &mut working, failure) {
+        return Err(rollback_after_failure(secure, &working, error, failure));
+    }
+
+    let mut switched = working.clone();
+    switched.state = UpgradeJournalState::FilesSwitched;
+    let switched_write = if failure_hit(failure, FailurePoint::WriteFilesSwitched) {
+        Err(injected_failure(FailurePoint::WriteFilesSwitched))
+    } else {
+        write_upgrade_journal(secure, &switched)
+    };
+    if let Err(error) = switched_write {
+        return Err(rollback_after_failure(secure, &working, error, failure));
+    }
+    if failure_hit(failure, FailurePoint::CrashAfterFilesSwitched) {
+        panic!("injected upgrade crash after the file switch");
+    }
+
+    let manifest_write = if failure_hit(failure, FailurePoint::WriteManifest) {
+        Err(injected_failure(FailurePoint::WriteManifest))
+    } else {
+        write_manifest_value_secure(secure, &journal.new_manifest)
+    };
+    if let Err(error) = manifest_write {
+        return Err(rollback_after_committed_failure(
+            secure, &working, error, failure,
+        ));
+    }
+    if failure_hit(failure, FailurePoint::CrashAfterManifest) {
+        panic!("injected upgrade crash after the manifest write");
+    }
+
+    let _backup_lock = failure
+        .and_then(|failure| failure.lock_backup_after_commit)
+        .and_then(|index| switched.entries.get(index))
+        .and_then(|entry| hold_backup_for_test(secure, &entry.backup));
+    Ok(cleanup_committed_journal(secure, &switched))
+}
+
+fn cleanup_staged_paths(
+    secure: &SecureDir,
+    staged: &BTreeMap<String, String>,
+    targets: &BTreeSet<String>,
+) {
+    for path in staged.values() {
+        let _ = secure.delete_file_or_link(path);
+    }
+    cleanup_empty_dirs(secure, targets.iter().map(String::as_str));
+}
+
 /// Writes payload files, the uninstaller copy and the install manifest. This function performs no registry or shell integration,
 /// which keeps it testable without touching the user machine.
 pub fn install_files(
@@ -61,60 +553,170 @@ pub fn install_files(
     version: &str,
     progress: &mut Progress<'_>,
 ) -> Result<FileInstallOutcome> {
+    install_files_impl(payload, target, uninstaller_source, version, progress, None)
+}
+
+fn install_files_impl(
+    payload: &[PayloadEntry],
+    target: &Path,
+    uninstaller_source: &Path,
+    version: &str,
+    progress: &mut Progress<'_>,
+    failure: Option<FailureInjection>,
+) -> Result<FileInstallOutcome> {
+    let target = validate_install_dir(target)?;
+    let _lock = InstallLock::acquire(&target)?;
+    install_files_transaction(
+        payload,
+        &target,
+        uninstaller_source,
+        version,
+        progress,
+        failure,
+    )
+}
+
+fn install_files_transaction(
+    payload: &[PayloadEntry],
+    target: &Path,
+    uninstaller_source: &Path,
+    version: &str,
+    progress: &mut Progress<'_>,
+    failure: Option<FailureInjection>,
+) -> Result<FileInstallOutcome> {
     if payload.is_empty() {
         bail!("this setup executable contains no payload; build it with scripts/release.ps1");
     }
-    let target = validate_install_dir(target)?;
-    let secure = SecureDir::create_or_open(&target)?;
+    let secure = SecureDir::create_or_open(target)?;
     let target = secure.path().to_path_buf();
 
+    // A previous setup may have died after staging or in the middle of the file switch. Finish its
+    // rollback or roll-forward before starting a new transaction, then remove pre-journal temp files
+    // and committed backups that could not be deleted while their images were still running.
+    let mut warnings = recover_interrupted_upgrade(&secure)?;
+    let cleanup = secure
+        .cleanup_installer_temps()
+        .context("couldn't clean installer temporary files")?;
+    cleanup_empty_dirs(&secure, cleanup.removed_files.iter().map(String::as_str));
+    warnings.extend(cleanup.warnings);
+
     let old = read_manifest_secure(&secure)?;
+    let upgraded_from = old.as_ref().map(|manifest| manifest.version.clone());
     let mut files: Vec<String> = payload.iter().map(|entry| entry.path.clone()).collect();
     files.push(UNINSTALLER_NAME.to_string());
     files.sort();
     files.dedup();
 
-    if let Some(old) = &old {
-        let obsolete = obsolete_files(&old.files, &files);
-        for file in &obsolete {
-            remove_listed_file(&secure, file)?;
-        }
-        cleanup_empty_dirs(&secure, obsolete.iter().map(String::as_str));
-    }
-
-    let total = payload.len() + 2;
-    let mut done = 0;
-    let mut installed_bytes = 0u64;
-    for entry in payload {
-        progress(&format!("Installing {}", entry.path), done, total);
-        secure.write_file(&entry.path, &entry.data)?;
-        installed_bytes += entry.data.len() as u64;
-        done += 1;
-    }
-
-    progress("Installing uninstaller", done, total);
+    let mut inputs: BTreeMap<String, &[u8]> = payload
+        .iter()
+        .map(|entry| (entry.path.clone(), entry.data.as_slice()))
+        .collect();
     let uninstaller = target.join(UNINSTALLER_NAME);
-    if !same_process_path(uninstaller_source, &uninstaller) {
-        let data = std::fs::read(uninstaller_source).with_context(|| {
+    let copy_uninstaller = !same_process_path(uninstaller_source, &uninstaller);
+    let uninstaller_data = if copy_uninstaller {
+        Some(std::fs::read(uninstaller_source).with_context(|| {
             format!(
                 "couldn't read the uninstaller source {}",
                 uninstaller_source.display()
             )
-        })?;
-        installed_bytes += data.len() as u64;
-        secure.write_file(UNINSTALLER_NAME, &data)?;
+        })?)
+    } else {
+        None
+    };
+    if let Some(data) = &uninstaller_data {
+        inputs.insert(UNINSTALLER_NAME.to_string(), data.as_slice());
     }
-    done += 1;
+    let installed_bytes = inputs.values().map(|data| data.len() as u64).sum();
 
-    progress("Writing install manifest", done, total);
-    write_manifest_secure(&secure, version, &files)?;
+    let mut transaction_targets: BTreeSet<String> = files.iter().cloned().collect();
+    if let Some(old) = &old {
+        transaction_targets.extend(old.files.iter().cloned());
+    }
+    // When uninstall.exe is itself the running setup executable it is deliberately not replaced.
+    // Moving it away as a backup would leave the new install without an uninstaller, so that one
+    // already-live file is outside the transaction (matching the previous installer's behaviour).
+    if !copy_uninstaller && !payload.iter().any(|entry| entry.path == UNINSTALLER_NAME) {
+        transaction_targets.remove(UNINSTALLER_NAME);
+    }
+
+    refuse_running_from_target(&target)?;
+    ensure_files_replaceable(&secure, &transaction_targets)?;
+
+    let total = inputs.len() + 2;
+    let mut done = 0usize;
+    let mut staged: BTreeMap<String, String> = BTreeMap::new();
+    for (path, data) in &inputs {
+        progress(&format!("Installing {path}"), done, total);
+        match secure.write_temp_file(path, data) {
+            Ok(temp) => {
+                staged.insert(path.clone(), temp);
+                done += 1;
+            }
+            Err(error) => {
+                cleanup_staged_paths(&secure, &staged, &transaction_targets);
+                return Err(error);
+            }
+        }
+    }
+
+    if let Err(error) = refuse_running_from_target(&target)
+        .and_then(|()| ensure_files_replaceable(&secure, &transaction_targets))
+    {
+        cleanup_staged_paths(&secure, &staged, &transaction_targets);
+        return Err(error);
+    }
+
+    let transaction_id = format!(
+        "{}-{:x}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let mut entries = Vec::new();
+    for (index, target_file) in transaction_targets.iter().enumerate() {
+        let had_target = match secure.file_exists(target_file) {
+            Ok(exists) => exists,
+            Err(error) => {
+                cleanup_staged_paths(&secure, &staged, &transaction_targets);
+                return Err(error);
+            }
+        };
+        entries.push(UpgradeJournalEntry {
+            target: target_file.clone(),
+            staged: staged.get(target_file).cloned(),
+            backup: backup_path(target_file, &transaction_id, index),
+            had_target,
+        });
+    }
+
+    let journal = UpgradeJournal {
+        format: UPGRADE_JOURNAL_FORMAT,
+        state: UpgradeJournalState::Switching,
+        id: transaction_id,
+        entries,
+        old_manifest: old.clone(),
+        new_manifest: InstallManifest {
+            version: version.to_string(),
+            files: files.clone(),
+        },
+    };
+    if let Err(error) = validate_upgrade_journal(&journal) {
+        cleanup_staged_paths(&secure, &staged, &transaction_targets);
+        return Err(error);
+    }
+
+    progress("Switching files", done, total);
+    warnings.extend(execute_upgrade_transaction(&secure, &journal, failure)?);
     progress("Installation complete", total, total);
 
     Ok(FileInstallOutcome {
         target,
-        upgraded_from: old.map(|m: InstallManifest| m.version),
+        upgraded_from,
         files,
         installed_bytes,
+        warnings,
     })
 }
 
@@ -126,10 +728,10 @@ pub fn install_now(
     progress: &mut Progress<'_>,
 ) -> Result<InstallOutcome> {
     let target = validate_install_dir(target)?;
-    refuse_if_running(&target.join("ferro-ui.exe"))?;
     let current_exe =
         std::env::current_exe().context("couldn't locate the running setup executable")?;
-    let files = install_files(payload, &target, &current_exe, version, progress)?;
+    let _lock = InstallLock::acquire(&target)?;
+    let files = install_files_transaction(payload, &target, &current_exe, version, progress, None)?;
     let target = files.target.clone();
     shortcuts::create_shortcuts(&target, desktop_shortcut).context("couldn't create shortcuts")?;
     registry::write_uninstall_entry(&target, version, files.installed_bytes)
@@ -139,6 +741,7 @@ pub fn install_now(
         installed_bytes: files.installed_bytes,
         upgraded_from: files.upgraded_from,
         target,
+        warnings: files.warnings,
     })
 }
 
@@ -194,6 +797,7 @@ pub fn remove_installed_files(
     progress: &mut Progress<'_>,
 ) -> Result<()> {
     let target = validate_install_dir(target)?;
+    let _lock = InstallLock::acquire(&target)?;
     let secure = SecureDir::open_for_removal(&target)?;
     remove_installed_files_secure(secure, files, progress)
 }
@@ -269,9 +873,15 @@ fn files_for_uninstall(secure: &SecureDir, target: &Path) -> Result<Vec<String>>
 
 pub fn uninstall_now(target: &Path, delete_data: bool, progress: &mut Progress<'_>) -> Result<()> {
     let target = validate_install_dir(target)?;
+    let _lock = InstallLock::acquire(&target)?;
     let secure = SecureDir::open_for_removal(&target)?;
     let target = secure.path().to_path_buf();
-    refuse_if_running(&target.join("ferro-ui.exe"))?;
+    refuse_running_from_target(&target)?;
+    recover_interrupted_upgrade(&secure)?;
+    let cleanup = secure
+        .cleanup_installer_temps()
+        .context("couldn't clean installer temporary files")?;
+    cleanup_empty_dirs(&secure, cleanup.removed_files.iter().map(String::as_str));
 
     let remove_registry_entry = registry::registered_install_matches(&target);
     let files = files_for_uninstall(&secure, &target)?;
@@ -721,5 +1331,513 @@ mod tests {
 
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+    fn installer_artifacts(root: &Path) -> Vec<String> {
+        fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
+            if !dir.is_dir() {
+                return;
+            }
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let relative = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                if name == UPGRADE_JOURNAL_NAME
+                    || name.starts_with(".ferro-backup-")
+                    || is_write_temp_file_name(&name)
+                {
+                    out.push(relative.clone());
+                }
+                if entry.file_type().unwrap().is_dir() {
+                    walk(&entry.path(), &relative, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, "", &mut out);
+        out.sort();
+        out
+    }
+
+    fn assert_no_installer_artifacts(target: &Path) {
+        assert_eq!(installer_artifacts(target), Vec::<String>::new());
+    }
+
+    fn assert_small_v1_intact(target: &Path) {
+        assert_eq!(
+            std::fs::read(target.join("ferro-ui.exe")).unwrap(),
+            b"ui-v1"
+        );
+        assert_eq!(std::fs::read(target.join("old.dll")).unwrap(), b"old");
+        assert!(!target.join("new.dll").exists());
+        assert!(target.join(UNINSTALLER_NAME).is_file());
+        let manifest = crate::manifest::read_manifest(target).unwrap().unwrap();
+        assert_eq!(manifest.version, "0.1.0");
+    }
+
+    #[test]
+    fn upgrade_failure_at_every_precommit_step_restores_the_old_version() {
+        let source = test_uninstaller();
+        let failures = vec![
+            FailurePoint::WriteJournal,
+            FailurePoint::Backup(1),
+            FailurePoint::Install(1),
+            FailurePoint::WriteFilesSwitched,
+            FailurePoint::WriteManifest,
+        ];
+
+        for point in failures {
+            let target = temp_test_dir(&format!("rollback-{point:?}"));
+            let mut progress = |_: &str, _: usize, _: usize| {};
+            let v1 = vec![entry("ferro-ui.exe", "ui-v1"), entry("old.dll", "old")];
+            install_files(&v1, &target, &source, "0.1.0", &mut progress).unwrap();
+            let v2 = vec![entry("ferro-ui.exe", "ui-v2"), entry("new.dll", "new")];
+
+            let error = install_files_impl(
+                &v2,
+                &target,
+                &source,
+                "0.2.0",
+                &mut progress,
+                Some(FailureInjection::at(point)),
+            )
+            .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("injected test failure"),
+                "{point:?}: {error:#}"
+            );
+            assert_small_v1_intact(&target);
+            assert_no_installer_artifacts(&target);
+            std::fs::remove_dir_all(target).unwrap();
+        }
+        std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn upgrade_replaces_read_only_files() {
+        let target = temp_test_dir("read-only-upgrade");
+        let source = test_uninstaller();
+        let mut progress = |_: &str, _: usize, _: usize| {};
+        let v1 = vec![entry("ferro-ui.exe", "ui-v1"), entry("old.dll", "old")];
+        install_files(&v1, &target, &source, "0.1.0", &mut progress).unwrap();
+        for path in [
+            target.join("ferro-ui.exe"),
+            target.join("old.dll"),
+            target.join(MANIFEST_NAME),
+        ] {
+            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&path, permissions).unwrap();
+        }
+
+        let v2 = vec![entry("ferro-ui.exe", "ui-v2"), entry("new.dll", "new")];
+        install_files(&v2, &target, &source, "0.2.0", &mut progress).unwrap();
+        assert_eq!(
+            std::fs::read(target.join("ferro-ui.exe")).unwrap(),
+            b"ui-v2"
+        );
+        assert!(target.join("new.dll").is_file());
+        assert!(!target.join("old.dll").exists());
+        assert_no_installer_artifacts(&target);
+
+        std::fs::remove_dir_all(target).unwrap();
+        std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn locked_payload_file_fails_before_touching_the_old_install() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let target = temp_test_dir("locked-upgrade");
+        let source = test_uninstaller();
+        let mut progress = |_: &str, _: usize, _: usize| {};
+        let v1 = vec![entry("ferro-ui.exe", "ui-v1"), entry("old.dll", "old")];
+        install_files(&v1, &target, &source, "0.1.0", &mut progress).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(target.join("ferro-ui.exe"))
+            .unwrap();
+
+        let v2 = vec![entry("ferro-ui.exe", "ui-v2"), entry("new.dll", "new")];
+        let error = install_files(&v2, &target, &source, "0.2.0", &mut progress).unwrap_err();
+        drop(held);
+        assert!(
+            format!("{error:#}").contains("locked or cannot be replaced"),
+            "{error:#}"
+        );
+        assert_small_v1_intact(&target);
+        assert_no_installer_artifacts(&target);
+
+        std::fs::remove_dir_all(target).unwrap();
+        std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn install_and_uninstall_clean_only_matching_crash_temp_files() {
+        let target = temp_test_dir("crash-temp-cleanup");
+        let source = test_uninstaller();
+        let mut progress = |_: &str, _: usize, _: usize| {};
+        let payload = vec![entry("ferro-ui.exe", "ui"), entry("licenses/a.txt", "a")];
+        install_files(&payload, &target, &source, "0.1.0", &mut progress).unwrap();
+        std::fs::create_dir_all(target.join("licenses/nested")).unwrap();
+        let valid = [
+            target.join(".ferro-write-123-ab.tmp"),
+            target.join("licenses/nested/.ferro-write-1-0.tmp"),
+        ];
+        let invalid = [
+            target.join(".ferro-write-x-ab.tmp"),
+            target.join("licenses/nested/.ferro-write-123-zz.tmp"),
+        ];
+        for path in valid.iter().chain(&invalid) {
+            std::fs::write(path, b"leftover").unwrap();
+        }
+
+        install_files(&payload, &target, &source, "0.1.1", &mut progress).unwrap();
+        for path in &valid {
+            assert!(
+                !path.exists(),
+                "{} should have been cleaned",
+                path.display()
+            );
+        }
+        for path in &invalid {
+            assert!(
+                path.is_file(),
+                "unmatched file {} must remain",
+                path.display()
+            );
+        }
+
+        std::fs::write(target.join(".ferro-write-456-feed.tmp"), b"leftover").unwrap();
+        uninstall_now(&target, false, &mut progress).unwrap();
+        assert!(!target.join(".ferro-write-456-feed.tmp").exists());
+        for path in &invalid {
+            assert!(
+                path.is_file(),
+                "unmatched file {} must remain after uninstall",
+                path.display()
+            );
+        }
+
+        std::fs::remove_dir_all(target).unwrap();
+        std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn interrupted_switch_is_rolled_back_on_the_next_run() {
+        let target = temp_test_dir("interrupted-switch");
+        let source = test_uninstaller();
+        let mut progress = |_: &str, _: usize, _: usize| {};
+        let v1 = vec![entry("ferro-ui.exe", "ui-v1"), entry("old.dll", "old")];
+        install_files(&v1, &target, &source, "0.1.0", &mut progress).unwrap();
+        let v2 = vec![entry("ferro-ui.exe", "ui-v2"), entry("new.dll", "new")];
+
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = install_files_impl(
+                &v2,
+                &target,
+                &source,
+                "0.2.0",
+                &mut progress,
+                Some(FailureInjection::at(FailurePoint::CrashInstall(1))),
+            );
+        }));
+        assert!(crashed.is_err(), "crash injection should panic");
+        let secure = SecureDir::create_or_open(&target).unwrap();
+        recover_interrupted_upgrade(&secure).unwrap();
+        drop(secure);
+        assert_small_v1_intact(&target);
+        assert_no_installer_artifacts(&target);
+
+        std::fs::remove_dir_all(target).unwrap();
+        std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn interrupted_commit_is_rolled_forward_and_cleaned_on_the_next_run() {
+        for point in [
+            FailurePoint::CrashAfterFilesSwitched,
+            FailurePoint::CrashAfterManifest,
+        ] {
+            let target = temp_test_dir(&format!("interrupted-commit-{point:?}"));
+            let source = test_uninstaller();
+            let mut progress = |_: &str, _: usize, _: usize| {};
+            let v1 = vec![entry("ferro-ui.exe", "ui-v1"), entry("old.dll", "old")];
+            install_files(&v1, &target, &source, "0.1.0", &mut progress).unwrap();
+            let v2 = vec![entry("ferro-ui.exe", "ui-v2"), entry("new.dll", "new")];
+
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = install_files_impl(
+                    &v2,
+                    &target,
+                    &source,
+                    "0.2.0",
+                    &mut progress,
+                    Some(FailureInjection::at(point)),
+                );
+            }));
+            assert!(crashed.is_err(), "crash injection should panic");
+            let secure = SecureDir::create_or_open(&target).unwrap();
+            recover_interrupted_upgrade(&secure).unwrap();
+            drop(secure);
+            assert_eq!(
+                std::fs::read(target.join("ferro-ui.exe")).unwrap(),
+                b"ui-v2"
+            );
+            assert!(target.join("new.dll").is_file());
+            assert!(!target.join("old.dll").exists());
+            let manifest = crate::manifest::read_manifest(&target).unwrap().unwrap();
+            assert_eq!(manifest.version, "0.2.0");
+            assert_no_installer_artifacts(&target);
+
+            std::fs::remove_dir_all(target).unwrap();
+            std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn recovery_warns_instead_of_failing_on_an_undeletable_committed_backup() {
+        let target = temp_test_dir("recovery-committed-backup-warning");
+        let source = test_uninstaller();
+        let mut progress = |_: &str, _: usize, _: usize| {};
+        let v1 = vec![entry("ferro-ui.exe", "ui-v1"), entry("old.dll", "old")];
+        install_files(&v1, &target, &source, "0.1.0", &mut progress).unwrap();
+        let v2 = vec![entry("ferro-ui.exe", "ui-v2"), entry("new.dll", "new")];
+
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = install_files_impl(
+                &v2,
+                &target,
+                &source,
+                "0.2.0",
+                &mut progress,
+                Some(FailureInjection::at(FailurePoint::CrashAfterManifest)),
+            );
+        }));
+        assert!(crashed.is_err(), "crash injection should panic");
+
+        let secure = SecureDir::create_or_open(&target).unwrap();
+        let backup = installer_artifacts(&target)
+            .into_iter()
+            .find(|name| name.contains(".ferro-backup-"))
+            .expect("the interrupted commit should leave a backup");
+        let held = hold_backup_for_test(&secure, &backup).unwrap();
+        let warnings = recover_interrupted_upgrade(&secure)
+            .expect("an undeletable committed backup must not fail recovery");
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("couldn't remove backup")),
+            "expected a backup cleanup warning, got {warnings:?}"
+        );
+        assert!(target.join(&backup).is_file());
+        assert_eq!(
+            std::fs::read(target.join("ferro-ui.exe")).unwrap(),
+            b"ui-v2"
+        );
+
+        drop(held);
+        secure.cleanup_installer_temps().unwrap();
+        drop(secure);
+        assert_no_installer_artifacts(&target);
+
+        std::fs::remove_dir_all(target).unwrap();
+        std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn interrupted_post_commit_rollback_continues_rolling_back() {
+        let target = temp_test_dir("post-commit-rollback-recovery");
+        let source = test_uninstaller();
+        let mut progress = |_: &str, _: usize, _: usize| {};
+        let v1 = vec![entry("ferro-ui.exe", "ui-v1"), entry("old.dll", "old")];
+        install_files(&v1, &target, &source, "0.1.0", &mut progress).unwrap();
+        let v2 = vec![entry("ferro-ui.exe", "ui-v2"), entry("new.dll", "new")];
+        let failure = FailureInjection {
+            point: Some(FailurePoint::WriteManifest),
+            crash_rollback: Some(1),
+            ..FailureInjection::default()
+        };
+
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ =
+                install_files_impl(&v2, &target, &source, "0.2.0", &mut progress, Some(failure));
+        }));
+        assert!(crashed.is_err(), "crash injection should panic");
+
+        let secure = SecureDir::create_or_open(&target).unwrap();
+        let journal = read_upgrade_journal(&secure).unwrap().unwrap();
+        assert_eq!(journal.state, UpgradeJournalState::RollingBack);
+        recover_interrupted_upgrade(&secure).unwrap();
+        drop(secure);
+        assert_small_v1_intact(&target);
+        assert_no_installer_artifacts(&target);
+
+        std::fs::remove_dir_all(target).unwrap();
+        std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn undeletable_committed_backup_is_a_warning_and_is_cleaned_later() {
+        let target = temp_test_dir("committed-backup-warning");
+        let source = test_uninstaller();
+        let mut progress = |_: &str, _: usize, _: usize| {};
+        let v1 = vec![entry("ferro-ui.exe", "ui-v1"), entry("old.dll", "old")];
+        install_files(&v1, &target, &source, "0.1.0", &mut progress).unwrap();
+        let v2 = vec![entry("ferro-ui.exe", "ui-v2"), entry("new.dll", "new")];
+        let failure = FailureInjection {
+            lock_backup_after_commit: Some(0),
+            ..FailureInjection::default()
+        };
+
+        let outcome =
+            install_files_impl(&v2, &target, &source, "0.2.0", &mut progress, Some(failure))
+                .expect("an undeletable committed backup must not fail the upgrade");
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("couldn't remove backup")),
+            "expected a backup cleanup warning, got {:?}",
+            outcome.warnings
+        );
+        assert_eq!(
+            std::fs::read(target.join("ferro-ui.exe")).unwrap(),
+            b"ui-v2"
+        );
+        assert!(target.join("new.dll").is_file());
+        assert!(!target.join("old.dll").exists());
+        assert!(!target.join(UPGRADE_JOURNAL_NAME).exists());
+        let backups = installer_artifacts(&target)
+            .into_iter()
+            .filter(|name| name.contains(".ferro-backup-"))
+            .collect::<Vec<_>>();
+        assert_eq!(backups.len(), 1, "the locked backup should have been left");
+
+        install_files(&v2, &target, &source, "0.2.0", &mut progress)
+            .expect("the next setup run should clean the leftover backup");
+        assert_no_installer_artifacts(&target);
+        let manifest = crate::manifest::read_manifest(&target).unwrap().unwrap();
+        assert_eq!(manifest.version, "0.2.0");
+
+        std::fs::remove_dir_all(target).unwrap();
+        std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn install_lock_rejects_a_concurrent_setup() {
+        let target = temp_test_dir("install-lock");
+        let source = test_uninstaller();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let holder_target = target.clone();
+        let holder = std::thread::spawn(move || {
+            let canonical = validate_install_dir(&holder_target).unwrap();
+            let lock = InstallLock::acquire(&canonical);
+            ready_tx.send(lock.is_ok()).unwrap();
+            let Ok(_lock) = lock else {
+                return;
+            };
+            let _ = stop_rx.recv();
+        });
+        assert!(
+            ready_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            "the first setup thread should acquire the install lock"
+        );
+
+        let payload = vec![entry("ferro-ui.exe", "ui")];
+        let mut progress = |_: &str, _: usize, _: usize| {};
+        let result = install_files(&payload, &target, &source, "0.1.0", &mut progress);
+        stop_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let error = result.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("another Ferro setup operation is already running"),
+            "{error:#}"
+        );
+        assert!(!target.join("ferro-ui.exe").exists());
+
+        remove_tree_if_present(&target);
+        std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn rollback_uses_the_actual_backup_rename_result() {
+        let target = temp_test_dir("rename-result-rollback");
+        std::fs::create_dir_all(&target).unwrap();
+        let secure = SecureDir::create_or_open(&target).unwrap();
+        std::fs::write(target.join("foo.dll"), b"old").unwrap();
+        let staged = secure.write_temp_file("foo.dll", b"new").unwrap();
+        let mut journal = UpgradeJournal {
+            format: UPGRADE_JOURNAL_FORMAT,
+            state: UpgradeJournalState::Switching,
+            id: "test".to_string(),
+            entries: vec![UpgradeJournalEntry {
+                target: "foo.dll".to_string(),
+                staged: Some(staged),
+                backup: ".ferro-backup-test-0.tmp".to_string(),
+                had_target: true,
+            }],
+            old_manifest: None,
+            new_manifest: InstallManifest {
+                version: "0.2.0".to_string(),
+                files: vec!["foo.dll".to_string()],
+            },
+        };
+        write_upgrade_journal(&secure, &journal).unwrap();
+
+        // The target disappears after the preflight journal was written but before the switch.
+        std::fs::remove_file(target.join("foo.dll")).unwrap();
+        switch_files(&secure, &mut journal, None).unwrap();
+        assert!(!journal.entries[0].had_target);
+        let persisted = read_upgrade_journal(&secure).unwrap().unwrap();
+        assert!(!persisted.entries[0].had_target);
+        assert_eq!(std::fs::read(target.join("foo.dll")).unwrap(), b"new");
+
+        rollback_journal(&secure, &journal).unwrap();
+        assert!(!target.join("foo.dll").exists());
+        assert_no_installer_artifacts(&target);
+
+        std::fs::remove_dir_all(target).unwrap();
+    }
+
+    #[test]
+    fn running_process_is_detected_after_its_image_is_renamed() {
+        let target = temp_test_dir("running-renamed-image");
+        std::fs::create_dir_all(&target).unwrap();
+        let ping = PathBuf::from(std::env::var_os("windir").unwrap())
+            .join("System32")
+            .join("ping.exe");
+        let helper = target.join("ferro-ui.exe");
+        std::fs::copy(&ping, &helper).unwrap();
+        let mut child = std::process::Command::new(&helper)
+            .args(["127.0.0.1", "-n", "4"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let error = refuse_running_from_target(&target).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("currently running from this installation"),
+            "{error:#}"
+        );
+        std::fs::rename(&helper, target.join(".ferro-backup-running-0.tmp")).unwrap();
+        let error = refuse_running_from_target(&target).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("currently running from this installation"),
+            "{error:#}"
+        );
+
+        child.wait().unwrap();
+        std::fs::remove_dir_all(target).unwrap();
     }
 }

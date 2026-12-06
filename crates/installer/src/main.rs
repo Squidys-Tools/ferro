@@ -7,7 +7,8 @@ use anyhow::{Context, Result};
 use ferro_installer::args::{self, Args};
 use ferro_installer::install::{install_now, uninstall_now};
 use ferro_installer::paths::{
-    choose_install_target, choose_uninstall_target, default_target, same_process_path, validate_install_dir,
+    choose_install_target, choose_uninstall_target, default_target, same_process_path,
+    validate_install_dir,
 };
 use ferro_installer::registry;
 use ferro_installer::ui;
@@ -67,13 +68,16 @@ fn run() -> Result<()> {
     if args.silent {
         let payload = payload_entries()?;
         let mut progress = |_: &str, _: usize, _: usize| {};
-        install_now(
+        let outcome = install_now(
             &payload,
             &target,
             args.desktop_shortcut,
             version(),
             &mut progress,
         )?;
+        for warning in &outcome.warnings {
+            eprintln!("ferro setup warning: {warning}");
+        }
     } else {
         ui::run_install(target)?;
     }
