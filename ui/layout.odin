@@ -867,17 +867,6 @@ loader_kind_index :: proc(kind: string) -> int {
 	return 0
 }
 
-// Fixed loader identity colours, shown as a narrow strip on instance covers.
-loader_color :: proc(loader: string) -> Color {
-	switch loader {
-	case "fabric": return {0.78, 0.58, 0.25, 0.9}
-	case "quilt": return {0.52, 0.34, 0.80, 0.9}
-	case "neoforge": return {0.90, 0.38, 0.10, 0.9}
-	case "forge": return {0.55, 0.24, 0.15, 0.9}
-	}
-	return {0, 0, 0, 0}
-}
-
 format_playtime :: proc(seconds: i64) -> string {
 	switch {
 	case seconds <= 0: return "None yet"
@@ -922,11 +911,6 @@ instance_cover :: proc(inst: Instance, r: Rect, slot: Slot) {
 		clear.a = 0
 		bw := st.border_width * s
 		gradient(g, inset(r, bw), tint, clear, max(st.radius * s - bw, 0))
-	}
-	if col := loader_color(inst.loader); col.a > 0 {
-		bw := st.border_width * s
-		strip := Rect{r.x + bw, r.y + bw, 4 * s, r.h - 2 * bw}
-		gradient(g, strip, col, col, max(st.radius * s - bw, 0))
 	}
 	if inst.icon_url != "" {
 		draw_icon(g, inst.icon_url, r.x + 14 * s, r.y + 14 * s)
