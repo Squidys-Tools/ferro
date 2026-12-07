@@ -38,6 +38,24 @@ pub unsafe fn string_from_wide(ptr: *const u16) -> String {
 }
 
 #[cfg(test)]
+pub fn create_junction(link: &Path, target: &Path) {
+    let link = link.as_os_str().to_string_lossy().replace('/', "\\");
+    let target = target.as_os_str().to_string_lossy().replace('/', "\\");
+    let output = std::process::Command::new("cmd.exe")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&target)
+        .output()
+        .expect("run mklink");
+    assert!(
+        output.status.success(),
+        "mklink failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(test)]
 pub fn temp_test_dir(name: &str) -> std::path::PathBuf {
     let unique = format!(
         "ferro-installer-{name}-{}-{}",

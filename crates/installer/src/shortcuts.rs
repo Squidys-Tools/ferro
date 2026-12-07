@@ -5,14 +5,12 @@ use std::ptr::{null, null_mut};
 use anyhow::{Context, Result, bail};
 use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    CoTaskMemFree, CoUninitialize,
+    CoUninitialize,
 };
-use windows_sys::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_Programs, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellLink,
-};
+use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs, ShellLink};
 use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR};
 
-use crate::paths::{canonicalize_path, same_process_path};
+use crate::paths::{canonicalize_path, known_folder, same_process_path};
 use crate::util::{string_from_wide, wide_path};
 
 const IID_ISHELLLINKW: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
@@ -103,20 +101,6 @@ pub fn start_menu_shortcut() -> Result<PathBuf> {
 
 pub fn desktop_shortcut() -> Result<PathBuf> {
     Ok(known_folder(&FOLDERID_Desktop)?.join("Ferro.lnk"))
-}
-
-fn known_folder(id: &GUID) -> Result<PathBuf> {
-    let mut raw = null_mut();
-    let hr = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT as u32, null_mut(), &mut raw) };
-    if hr < 0 {
-        bail!(
-            "couldn't find a known shell folder (HRESULT 0x{:08x})",
-            hr as u32
-        );
-    }
-    let text = unsafe { string_from_wide(raw) };
-    unsafe { CoTaskMemFree(raw.cast()) };
-    Ok(PathBuf::from(text))
 }
 
 pub fn create_shortcuts(target: &Path, desktop: bool) -> Result<()> {

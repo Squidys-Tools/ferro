@@ -13,8 +13,25 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     GetFinalPathNameByHandleW, GetFullPathNameW, VOLUME_NAME_DOS,
 };
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use windows_sys::core::GUID;
 
-use crate::util::wide_path;
+use crate::util::{string_from_wide, wide_path};
+
+pub(crate) fn known_folder(id: &GUID) -> Result<PathBuf> {
+    let mut raw = null_mut();
+    let hr = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT as u32, null_mut(), &mut raw) };
+    if hr < 0 {
+        bail!(
+            "couldn't find a known shell folder (HRESULT 0x{:08x})",
+            hr as u32
+        );
+    }
+    let text = unsafe { string_from_wide(raw) };
+    unsafe { CoTaskMemFree(raw.cast()) };
+    Ok(PathBuf::from(text))
+}
 
 pub fn default_target_from(local_app_data: &Path) -> PathBuf {
     local_app_data.join("Programs").join("Ferro")
@@ -261,7 +278,7 @@ fn canonicalize_existing(path: &Path, allow_unresolvable_fallback: bool) -> Resu
     let mut missing: Vec<OsString> = Vec::new();
     let mut existing = path.to_path_buf();
     loop {
-        match open_for_final_path(&existing) {
+        match open_for_final_path(&existing, missing.is_empty()) {
             Ok(file) => {
                 let mut out = final_path_by_handle(&file).with_context(|| {
                     format!("couldn't canonicalise existing path {}", existing.display())
@@ -299,11 +316,15 @@ fn canonicalize_existing(path: &Path, allow_unresolvable_fallback: bool) -> Resu
     }
 }
 
-fn open_for_final_path(path: &Path) -> io::Result<File> {
+fn open_for_final_path(path: &Path, preserve_reparse_point: bool) -> io::Result<File> {
+    let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+    if preserve_reparse_point {
+        flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    }
     OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .custom_flags(flags)
         .open(path)
 }
 
@@ -501,6 +522,7 @@ fn canonical_path_form(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::create_junction;
     use windows_sys::Win32::Storage::FileSystem::{
         GetShortPathNameW, GetVolumeNameForVolumeMountPointW,
     };
@@ -595,6 +617,28 @@ mod tests {
             validate_install_dir(&through_dot).unwrap(),
             validate_install_dir(&target).unwrap()
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn canonicalisation_resolves_junctions_in_the_existing_parent_chain() {
+        let root = temp_test_dir("junction-parent");
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = root.join("link");
+        create_junction(&link, &real);
+
+        assert_eq!(
+            canonicalize_path(&link.join("missing")).unwrap(),
+            canonicalize_path(&real.join("missing")).unwrap()
+        );
+        let junction_itself = canonicalize_path(&link).unwrap();
+        assert_eq!(
+            junction_itself.file_name().unwrap().to_string_lossy(),
+            "link"
+        );
+        assert_ne!(junction_itself, canonicalize_path(&real).unwrap());
+
         std::fs::remove_dir_all(root).unwrap();
     }
 
