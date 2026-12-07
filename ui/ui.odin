@@ -292,8 +292,10 @@ Button_Style :: enum {
 	Ghost,
 }
 
-button :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, label: string, r: Rect, kind := Button_Style.Secondary, key := "", icon: Maybe(Icon) = nil, draw := true) -> bool {
-	clicked, hovered, pressed := interact(id(concat({"button:", label, key})), r)
+button :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, label: string, r: Rect, kind := Button_Style.Secondary, key := "", icon: Maybe(Icon) = nil, draw := true, automation := "") -> bool {
+	name := concat({"button:", label, key})
+	if automation != "" {name = automation}
+	clicked, hovered, pressed := interact(id(name), r)
 	if !draw {return clicked}
 	slot: Slot
 	switch kind {
@@ -339,6 +341,19 @@ link :: proc(label: string, x, y: f32, icon: Maybe(Icon) = nil) -> bool {
 	if ic, has := icon.?; has {glyph(g, ic, x + 7 * s, y + fonts.body.height / 2, color)}
 	draw_text(g, &fonts.body, label, x + icon_w, y, color)
 	return clicked
+}
+
+// A small labelled checkbox; returns the new state.
+checkbox :: proc(key: string, on: bool, r: Rect, draw := true) -> bool {
+	g, s := &app.gfx, ui.scale
+	side := min(22 * s, r.h)
+	box := Rect{r.x + r.w - side, r.y + (r.h - side) / 2, side, side}
+	clicked, hovered, _ := interact(id(concat({"checkbox:", key})), box)
+	result := !on if clicked else on
+	if !draw {return result}
+	draw_slot(g, .Input_Focus if result || hovered else .Input, box)
+	if result {glyph(g, .Check, box.x + box.w / 2, box.y + box.h / 2, app.theme.colors.accent, small = true)}
+	return result
 }
 
 // On/off switch drawn with the slider slots; returns the new state.

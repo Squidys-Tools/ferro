@@ -12,8 +12,9 @@ use windows_sys::Win32::Security::{
     PSID, SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFullPathNameW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    MoveFileExW, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileAttributeTagInfo, GetDiskFreeSpaceExW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetFullPathNameW,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, READ_CONTROL, VOLUME_NAME_DOS, WRITE_DAC, WRITE_OWNER,
 };
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -87,9 +88,63 @@ fn wide_null(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
 }
 
+pub(crate) fn free_disk_space(path: &Path) -> std::io::Result<u64> {
+    let path = wide_null(path);
+    let mut free = 0u64;
+    if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(free)
+}
+
 fn path_from_wide(wide: &[u16]) -> PathBuf {
     use std::os::windows::ffi::OsStringExt;
     PathBuf::from(std::ffi::OsString::from_wide(wide))
+}
+
+pub(crate) fn open_file_no_reparse(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+pub(crate) fn file_attribute_tag(file: &std::fs::File) -> std::io::Result<FILE_ATTRIBUTE_TAG_INFO> {
+    use std::os::windows::io::AsRawHandle;
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as _,
+            FileAttributeTagInfo,
+            &mut info as *mut _ as *mut _,
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+pub(crate) fn final_path_by_handle(file: &std::fs::File) -> std::io::Result<PathBuf> {
+    use std::os::windows::io::AsRawHandle;
+    let mut capacity = 1024usize;
+    loop {
+        let mut buffer = vec![0u16; capacity];
+        let len = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle() as _, buffer.as_mut_ptr(), buffer.len() as u32, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS)
+        };
+        if len == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if len as usize >= buffer.len() {
+            capacity = len as usize + 1;
+            continue;
+        }
+        return Ok(path_from_wide(&buffer[..len as usize]));
+    }
 }
 
 fn temp_path(path: &Path) -> std::io::Result<PathBuf> {

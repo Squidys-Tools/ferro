@@ -722,19 +722,22 @@ fn is_present(d: &Download, verify: Verify) -> bool {
     true
 }
 
-pub fn sha1_file(path: &Path) -> Result<String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
+pub(crate) fn sha1_reader<R: std::io::Read>(mut reader: R) -> Result<String> {
     let mut hasher = Sha1::new();
     let mut buf = vec![0u8; 256 * 1024];
     loop {
-        let n = file.read(&mut buf)?;
+        let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+pub fn sha1_file(path: &Path) -> Result<String> {
+    let file = std::fs::File::open(path)?;
+    sha1_reader(file)
 }
 
 pub fn sha512_file(path: &Path) -> Result<String> {

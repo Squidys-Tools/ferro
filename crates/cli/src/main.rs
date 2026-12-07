@@ -9,6 +9,7 @@ use ferro_core::content::{ContentKind, ContentManifest};
 use ferro_core::core::SearchKind;
 use ferro_core::download::{ProgressFn, Verify};
 use ferro_core::instance::LoaderKind;
+use ferro_core::launcher_import::{ImportCandidate, ImportSource};
 
 mod ui_control;
 
@@ -165,6 +166,11 @@ enum Cmd {
         #[arg(long)]
         instance: Option<String>,
     },
+    /// Import instances from other launchers.
+    Import {
+        #[command(subcommand)]
+        command: ImportCmd,
+    },
     /// Modpacks (.mrpack).
     Modpack {
         #[command(subcommand)]
@@ -188,6 +194,104 @@ enum JavaCmd {
     Repair { component: String },
     /// Remove a Mojang runtime no instance uses.
     Remove { component: String },
+}
+
+#[derive(Subcommand)]
+enum ImportCmd {
+    /// List instances found in the other launchers (plus optional extra instance folders/exports).
+    List {
+        /// Extra instance folder, instances root, launcher root or exported Prism/MultiMC zip.
+        #[arg(long = "path")]
+        paths: Vec<PathBuf>,
+    },
+    /// Import one Prism Launcher instance by name or path.
+    Prism {
+        target: String,
+        /// Copy detected linked folders outside the source launcher.
+        #[arg(long)]
+        include_external_links: bool,
+    },
+    /// Import one MultiMC instance by name or path.
+    Multimc {
+        target: String,
+        /// Copy detected linked folders outside the source launcher.
+        #[arg(long)]
+        include_external_links: bool,
+    },
+    /// Import one CurseForge instance by name or path.
+    Curseforge {
+        target: String,
+        /// Copy detected linked folders outside the source launcher.
+        #[arg(long)]
+        include_external_links: bool,
+    },
+    /// Import one official Minecraft Launcher profile by name or path.
+    Official {
+        target: String,
+        /// Copy detected linked folders outside the source launcher.
+        #[arg(long)]
+        include_external_links: bool,
+    },
+    /// Import one Modrinth App profile by name or path.
+    Modrinth {
+        target: String,
+        /// Copy detected linked folders outside the source launcher.
+        #[arg(long)]
+        include_external_links: bool,
+    },
+}
+
+fn print_import_candidates(candidates: &[ImportCandidate]) {
+    for c in candidates {
+        let loader = match &c.loader_version {
+            Some(v) => format!("{} {v}", c.loader),
+            None => c.loader.clone(),
+        };
+        println!("{:<18} {:<28} {:<10} {:<18} {:>9}  {}", c.source.label(), c.name, c.minecraft, loader, human(c.size), c.path.display());
+    }
+}
+
+async fn resolve_import(core: &Core, source: ImportSource, target: &str) -> Result<ImportCandidate> {
+    let target_path = PathBuf::from(target);
+    let extra = if target_path.exists() { vec![target_path.clone()] } else { vec![] };
+    let candidates = core.detect_imports(extra).await?;
+    let mut matches: Vec<ImportCandidate> = candidates.into_iter().filter(|c| c.source == source).collect();
+    if target_path.exists() {
+        let target_abs = std::path::absolute(&target_path).unwrap_or(target_path);
+        matches.retain(|c| std::path::absolute(&c.path).unwrap_or_else(|_| c.path.clone()) == target_abs);
+    } else {
+        let needle = target.to_lowercase();
+        matches.retain(|c| c.name.to_lowercase() == needle || c.path.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == needle));
+    }
+    match matches.len() {
+        0 => anyhow::bail!("no {} instance named or at `{target}`", source.label()),
+        1 => Ok(matches.remove(0)),
+        _ => anyhow::bail!("`{target}` matches several {} instances; use the exact instance path", source.label()),
+    }
+}
+
+async fn run_import(core: &Core, source: ImportSource, target: &str, include_external_links: bool) -> Result<()> {
+    let mut candidate = resolve_import(core, source, target).await?;
+    if include_external_links {
+        // Detection happened in resolve_import above, so this approves exactly the links and targets seen in the
+        // same run; links added or retargeted afterwards are skipped by the core.
+        candidate.approve_detected_external_links();
+    }
+    let report = core.import_instances(vec![candidate], &progress_bar()).await?;
+    eprintln!();
+    for imported in &report.imported {
+        println!("imported `{}` as `{}` at {}", imported.instance.config.name, imported.instance.id, imported.instance.dir.display());
+        for warning in &imported.warnings {
+            eprintln!("warning: {warning}");
+        }
+    }
+    for error in &report.errors {
+        eprintln!("error importing {}: {}", error.instance, error.message);
+    }
+    if report.imported.is_empty() {
+        anyhow::bail!("nothing was imported");
+    }
+    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -508,6 +612,18 @@ async fn main() -> Result<()> {
                 println!("{:<10} {:<36} {:<8} {} [{}]", v.id, v.version_number, v.version_type, v.game_versions.join(","), v.loaders.join(","));
             }
         }
+        Cmd::Import { command } => match command {
+            ImportCmd::List { paths } => {
+                let candidates = core.detect_imports(paths).await?;
+                print_import_candidates(&candidates);
+                eprintln!("{} importable instance(s)", candidates.len());
+            }
+            ImportCmd::Prism { ref target, include_external_links } => run_import(&core, ImportSource::Prism, target, include_external_links).await?,
+            ImportCmd::Multimc { ref target, include_external_links } => run_import(&core, ImportSource::Multimc, target, include_external_links).await?,
+            ImportCmd::Curseforge { ref target, include_external_links } => run_import(&core, ImportSource::Curseforge, target, include_external_links).await?,
+            ImportCmd::Official { ref target, include_external_links } => run_import(&core, ImportSource::Official, target, include_external_links).await?,
+            ImportCmd::Modrinth { ref target, include_external_links } => run_import(&core, ImportSource::Modrinth, target, include_external_links).await?,
+        },
         Cmd::Modpack { command } => match command {
             ModpackCmd::Install { project, version } => {
                 let i = core.install_modpack(&project, version.as_deref(), &progress_bar()).await?;

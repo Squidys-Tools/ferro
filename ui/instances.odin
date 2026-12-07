@@ -245,11 +245,91 @@ New_Type :: enum {
 	Import,
 }
 
+Import_Detect_Command :: struct {
+	op: string,
+	paths: [dynamic]string,
+}
+
+start_import_detect :: proc() {
+	paths := make([dynamic]string, context.temp_allocator)
+	if app.import_extra != "" {append(&paths, strings.clone(app.import_extra, context.temp_allocator))}
+	app.import_request = send(Import_Detect_Command{"import_detect", paths})
+	app.import_loading = true
+	scroll_reset("import-sources")
+}
+
+selected_import_count :: proc() -> int {
+	count := 0
+	for c in app.import_candidates {
+		if c.selected {count += 1}
+	}
+	return count
+}
+
+start_selected_import :: proc() {
+	selections := make([dynamic]Import_Selection, context.temp_allocator)
+	for c in app.import_candidates {
+		if !c.selected {continue}
+		approved := make([dynamic]Import_External_Link, context.temp_allocator)
+		if c.include_external_links {
+			for link in c.external_links {
+				if !link.refused {append(&approved, link)}
+			}
+		}
+		append(&selections, Import_Selection {
+			source = c.source,
+			path = c.path,
+			source_root = c.source_root if c.source_root != "" else nil,
+			profile = c.profile if c.profile != "" else nil,
+			approved_external_links = approved,
+			include_external_links = c.include_external_links,
+		})
+	}
+	if len(selections) == 0 {return}
+	op_start(send(Import_Command{"import_instances", selections}), "Importing instances")
+	close_dialog()
+}
+
 open_new_instance :: proc() {
 	open_dialog(.New_Instance, "New instance")
 	app.new_step = 0
 	app.new_type = .Scratch
+	replace(&app.import_extra, "")
 	if len(app.versions) == 0 {send(struct {op: string, snapshots: bool} {"list_versions", false})}
+}
+
+import_display_path :: proc(path: string) -> string {
+	unc_prefix := `\\?\UNC\`
+	if strings.has_prefix(path, unc_prefix) {
+		return concat({`\\`, path[len(unc_prefix):]})
+	}
+	verbatim_prefix := `\\?\`
+	if strings.has_prefix(path, verbatim_prefix) {
+		return path[len(verbatim_prefix):]
+	}
+	return path
+}
+
+import_actionable_link_count :: proc(links: []Import_External_Link) -> int {
+	count := 0
+	for link in links {
+		if !link.refused {count += 1}
+	}
+	return count
+}
+
+import_row_height :: proc(scale: f32, link_count, actionable_count: int) -> f32 {
+	// One header line ("Linked folders outside the instance:") and then one line per link.
+	lines := link_count + (1 if link_count > 0 else 0)
+	height := (58 + f32(lines) * 20) * scale
+	if actionable_count > 0 {height += 28 * scale}
+	return height
+}
+
+import_row_control_rects :: proc(row: Rect, scale: f32) -> (select, include_links: Rect) {
+	select = {row.x + row.w - 42 * scale, row.y + 8 * scale, 34 * scale, 34 * scale}
+	include_links = {row.x + row.w - 42 * scale, row.y + row.h - 32 * scale, 34 * scale, 28 * scale}
+	return
 }
 
 dialog_new_instance :: proc(panel: Rect) {
@@ -295,7 +375,7 @@ dialog_new_instance :: proc(panel: Rect) {
 		options := [?]Option {
 			{.Scratch, .Sliders, "Start from scratch", "Pick a Minecraft version and a mod loader, then add mods yourself."},
 			{.Modpack, .Puzzle, "Modpack", "Install a ready-made pack from Modrinth. It gets its own folder."},
-			{.Import, .Upload, "Import", "Bring in a Modrinth .mrpack file you downloaded or exported."},
+			{.Import, .Upload, "Import", "Copy instances from Prism, CurseForge, the official launcher or Modrinth."},
 		}
 		for o in options {
 			row := Rect{r.x, y, r.w, 76 * s}
@@ -336,6 +416,105 @@ dialog_new_instance :: proc(panel: Rect) {
 			close_dialog()
 		}
 		if button(g, fonts, t, "Back", {r.x + r.w - 220 * s, footer_y, 100 * s, 40 * s}, .Ghost) {app.new_step = 0}
+	case 2:
+		page_title("Import instances", r)
+		muted("Choose instances to copy into ferro. The original launchers are never changed.", r.x, r.y + fonts.title.height + 6 * s)
+		y := r.y + fonts.title.height + 38 * s
+		if button(g, fonts, t, "Choose folder...", {r.x, y, 150 * s, 38 * s}, .Ghost) {
+			path, picked := folder_dialog()
+			if picked {
+				replace(&app.import_extra, path)
+				start_import_detect()
+			}
+		}
+		if button(g, fonts, t, "Import .mrpack file...", {r.x + 160 * s, y, 170 * s, 38 * s}, .Ghost) {
+			path, picked := file_dialog(save = false)
+			if picked {
+				op_start(send(struct {op, path: string} {"import_modpack", path}), "Importing modpack")
+				close_dialog()
+			}
+		}
+		if button(g, fonts, t, "Refresh", {r.x + r.w - 100 * s, y, 100 * s, 38 * s}, .Ghost) && !app.import_loading {
+			start_import_detect()
+		}
+		y += 48 * s
+		if app.import_extra != "" {
+			muted(fit_text(&fonts.body, concat({"Including ", app.import_extra}), r.w), r.x, y)
+			y += fonts.body.height + 8 * s
+		}
+		list := Rect{r.x, y, r.w, footer_y - y - 10 * s}
+		offset := scroll_begin(g, "import-sources", list)
+		iy := list.y + offset
+		row_h := 58 * s
+		sources := [?][2]string{{"prism", "Prism Launcher"}, {"multimc", "MultiMC"}, {"curseforge", "CurseForge"}, {"official", "Minecraft Launcher"}, {"modrinth", "Modrinth App"}}
+		for source in sources {
+			header := false
+			for cand, i in app.import_candidates {
+				if cand.source != source[0] {continue}
+				if !header {
+					draw_text(g, &fonts.strong, source[1], r.x, iy, c.text_muted)
+					iy += fonts.strong.height + 8 * s
+					header = true
+				}
+				actionable_links := import_actionable_link_count(cand.external_links[:])
+				row_h := import_row_height(s, len(cand.external_links), actionable_links)
+				row := Rect{r.x, iy, r.w - 12 * s, row_h}
+				if row.y + row.h >= list.y && row.y <= list.y + list.h {
+					select_rect, links_rect := import_row_control_rects(row, s)
+					_, hovered, _ := interact(id(concat({"import-row:", cand.source, ":", cand.path})), row, focusable = false)
+					draw_slot(g, .Card_Hover if hovered else .Card, row)
+					draw_text(g, &fonts.strong, fit_text(&fonts.strong, cand.name, row.w - 110 * s), row.x + 14 * s, row.y + 9 * s, c.text)
+					loader := cand.loader
+					if cand.loader_version != "" {loader = concat({loader, " ", cand.loader_version})}
+					detail := fmt.tprintf("%s  ·  %s  ·  %s", cand.minecraft, loader, format_bytes(cand.size))
+					if len(cand.warnings) > 0 {detail = concat({detail, "  ·  warning"})}
+					muted(fit_text(&fonts.body, detail, row.w - 110 * s), row.x + 14 * s, row.y + 13 * s + fonts.strong.height)
+					if cand.error != "" {
+						muted(fit_text(&fonts.body, cand.error, row.w - 110 * s), row.x + 14 * s, row.y + row_h - 20 * s)
+					}
+					if len(cand.external_links) > 0 {
+						links_y := row.y + 16 * s + fonts.strong.height + fonts.body.height
+						muted("Linked folders outside the instance:", row.x + 14 * s, links_y)
+						inner := Rect{row.x + 38 * s, links_y, row.w - 38 * s - 14 * s, 0}
+						arrow := " -> "
+						for link, link_index in cand.external_links {
+							ly := links_y + f32(link_index + 1) * 20 * s
+							size := format_bytes(link.size)
+							if link.size_capped {size = concat({">= ", size})}
+							suffix := fmt.tprintf(" (%s)", size)
+							if link.refused {suffix = concat({suffix, "  ·  refused"})}
+							name := fit_text(&fonts.body, link.path, inner.w / 3)
+							target_width := inner.w - text_width(&fonts.body, name) - text_width(&fonts.body, arrow) - text_width(&fonts.body, suffix)
+							target := fit_text_left(&fonts.body, import_display_path(link.target), target_width)
+							muted(concat({name, arrow, target, suffix}), inner.x, ly)
+						}
+					}
+					if actionable_links > 0 {
+						muted("Copy the listed links", row.x + 14 * s, row.y + row.h - 25 * s)
+						app.import_candidates[i].include_external_links = checkbox(concat({"import-links:", cand.source, ":", cand.path}), cand.include_external_links, links_rect)
+					}
+					if cand.error == "" {
+						app.import_candidates[i].selected = checkbox(concat({"import-select:", cand.source, ":", cand.path}), cand.selected, select_rect)
+					}
+				}
+				iy += row_h + 8 * s
+			}
+			if header {iy += 6 * s}
+		}
+		if app.import_loading {
+			muted("Scanning launchers...", r.x, iy + 8 * s)
+			iy += fonts.body.height + 8 * s
+		} else if len(app.import_candidates) == 0 {
+			muted("No importable instances found. Use Choose folder... to pick one.", r.x, iy + 8 * s)
+			iy += fonts.body.height + 8 * s
+		}
+		scroll_end(g, t, "import-sources", list, iy - offset - list.y)
+		count := selected_import_count()
+		if count == 0 && !app.import_loading {muted("Select at least one instance.", r.x, footer_y + 10 * s)}
+		if button(g, fonts, t, fmt.tprintf("Import (%d)", count), {r.x + r.w - 120 * s, footer_y, 120 * s, 40 * s}, .Primary, automation = "button:Import selected") && count > 0 {
+			start_selected_import()
+		}
+		if button(g, fonts, t, "Back", {r.x + r.w - 230 * s, footer_y, 100 * s, 40 * s}, .Ghost) {app.new_step = 0}
 	}
 }
 
@@ -347,16 +526,15 @@ new_instance_next :: proc() {
 		close_dialog()
 		open_browse(3)
 	case .Import:
-		close_dialog()
-		path := strings.clone(app.import_path, context.temp_allocator)
-		picked := path != ""
-		if !picked {
-			path, picked = file_dialog(save = false)
-		} else {
+		if app.import_path != "" {
+			// A dropped .mrpack still uses the direct modpack import flow.
+			close_dialog()
+			path := strings.clone(app.import_path, context.temp_allocator)
 			replace(&app.import_path, "")
-		}
-		if picked {
 			op_start(send(struct {op, path: string} {"import_modpack", path}), "Importing modpack")
+		} else {
+			app.new_step = 2
+			start_import_detect()
 		}
 	}
 }

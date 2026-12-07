@@ -68,6 +68,11 @@ App :: struct {
 	instances_search: Text_Field,
 	content_search:  Text_Field,
 	import_path:     string,
+	import_candidates: [dynamic]Import_Candidate,
+	import_store:    Store,
+	import_request:  u64,
+	import_loading:  bool,
+	import_extra:    string,
 	duplicate_worlds: bool,
 	// settings page
 	offline_name:    Text_Field,
@@ -262,6 +267,29 @@ file_dialog :: proc(save: bool, default_name := "", filter := "Modrinth modpack 
 	if !picked {
 		return "", false
 	}
+	n := 0
+	for n < len(buf) && buf[n] != 0 {n += 1}
+	text, err := win.utf16_to_utf8(buf[:n], context.temp_allocator)
+	return text, err == nil
+}
+
+// Folder picker for importing an instance folder, an instances root, or a launcher root.
+folder_dialog :: proc() -> (path: string, ok: bool) {
+	display: [1024]u16
+	title := win.utf8_to_wstring("Choose a launcher instance or instances folder", context.temp_allocator)
+	info := win.BROWSEINFOW {
+		hwndOwner = app.hwnd,
+		pszDisplayName = &display[0],
+		lpszTitle = title,
+		ulFlags = win.BIF_RETURNONLYFSDIRS | win.BIF_NEWDIALOGSTYLE,
+	}
+	pidl := win.SHBrowseForFolderW(&info)
+	// The dialog swallows the mouse-up, so don't leave a widget pressed.
+	ui.active, ui.mouse_down = 0, false
+	if pidl == nil {return "", false}
+	defer win.CoTaskMemFree(pidl)
+	buf: [1024]u16
+	if !win.SHGetPathFromIDListW(pidl, &buf[0]) {return "", false}
 	n := 0
 	for n < len(buf) && buf[n] != 0 {n += 1}
 	text, err := win.utf16_to_utf8(buf[:n], context.temp_allocator)

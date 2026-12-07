@@ -1,0 +1,1 @@
+{"install_stage":"installed","metadata":{"name":"Modrinth Game","game_version":"1.21.1","loader":"quilt","loader_version":{"id":"0.30.2"}},"memory":{"maximum":5120},"java":{"extra_arguments":["-XX:+UseZGC"]},"resolution":[1366,768]}

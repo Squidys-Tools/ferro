@@ -1,0 +1,12 @@
+{
+  "install_stage": "installed",
+  "name": "Current Modrinth",
+  "icon_path": "icon.png",
+  "game_version": "1.21.1",
+  "loader": "fabric",
+  "loader_version": "0.16.9",
+  "java_path": "C:\\Java\\bin\\javaw.exe",
+  "extra_launch_args": ["-XX:+UseG1GC", "-Dcurrent=true"],
+  "memory": { "maximum": 4096 },
+  "game_resolution": [1280, 720]
+}

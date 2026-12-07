@@ -17,6 +17,7 @@ use crate::meta::{JavaVersion, LoaderVersion, Manifest, Meta};
 use crate::gc::{self, CleanReport};
 use crate::icons;
 use crate::local_content::{self, LocalInstall};
+use crate::launcher_import::{self, ImportCandidate, ImportIssue, ImportReport};
 use crate::launcher_update::{self, LauncherUpdate};
 use crate::logs;
 use crate::saves;
@@ -522,6 +523,58 @@ impl Core {
         }
     }
 
+    /// Finds instances from other launchers. Demo roots scan only the fake launcher data inside the demo root.
+    pub async fn detect_imports(&self, extra_paths: Vec<PathBuf>) -> Result<Vec<ImportCandidate>> {
+        let demo_root = self.demo.is_some().then(|| self.paths.root.clone());
+        let ferro_root = self.paths.root.clone();
+        tokio::task::spawn_blocking(move || launcher_import::detect(&extra_paths, demo_root.as_deref(), &ferro_root)).await?
+    }
+
+    /// Imports the selected launcher instances one at a time. A bad selection is reported in the result and does
+    /// not stop the rest of the batch.
+    pub async fn import_instances(&self, selections: Vec<ImportCandidate>, progress: &ProgressFn) -> Result<ImportReport> {
+        if selections.is_empty() {
+            anyhow::bail!("select at least one instance to import");
+        }
+        let total = selections.len() as u64;
+        progress("importing", 0, total);
+        let mut report = ImportReport::default();
+        for (index, selection) in selections.into_iter().enumerate() {
+            let display = selection.name.clone();
+            let outcome = {
+                let _storage = self.storage_lock.read().await;
+                let _content = self.content_lock.lock().await;
+                let paths = self.paths.clone();
+                let item_progress = progress.clone();
+                let sel = selection.clone();
+                let prepared = match tokio::task::spawn_blocking(move || launcher_import::prepare_import(&paths, &sel, &item_progress)).await {
+                    Ok(Ok(prepared)) => Ok(prepared),
+                    Ok(Err(e)) => Err(e),
+                    Err(e) => Err(anyhow::anyhow!("import worker failed: {e}")),
+                };
+                match prepared {
+                    Ok((instance, mut warnings)) => {
+                        let sync = match &self.demo {
+                            Some(cat) => demo::sync_catalog(cat, &instance),
+                            None => content::sync(self.http(), &instance).await,
+                        };
+                        if let Err(e) = sync {
+                            warnings.push(format!("couldn't match imported files against Modrinth: {e:#}"));
+                        }
+                        Ok((instance, warnings))
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            match outcome {
+                Ok((instance, warnings)) => report.imported.push(crate::launcher_import::ImportedInstance { instance, warnings }),
+                Err(e) => report.errors.push(ImportIssue { instance: display, message: format!("{e:#}") }),
+            }
+            progress("importing", index as u64 + 1, total);
+        }
+        Ok(report)
+    }
+
     /// Copies an instance. Worlds (and their backups) are optional; store-backed content is hard-linked.
     pub async fn duplicate_instance(&self, id: &str, include_worlds: bool) -> Result<Instance> {
         let instance = self.instance(id)?;
@@ -654,6 +707,15 @@ impl Core {
     }
 
     pub async fn icon(&self, url: &str, size: u32) -> Result<icons::Icon> {
+        if let Some(id) = url.strip_prefix("instance-icon://") {
+            let instance = self.instance(id)?;
+            let path = instance.dir.join("icon.png");
+            if !path.is_file() {
+                anyhow::bail!("instance has no icon");
+            }
+            let bytes = tokio::fs::read(path).await?;
+            return tokio::task::spawn_blocking(move || icons::decode(&bytes, size)).await?;
+        }
         if let Some(rest) = url.strip_prefix("server-icon://") {
             let rest = rest.split_once('#').map_or(rest, |(key, _)| key);
             let (id, index) = rest.rsplit_once('/').context("bad server icon key")?;

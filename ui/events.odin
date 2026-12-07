@@ -9,6 +9,32 @@ import vmem "core:mem/virtual"
 import "core:strings"
 import win "core:sys/windows"
 
+Import_External_Link :: struct {
+	path, target: string,
+	size: u64,
+	size_capped, refused: bool,
+}
+
+Import_Candidate :: struct {
+	source, path, source_root, profile, name, minecraft, loader, loader_version, error: string,
+	size: u64,
+	warnings: [dynamic]string,
+	external_links: [dynamic]Import_External_Link,
+	selected, include_external_links: bool,
+}
+
+Import_Selection :: struct {
+	source, path: string,
+	source_root, profile: Maybe(string),
+	approved_external_links: [dynamic]Import_External_Link,
+	include_external_links: bool,
+}
+
+Import_Command :: struct {
+	op: string,
+	instances: [dynamic]Import_Selection,
+}
+
 Instance :: struct {
 	id, name, minecraft, loader, loader_version, dir, modpack, icon_url, group: string,
 	last_played, play_seconds, created:                                  i64, // unix seconds; seconds; unix seconds
@@ -277,6 +303,59 @@ handle_event :: proc(e: json.Object) {
 			} else {
 				set_status(concat({"Duplicated as " if duplicating else "Created ", jstr(o, "name")}))
 			}
+		}
+	case "import_candidates":
+		if request != app.import_request {return}
+		a := store_reset(&app.import_store)
+		clear(&app.import_candidates)
+		for v in jarr(e, "instances") {
+			o := v.(json.Object) or_continue
+			candidate := Import_Candidate {
+				source = strings.clone(jstr(o, "source"), a),
+				path = strings.clone(jstr(o, "path"), a),
+				source_root = strings.clone(jstr(o, "source_root"), a),
+				profile = strings.clone(jstr(o, "profile"), a),
+				name = strings.clone(jstr(o, "name"), a),
+				minecraft = strings.clone(jstr(o, "minecraft"), a),
+				loader = strings.clone(jstr(o, "loader"), a),
+				loader_version = strings.clone(jstr(o, "loader_version"), a),
+				error = strings.clone(jstr(o, "error"), a),
+				size = u64(jnum(o, "size")),
+			}
+			for w in jarr(o, "warnings") {
+				append(&candidate.warnings, strings.clone(w.(json.String) or_else "", a))
+			}
+			for v in jarr(o, "external_links") {
+				link := v.(json.Object) or_continue
+				append(&candidate.external_links, Import_External_Link {
+					path = strings.clone(jstr(link, "path"), a),
+					target = strings.clone(jstr(link, "target"), a),
+					size = u64(jnum(link, "size")),
+					size_capped = jbool(link, "size_capped"),
+					refused = jbool(link, "refused"),
+				})
+			}
+			append(&app.import_candidates, candidate)
+		}
+		app.import_loading = false
+		app.import_request = 0
+	case "instances_imported":
+		if request == app.op.request {
+			app.op.request = 0
+			count := len(jarr(e, "instances"))
+			warnings := 0
+			for v in jarr(e, "instances") {
+				o := v.(json.Object) or_continue
+				warnings += len(jarr(o, "warnings"))
+			}
+			errors := len(jarr(e, "errors"))
+			if count > 0 {
+				msg := fmt.tprintf("Imported %d instance%s", count, "s" if count != 1 else "")
+				if warnings > 0 {msg = fmt.tprintf("%s with %d warning%s", msg, warnings, "s" if warnings != 1 else "")}
+				set_status(msg)
+			}
+			if errors > 0 {queue_status(fmt.tprintf("%d instance%s couldn't be imported", errors, "s" if errors != 1 else ""))}
+			send(struct {op: string} {"list_instances"})
 		}
 	case "content":
 		matched := request == app.op.request
@@ -565,6 +644,7 @@ handle_event :: proc(e: json.Object) {
 		if request == app.form.java_req {app.form.java_req = 0}
 		if request == app.search_req {app.search_loading = false}
 		if request == app.dialog.request {app.dialog.loading = false}
+		if request == app.import_request {app.import_request = 0; app.import_loading = false}
 		if request == app.form.request {app.form.saving = false}
 		if request == app.msa_request {
 			app.msa_request = 0

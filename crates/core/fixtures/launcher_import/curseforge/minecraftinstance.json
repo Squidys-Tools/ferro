@@ -1,0 +1,1 @@
+{"name":"CurseForge Fixture","gameVersion":"1.20.1","baseModLoader":{"name":"forge-47.2.0"},"isMemoryOverride":true,"allocatedMemory":6144,"javaArgsOverride":"-XX:+UseG1GC -Dcf=fixture"}

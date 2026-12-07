@@ -21,6 +21,7 @@ use crate::settings::InstanceChanges;
 use crate::download::{ProgressFn, Verify};
 use crate::instance::{Instance, LoaderKind, PlayStats};
 use crate::java_manage::{JavaInstall, JavaRuntimeInfo};
+use crate::launcher_import::{ImportCandidate, ImportIssue};
 use crate::launch::Timings;
 use crate::logs::{LogChunk, LogSource};
 use crate::saves::{Kind as SaveKind, RestoreMode, Screenshot, World};
@@ -155,6 +156,16 @@ pub enum Command {
     ApplyModpackUpdate {
         instance: String,
         version_id: String,
+    },
+    /// Detects importable instances from other launchers; `paths` are optional user-chosen instance folders,
+    /// instances roots, launcher roots or exported MultiMC/Prism zips.
+    ImportDetect {
+        #[serde(default)]
+        paths: Vec<PathBuf>,
+    },
+    /// Imports selected instances. Each candidate's source/path/profile fields locate the source; parsing happens again.
+    ImportInstances {
+        instances: Vec<ImportCandidate>,
     },
     ImportModpack {
         path: PathBuf,
@@ -343,6 +354,12 @@ pub struct ServerSummary {
 }
 
 #[derive(Debug, Serialize)]
+pub struct ImportedSummary {
+    pub instance: InstanceSummary,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct InstanceSummary {
     pub id: String,
     pub name: String,
@@ -362,7 +379,7 @@ impl From<&Instance> for InstanceSummary {
     fn from(i: &Instance) -> Self {
         let lv = i.config.loader.kind_and_version();
         Self {
-            icon_url: i.config.modpack.as_ref().and_then(|m| m.icon_url.clone()),
+            icon_url: i.config.modpack.as_ref().and_then(|m| m.icon_url.clone()).or_else(|| i.dir.join("icon.png").is_file().then(|| format!("instance-icon://{}", i.id))),
             group: i.config.group.clone(),
             created: i.config.created,
             stats: i.stats(),
@@ -416,6 +433,8 @@ pub enum Event {
     Versions { request: u64, versions: Vec<VersionSummary> },
     LoaderVersions { request: u64, versions: Vec<LoaderVersion> },
     InstanceCreated { request: u64, instance: InstanceSummary },
+    ImportCandidates { request: u64, instances: Vec<ImportCandidate> },
+    InstancesImported { request: u64, instances: Vec<ImportedSummary>, errors: Vec<ImportIssue> },
     ModpackUpdate { request: u64, instance: String, update: Option<ModpackUpdate> },
     Accounts { request: u64, accounts: Vec<AccountSummary>, default: Option<String> },
     DeviceCode { request: u64, user_code: String, verification_uri: String, message: String },
@@ -712,6 +731,15 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
             let progress = throttled_progress(sink.clone(), request);
             let instance = core.apply_modpack_update(&instance, &version_id, &progress).await?;
             sink.emit(Event::InstanceCreated { request, instance: (&instance).into() });
+        }
+        Command::ImportDetect { paths } => {
+            sink.emit(Event::ImportCandidates { request, instances: core.detect_imports(paths).await? });
+        }
+        Command::ImportInstances { instances } => {
+            let progress = throttled_progress(sink.clone(), request);
+            let report = core.import_instances(instances, &progress).await?;
+            let instances = report.imported.iter().map(|i| ImportedSummary { instance: (&i.instance).into(), warnings: i.warnings.clone() }).collect();
+            sink.emit(Event::InstancesImported { request, instances, errors: report.errors });
         }
         Command::ImportModpack { path } => {
             let progress = throttled_progress(sink.clone(), request);

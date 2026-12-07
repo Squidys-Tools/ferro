@@ -49,3 +49,21 @@ test_control_cannot_click_behind_a_dialog :: proc(t: ^testing.T) {
 	testing.expect(t, control.stage == .Idle, "the request should be answered")
 	testing.expect(t, strings.contains(control.reply, "blocked by an open dialog"), control.reply)
 }
+
+@(test)
+test_control_button_automation_id_stays_stable_when_label_changes :: proc(t: ^testing.T) {
+	sync.mutex_lock(&keyboard_test_lock)
+	defer sync.mutex_unlock(&keyboard_test_lock)
+	defer control_test_reset()
+
+	control.req = {op = strings.clone("click"), name = strings.clone("button:Import selected")}
+	control.raw = strings.clone("{}")
+	control.stage = .Lookup
+	button(nil, nil, nil, "Import (0)", {10, 10, 100, 30}, draw = false, automation = "button:Import selected")
+	control_end_frame()
+	testing.expect(t, control.stage == .Activate, "the stable automation id should be found")
+	button(nil, nil, nil, "Import (3)", {10, 10, 100, 30}, draw = false, automation = "button:Import selected")
+	control_end_frame()
+	testing.expect(t, control.stage == .Idle, "the request should be answered even after the visible count changes")
+	testing.expect_value(t, control.reply, `{"ok":true}`)
+}

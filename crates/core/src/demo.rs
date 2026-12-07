@@ -158,7 +158,7 @@ fn add(cat: &Catalog, paths: &Paths, instance: &Instance, manifest: &mut Content
     let store = store_path(paths, &file.hashes.sha1);
     if !store.exists() {
         std::fs::create_dir_all(store.parent().expect("store path has a parent"))?;
-        std::fs::write(&store, fake_file(&p.hit.slug, &v.version_number))?;
+        std::fs::write(&store, fake_file(&p.hit.slug, &v.version_number, &p.hit.project_type))?;
     }
     let requires: Vec<String> = v.dependencies.iter().filter(|d| d.dependency_type == DependencyType::Required).filter_map(|d| d.project_id.clone()).collect();
     let entry = ContentEntry {
@@ -371,7 +371,7 @@ pub(crate) fn import_modpack(cat: &Catalog, paths: &Paths, mrpack_path: &Path, p
             let src = store_path(paths, sha);
             if !src.exists() {
                 std::fs::create_dir_all(src.parent().expect("store path has parent"))?;
-                std::fs::write(&src, fake_file(&project.hit.slug, &version.version_number))?;
+                std::fs::write(&src, fake_file(&project.hit.slug, &version.version_number, &project.hit.project_type))?;
             }
             link_from_store(&src, &game.join(&rel))?;
         }
@@ -781,10 +781,176 @@ pub fn generate(root: &Path, force: bool) -> Result<Summary> {
     store.save(&paths)?;
 
     let instances = generate_instances(&paths, &cat)?;
+    generate_import_sources(&paths, &cat)?;
     generate_skins(&paths, &store.accounts)?;
     generate_themes(&paths)?;
     generate_cleanup_debris(&paths)?;
     Ok(Summary { root, instances, projects: cat.projects.len(), accounts: names.len() })
+}
+
+/// The newest catalog file for a project, written with the exact bytes the catalog hashes. Imported demo content
+/// therefore gets hash-matched offline just like content downloaded by ferro.
+fn write_catalog_content(cat: &Catalog, folder: &Path, slug: &str, minecraft: &str, loaders: &[&str]) -> Result<()> {
+    let project = cat.project(slug)?;
+    let version = pick(&compatible(project, loaders, Some(minecraft))).or_else(|| project.versions.first()).context("demo catalog content has no versions")?;
+    let file = version.primary_file().context("demo catalog version has no file")?;
+    std::fs::create_dir_all(folder)?;
+    std::fs::write(folder.join(&file.filename), fake_file(&project.hit.slug, &version.version_number, &project.hit.project_type))?;
+    Ok(())
+}
+
+fn demo_game_bits(game: &Path) -> Result<()> {
+    write_lines(&game.join("options.txt"), &["fov:80".into(), "fullscreen:false".into()])?;
+    write_lines(&game.join("servers.dat"), &["demo server list placeholder".into()])?;
+    write_lines(&game.join("saves").join("Imported World").join("level.dat"), &["demo world data".into()])?;
+    write_bytes(&game.join("screenshots").join("base.png"), &icon_png(1234, 320))?;
+    write_lines(&game.join("config").join("imported.toml"), &["imported = true".into()])?;
+    Ok(())
+}
+
+fn demo_junction(link: &Path, target: &Path) -> Result<()> {
+    std::fs::create_dir_all(target)?;
+    // `cmd` treats forward slashes in these arguments as switches, so normalize the paths before handing them over.
+    let link = link.to_string_lossy().replace('/', "\\");
+    let target = target.to_string_lossy().replace('/', "\\");
+    let output = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&target).output()?;
+    if !output.status.success() {
+        anyhow::bail!("couldn't create demo junction {}: {}", link, String::from_utf8_lossy(&output.stderr));
+    }
+    Ok(())
+}
+
+fn write_demo_prism_metadata(instance: &Path, name: &str) -> Result<()> {
+    write_lines(&instance.join("instance.cfg"), &[format!("name={name}")])?;
+    write_lines(&instance.join("mmc-pack.json"), &[serde_json::to_string_pretty(&json!({
+        "components": [{"uid":"net.minecraft","version":"1.21.1"}]
+    }))?])?;
+    Ok(())
+}
+
+/// Fake installations of other launchers inside the demo root. Import detection uses these paths only when
+/// `demo = true`, so demo mode never reads real `%APPDATA%` launchers.
+fn generate_import_sources(paths: &Paths, cat: &Catalog) -> Result<()> {
+    let base = paths.root.join("import-sources");
+
+    // Prism Launcher / MultiMC layout.
+    write_lines(&base.join("prism/prismlauncher.cfg"), &["[General]".into()])?;
+    let prism = base.join("prism/instances/Prism Import");
+    let game = prism.join(".minecraft");
+    std::fs::create_dir_all(&game)?;
+    write_lines(&prism.join("instance.cfg"), &[
+        "[General]".into(),
+        "name=Prism Import".into(),
+        "OverrideMemory=true".into(),
+        "MinMemAlloc=1024".into(),
+        "MaxMemAlloc=6144".into(),
+        "OverrideJavaArgs=true".into(),
+        "JvmArgs=-XX:+UseZGC -Ddemo=true".into(),
+        "OverrideWindow=true".into(),
+        "MinecraftWinWidth=1280".into(),
+        "MinecraftWinHeight=720".into(),
+    ])?;
+    write_lines(&prism.join("mmc-pack.json"), &[serde_json::to_string_pretty(&json!({
+        "components": [
+            {"uid":"net.minecraft","version":"1.21.1"},
+            {"uid":"net.fabricmc.fabric-loader","version":"0.20.1"}
+        ]
+    }))?])?;
+    demo_game_bits(&game)?;
+    write_catalog_content(cat, &game.join("mods"), "swiftlight", "1.21.1", &["fabric"])?;
+    write_catalog_content(cat, &game.join("resourcepacks"), "faithful-remix-32x", "1.21.1", &["minecraft"])?;
+    write_catalog_content(cat, &game.join("shaderpacks"), "solar-shaders", "1.21.1", &[])?;
+    write_bytes(&prism.join("icon.png"), &icon_png(42, 64))?;
+
+    // One external link exercises the opt-in row without crowding the dialog.
+    let one = base.join("prism/instances/Prism One Link");
+    let game = one.join(".minecraft");
+    std::fs::create_dir_all(&game)?;
+    write_demo_prism_metadata(&one, "Prism One Link")?;
+    demo_junction(&game.join("screenshots"), &base.join("shared-one/screenshots"))?;
+    demo_game_bits(&game)?;
+
+    // Three external links exercise scrolling and make sure the two checkboxes cannot overlap.
+    let many = base.join("prism/instances/Prism Three Links");
+    let game = many.join(".minecraft");
+    std::fs::create_dir_all(&game)?;
+    write_demo_prism_metadata(&many, "Prism Three Links")?;
+    for folder in ["saves", "screenshots", "config"] {
+        demo_junction(&game.join(folder), &base.join("shared-three").join(folder))?;
+    }
+    demo_game_bits(&game)?;
+
+    // CurseForge stores metadata beside the game folders in the instance root.
+    let cf = base.join("curseforge/minecraft/Instances/CurseForge Import");
+    std::fs::create_dir_all(&cf)?;
+    write_bytes(&cf.join("icon.png"), &icon_png(55, 64))?;
+    write_lines(&cf.join("minecraftinstance.json"), &[serde_json::to_string_pretty(&json!({
+        "name": "CurseForge Import",
+        "gameVersion": "1.20.1",
+        "profileImagePath": "icon.png",
+        "baseModLoader": {"name": "forge-47.4.28"},
+        "isMemoryOverride": true,
+        "allocatedMemory": 8192,
+        "javaArgsOverride": "-XX:+UseG1GC -Dcf=demo"
+    }))?])?;
+    demo_game_bits(&cf)?;
+    write_catalog_content(cat, &cf.join("mods"), "loom-api", "1.20.1", &["forge"])?;
+    write_catalog_content(cat, &cf.join("mods"), "hopper-tuner", "1.20.1", &["forge"])?;
+    write_catalog_content(cat, &cf.join("resourcepacks"), "soft-vanilla", "1.20.1", &["minecraft"])?;
+
+    // The official launcher: only profiles with a custom gameDir are importable.
+    let official_root = base.join("official/.minecraft");
+    let official_game = official_root.join("profiles/Official Import");
+    std::fs::create_dir_all(&official_game)?;
+    demo_game_bits(&official_game)?;
+    write_catalog_content(cat, &official_game.join("mods"), "pocket-map", "1.21.1", &["fabric"])?;
+    let version_id = "fabric-loader-0.20.1-1.21.1";
+    write_lines(&official_root.join("versions").join(version_id).join(format!("{version_id}.json")), &[serde_json::to_string_pretty(&json!({
+        "id": version_id,
+        "inheritsFrom": "1.21.1",
+        "type": "release"
+    }))?])?;
+    let icon = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(icon_png(77, 64))
+    };
+    write_lines(&official_root.join("launcher_profiles.json"), &[serde_json::to_string_pretty(&json!({
+        "profiles": {
+            "official-demo": {
+                "name": "Official Import",
+                "type": "custom",
+                "lastVersionId": version_id,
+                "gameDir": official_game.to_string_lossy(),
+                "javaArgs": "-XX:+UseZGC",
+                "resolution": {"width": 1600, "height": 900},
+                "icon": format!("data:image/png;base64,{icon}")
+            },
+            "not-importable": {
+                "name": "Default profile",
+                "lastVersionId": "1.21.1"
+            }
+        }
+    }))?])?;
+
+    // Older Modrinth App profile.json layout (newer app installs use app.db and are intentionally not guessed).
+    let modrinth = base.join("modrinth/profiles/Modrinth Import");
+    std::fs::create_dir_all(&modrinth)?;
+    demo_game_bits(&modrinth)?;
+    write_catalog_content(cat, &modrinth.join("mods"), "tidy-inventory", "1.21.1", &["quilt", "fabric"])?;
+    write_lines(&modrinth.join("profile.json"), &[serde_json::to_string_pretty(&json!({
+        "install_stage": "installed",
+        "metadata": {
+            "name": "Modrinth Import",
+            "game_version": "1.21.1",
+            "loader": "quilt",
+            "loader_version": {"id": "0.30.2"}
+        },
+        "memory": {"maximum": 5120},
+        "java": {"extra_arguments": ["-XX:+UseZGC", "-Dmodrinth=demo"]},
+        "resolution": [1366, 768]
+    }))?])?;
+    write_bytes(&modrinth.join("icon.png"), &icon_png(99, 64))?;
+    Ok(())
 }
 
 fn now() -> u64 {
@@ -809,10 +975,40 @@ fn slugify(title: &str) -> String {
     if out.is_empty() { format!("project-{:x}", seed(title) % 0xffff) } else { out }
 }
 
-fn fake_file(slug: &str, version: &str) -> Vec<u8> {
-    format!("ferro demo file\nproject: {slug}\nversion: {version}\n").into_bytes()
+fn fake_file(slug: &str, version: &str, project_type: &str) -> Vec<u8> {
+    // Real launchers store archives, and import detection inspects archive metadata. Keep the bytes deterministic.
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(&mut cursor);
+        let options = zip::write::SimpleFileOptions::default();
+        let marker = format!("ferro demo file\nproject: {slug}\nversion: {version}\n");
+        match project_type {
+            "mod" => {
+                zip.start_file("fabric.mod.json", options).unwrap();
+                zip.write_all(format!("{{\"id\":\"{}\",\"version\":\"{}\"}}", slug.replace('-', "_"), version).as_bytes()).unwrap();
+                zip.start_file("META-INF/mods.toml", options).unwrap();
+                zip.write_all(marker.as_bytes()).unwrap();
+            }
+            "shader" => {
+                zip.start_file("shaders/demo.txt", options).unwrap();
+                zip.write_all(marker.as_bytes()).unwrap();
+            }
+            "resourcepack" => {
+                zip.start_file("pack.mcmeta", options).unwrap();
+                zip.write_all(br#"{"pack":{"pack_format":15,"description":"ferro demo pack"}}"#).unwrap();
+                zip.start_file("assets/demo.txt", options).unwrap();
+                zip.write_all(marker.as_bytes()).unwrap();
+            }
+            _ => {
+                zip.start_file("demo.txt", options).unwrap();
+                zip.write_all(marker.as_bytes()).unwrap();
+            }
+        }
+        zip.finish().unwrap();
+    }
+    cursor.into_inner()
 }
-
 fn sha1_hex(bytes: &[u8]) -> String {
     hex::encode(Sha1::digest(bytes))
 }
@@ -1072,7 +1268,7 @@ fn build_versions(slug: &str, spec: &Spec, h: u64) -> Vec<Version> {
             let number = format!("{major}.{minor}.{}+{gv}", (h >> 8) % 5 + (count - k) as u64);
             minor -= 1;
             let filename = format!("{slug}-{number}.{ext}");
-            let bytes = fake_file(slug, &number);
+            let bytes = fake_file(slug, &number, spec.project_type);
             let version_type = if gi == first && k == 0 && h.is_multiple_of(5) { "beta" } else { "release" };
             let mut requires = spec.requires.clone();
             if spec.project_type == "modpack" {
@@ -1354,6 +1550,12 @@ fn demo_world_backup(game: &Path, world: &str, stamp: &str) -> Result<()> {
         }
     }
     zip.finish()?;
+    Ok(())
+}
+
+fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    std::fs::create_dir_all(path.parent().expect("file has a parent"))?;
+    std::fs::write(path, bytes)?;
     Ok(())
 }
 
