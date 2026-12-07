@@ -210,12 +210,14 @@ top_bar :: proc(W, pad: f32) {
 	draw_slot(g, .Topbar, {0, 0, W, h})
 	if line := style(.Topbar).border; line.a > 0 {fill(g, {0, h - s, W, s}, line)}
 
-	// Logo
+	// Logo: the app icon and the wordmark. A theme that gives the `logo` slot an effect draws that instead of the icon.
 	logo_x := pad
 	if style(.Logo).effect != .None {
 		size := fonts.title.height * 1.4
 		draw_slot(g, .Logo, {pad - 4 * s, (h - size) / 2, size, size}, 0)
 		logo_x += size
+	} else if mark := draw_logo(g, pad, h / 2); mark > 0 {
+		logo_x += mark + 10 * s
 	}
 	logo_w := draw_text(g, &fonts.title, "ferro", logo_x, (h - fonts.title.height) / 2, slot_text(.Logo))
 	if app.demo {
