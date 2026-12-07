@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Ferro - Spark Core Paper cut</title>
+  <defs>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4a5675"/>
+      <stop offset=".45" stop-color="#252d3f"/>
+      <stop offset="1" stop-color="#141821"/>
+    </linearGradient>
+    <clipPath id="clip"><rect x="12" y="12" width="232" height="232" rx="52"/></clipPath>
+    <clipPath id="hole"><path d="M128 78L171.3 103L171.3 153L128 178L84.7 153L84.7 103Z"/></clipPath>
+  </defs>
+  <g clip-path="url(#clip)">
+    <rect x="12" y="12" width="232" height="232" rx="52" fill="#161c2b"/>
+    <path d="M20 128a108 108 0 1 0 216 0a108 108 0 1 0 -216 0Z" fill="#0b0e15" fill-opacity="0.18" transform="translate(0 2)"/>
+    <path d="M20 128a108 108 0 1 0 216 0a108 108 0 1 0 -216 0Z" fill="#0b0e15" fill-opacity="0.11" transform="translate(0 4.5)"/>
+    <path d="M20 128a108 108 0 1 0 216 0a108 108 0 1 0 -216 0Z" fill="#0b0e15" fill-opacity="0.07" transform="translate(0 8)"/>
+    <path d="M20 128a108 108 0 1 0 216 0a108 108 0 1 0 -216 0Z" fill="#1b2448"/>
+    <path d="M128 42L202.5 85L202.5 171L128 214L53.5 171L53.5 85Z" fill="#0b0e15" fill-opacity="0.18" transform="translate(0 2)"/>
+    <path d="M128 42L202.5 85L202.5 171L128 214L53.5 171L53.5 85Z" fill="#0b0e15" fill-opacity="0.11" transform="translate(0 4.5)"/>
+    <path d="M128 42L202.5 85L202.5 171L128 214L53.5 171L53.5 85Z" fill="#0b0e15" fill-opacity="0.07" transform="translate(0 8)"/>
+    <path d="M128 42L202.5 85L202.5 171L128 214L53.5 171L53.5 85Z" fill="#c9d1dd"/>
+    <path d="M202.5 85L202.5 171L128 214L53.5 171L84.7 153L128 178L171.3 153L171.3 103Z" fill="#0b0e15" fill-opacity="0.18" transform="translate(0 2)"/>
+    <path d="M202.5 85L202.5 171L128 214L53.5 171L84.7 153L128 178L171.3 153L171.3 103Z" fill="#0b0e15" fill-opacity="0.11" transform="translate(0 4.5)"/>
+    <path d="M202.5 85L202.5 171L128 214L53.5 171L84.7 153L128 178L171.3 153L171.3 103Z" fill="#0b0e15" fill-opacity="0.07" transform="translate(0 8)"/>
+    <path d="M202.5 85L202.5 171L128 214L53.5 171L84.7 153L128 178L171.3 153L171.3 103Z" fill="#7f8ca2"/>
+    <path d="M202.5 171L128 214L53.5 171L84.7 153L128 178L171.3 153Z" fill="#0b0e15" fill-opacity="0.18" transform="translate(0 2)"/>
+    <path d="M202.5 171L128 214L53.5 171L84.7 153L128 178L171.3 153Z" fill="#0b0e15" fill-opacity="0.11" transform="translate(0 4.5)"/>
+    <path d="M202.5 171L128 214L53.5 171L84.7 153L128 178L171.3 153Z" fill="#0b0e15" fill-opacity="0.07" transform="translate(0 8)"/>
+    <path d="M202.5 171L128 214L53.5 171L84.7 153L128 178L171.3 153Z" fill="#55617a"/>
+    <path d="M128 78L171.3 103L171.3 153L128 178L84.7 153L84.7 103Z" fill="#22306a"/>
+    <path d="M128 78L171.3 103L171.3 153L128 178L84.7 153L84.7 103Z" fill="none" stroke="#0b0e15" stroke-opacity=".45" stroke-width="12" clip-path="url(#hole)" transform="translate(0 5)"/>
+    <path d="M128 30L141 115L216 128L141 141L128 226L115 141L40 128L115 115Z" fill="#0b0e15" fill-opacity="0.18" transform="translate(0 2)"/>
+    <path d="M128 30L141 115L216 128L141 141L128 226L115 141L40 128L115 115Z" fill="#0b0e15" fill-opacity="0.11" transform="translate(0 4.5)"/>
+    <path d="M128 30L141 115L216 128L141 141L128 226L115 141L40 128L115 115Z" fill="#0b0e15" fill-opacity="0.07" transform="translate(0 8)"/>
+    <path d="M128 30L141 115L216 128L141 141L128 226L115 141L40 128L115 115Z" fill="#5580ff"/>
+    <path d="M128 92L134 122L152 128L134 134L128 164L122 134L104 128L122 122Z" fill="#0b0e15" fill-opacity="0.18" transform="translate(0 2)"/>
+    <path d="M128 92L134 122L152 128L134 134L128 164L122 134L104 128L122 122Z" fill="#0b0e15" fill-opacity="0.11" transform="translate(0 4.5)"/>
+    <path d="M128 92L134 122L152 128L134 134L128 164L122 134L104 128L122 122Z" fill="#0b0e15" fill-opacity="0.07" transform="translate(0 8)"/>
+    <path d="M128 92L134 122L152 128L134 134L128 164L122 134L104 128L122 122Z" fill="#c9d7ff"/>
+    <path d="M120 128a8 8 0 1 0 16 0a8 8 0 1 0 -16 0Z" fill="#0b0e15" fill-opacity="0.18" transform="translate(0 2)"/>
+    <path d="M120 128a8 8 0 1 0 16 0a8 8 0 1 0 -16 0Z" fill="#0b0e15" fill-opacity="0.11" transform="translate(0 4.5)"/>
+    <path d="M120 128a8 8 0 1 0 16 0a8 8 0 1 0 -16 0Z" fill="#0b0e15" fill-opacity="0.07" transform="translate(0 8)"/>
+    <path d="M120 128a8 8 0 1 0 16 0a8 8 0 1 0 -16 0Z" fill="#ffffff"/>
+  </g>
+  <rect x="13" y="13" width="230" height="230" rx="51" fill="none" stroke="url(#rim)" stroke-width="2"/>
+</svg>

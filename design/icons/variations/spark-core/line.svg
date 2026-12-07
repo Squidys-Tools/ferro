@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Ferro - Spark Core Line</title>
+  <defs>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4a5675"/>
+      <stop offset=".45" stop-color="#252d3f"/>
+      <stop offset="1" stop-color="#141821"/>
+    </linearGradient>
+    <clipPath id="clip"><rect x="12" y="12" width="232" height="232" rx="52"/></clipPath>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1c2332"/>
+      <stop offset="1" stop-color="#0c0f15"/>
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#clip)">
+    <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#tile)"/>
+    <path d="M128 42L202.5 85L202.5 171L128 214L53.5 171L53.5 85ZM128 78L171.3 103L171.3 153L128 178L84.7 153L84.7 103ZM128 42L128 78M202.5 85L171.3 103M202.5 171L171.3 153M128 214L128 178M53.5 171L84.7 153M53.5 85L84.7 103" fill="none" stroke="#aeb9cb" stroke-width="6" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="M128 30L141 115L216 128L141 141L128 226L115 141L40 128L115 115Z" fill="#141a25" stroke="#5580ff" stroke-width="6" stroke-linejoin="round"/>
+    <path d="M128 92L134 122L152 128L134 134L128 164L122 134L104 128L122 122Z" fill="none" stroke="#c9d7ff" stroke-width="3" stroke-linejoin="round"/>
+    <circle cx="128" cy="128" r="5" fill="#ffffff"/>
+  </g>
+  <rect x="13" y="13" width="230" height="230" rx="51" fill="none" stroke="url(#rim)" stroke-width="2"/>
+</svg>

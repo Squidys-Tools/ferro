@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Ferro - Spark Core Enamel pin</title>
+  <defs>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4a5675"/>
+      <stop offset=".45" stop-color="#252d3f"/>
+      <stop offset="1" stop-color="#141821"/>
+    </linearGradient>
+    <clipPath id="clip"><rect x="12" y="12" width="232" height="232" rx="52"/></clipPath>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1c2332"/>
+      <stop offset="1" stop-color="#0c0f15"/>
+    </linearGradient>
+    <linearGradient id="metal" gradientUnits="userSpaceOnUse" x1="0" y1="30" x2="0" y2="226">
+      <stop offset="0" stop-color="#f4f7fb"/>
+      <stop offset=".5" stop-color="#a9b4c6"/>
+      <stop offset="1" stop-color="#6a768c"/>
+    </linearGradient>
+    <clipPath id="pin"><path d="M128 42L202.5 85L202.5 171L128 214L53.5 171L53.5 85ZM128 30L141 115L216 128L141 141L128 226L115 141L40 128L115 115Z"/></clipPath>
+  </defs>
+  <g clip-path="url(#clip)">
+    <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#tile)"/>
+    <path d="M128 42L202.5 85L202.5 171L128 214L53.5 171L53.5 85ZM128 30L141 115L216 128L141 141L128 226L115 141L40 128L115 115Z" fill="#000000" fill-opacity=".22" transform="translate(0 10)"/>
+    <path d="M128 42L202.5 85L202.5 171L128 214L53.5 171L53.5 85ZM128 30L141 115L216 128L141 141L128 226L115 141L40 128L115 115Z" fill="#000000" fill-opacity=".35" transform="translate(0 5)"/>
+    <path d="M128 42L202.5 85L202.5 171L128 214L53.5 171L53.5 85ZM128 30L141 115L216 128L141 141L128 226L115 141L40 128L115 115Z" fill="url(#metal)"/>
+    <path d="M128 42L202.5 85L171.3 103L128 78Z" fill="#aeb9cb"/>
+    <path d="M202.5 85L202.5 171L171.3 153L171.3 103Z" fill="#7d8aa0"/>
+    <path d="M202.5 171L128 214L128 178L171.3 153Z" fill="#566279"/>
+    <path d="M128 214L53.5 171L84.7 153L128 178Z" fill="#4a5568"/>
+    <path d="M53.5 171L53.5 85L84.7 103L84.7 153Z" fill="#93a0b5"/>
+    <path d="M53.5 85L128 42L128 78L84.7 103Z" fill="#d3dae5"/>
+    <path d="M128 78L171.3 103L171.3 153L128 178L84.7 153L84.7 103Z" fill="#1a2140"/>
+    <path d="M128 42L202.5 85L202.5 171L128 214L53.5 171L53.5 85ZM128 78L171.3 103L171.3 153L128 178L84.7 153L84.7 103ZM128 42L128 78M202.5 85L171.3 103M202.5 171L171.3 153M128 214L128 178M53.5 171L84.7 153M53.5 85L84.7 103" fill="none" stroke="url(#metal)" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="M128 30L141 115L216 128L141 141L128 226L115 141L40 128L115 115Z" fill="#5580ff" stroke="url(#metal)" stroke-width="5" stroke-linejoin="round"/>
+    <path d="M128 92L134 122L152 128L134 134L128 164L122 134L104 128L122 122Z" fill="#c9d7ff" stroke="url(#metal)" stroke-width="3" stroke-linejoin="round"/>
+    <circle cx="128" cy="128" r="6" fill="url(#metal)"/>
+    <g clip-path="url(#pin)">
+    <ellipse cx="96" cy="78" rx="78" ry="34" fill="#ffffff" fill-opacity=".2" transform="rotate(-30 96 78)"/>
+    <path d="M70 92Q86 62 116 52" fill="none" stroke="#ffffff" stroke-opacity=".7" stroke-width="3" stroke-linecap="round"/>
+    </g>
+  </g>
+  <rect x="13" y="13" width="230" height="230" rx="51" fill="none" stroke="url(#rim)" stroke-width="2"/>
+</svg>

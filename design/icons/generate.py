@@ -44,23 +44,26 @@ VARIATIONS = {
     # concepts with no vector master
     "spark-core": [
         ("pixel-forged", "Pixel Forged"),
+        ("riso", "Riso"),
+        ("etched", "Etched"),
+        ("linocut", "Linocut"),
+        ("paper", "Paper cut"),
+        ("glass", "Stained glass"),
+        ("flat", "Flat"),
+        ("line", "Line"),
+        ("engraving", "Engraving"),
+        ("enamel", "Enamel pin"),
+        ("neon", "Neon"),
+        ("blueprint", "Blueprint"),
     ],
     "temper": [
         ("pixel", "Pixel"),
     ],
-    "lattice": [
-        ("riso", "Riso"),
-    ],
     "damascus": [
         ("etched", "Etched"),
     ],
-    # more abstract ideas, one style each
-    "ideas": [
-        ("field", "Field (riso)"),
-        ("meteorite", "Meteorite (riso)"),
-    ],
 }
-VARIATION_NAMES = {"spark-core": "Spark Core", "temper": "Temper", "lattice": "Lattice", "damascus": "Damascus", "ideas": "More ideas"}
+VARIATION_NAMES = {"spark-core": "Spark Core", "temper": "Temper", "damascus": "Damascus"}
 VARIATION_SIZES = (48, 256, 512)
 
 FONT_REGULAR = r"C:\Windows\Fonts\segoeui.ttf"
@@ -631,10 +634,11 @@ def render_variations() -> None:
     """PNGs for each variation plus variations/overview.png: the current master beside its variations."""
     masters = dict(CONCEPTS)
     names = masters | VARIATION_NAMES
-    cell, gap, left, top, row_h = 256, 28, 48, 120, 400
-    cols = max(len(v) + (k in masters) for k, v in VARIATIONS.items())
+    cell, gap, left, top, row_h, wrap_h, max_cols = 256, 28, 48, 120, 400, 364, 4
+    counts = [len(v) + (k in masters) for k, v in VARIATIONS.items()]
+    cols = min(max_cols, max(counts))
     W = left * 2 + cols * cell + (cols - 1) * gap
-    H = top + row_h * len(VARIATIONS) + 20
+    H = top + sum(row_h + wrap_h * ((n - 1) // max_cols) for n in counts) + 20
     base = Image.new("RGBA", (W, H), (17, 18, 22, 255))
     d = ImageDraw.Draw(base)
     text(d, (left, 28), "Shortlist", 32, (238, 241, 247), "semibold")
@@ -651,12 +655,13 @@ def render_variations() -> None:
                 render_svg(str(src.resolve()), size).save(out_dir / f"{slug}-{size}.png", optimize=True)
             entries.append((src, label))
         for i, (src, label) in enumerate(entries):
-            x = left + i * (cell + gap)
-            text(d, (x, y + 36), label, 15, (137, 145, 160) if label == "Current" else (220, 224, 232), "semibold")
-            paste(base, render_svg(str(src.resolve()), 256), (x, y + 62))
-            d.rounded_rectangle((x, y + 326, x + 64, y + 390), radius=10, fill=(32, 33, 38))
-            paste(base, render_svg(str(src.resolve()), 48), (x + 8, y + 334))
-        y += row_h
+            x = left + (i % max_cols) * (cell + gap)
+            yy = y + (i // max_cols) * wrap_h
+            text(d, (x, yy + 36), label, 15, (137, 145, 160) if label == "Current" else (220, 224, 232), "semibold")
+            paste(base, render_svg(str(src.resolve()), 256), (x, yy + 62))
+            d.rounded_rectangle((x, yy + 326, x + 64, yy + 390), radius=10, fill=(32, 33, 38))
+            paste(base, render_svg(str(src.resolve()), 48), (x + 8, yy + 334))
+        y += row_h + wrap_h * ((len(entries) - 1) // max_cols)
     base.convert("RGB").save(ROOT / "variations" / "overview.png", optimize=True)
 
 

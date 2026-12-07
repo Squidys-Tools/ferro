@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Ferro - Spark Core Stained glass</title>
+  <defs>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4a5675"/>
+      <stop offset=".45" stop-color="#252d3f"/>
+      <stop offset="1" stop-color="#141821"/>
+    </linearGradient>
+    <clipPath id="clip"><rect x="12" y="12" width="232" height="232" rx="52"/></clipPath>
+    <radialGradient id="light" cx=".25" cy=".2" r=".9">
+      <stop offset="0" stop-color="#ffffff" stop-opacity=".24"/>
+      <stop offset=".6" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <g clip-path="url(#clip)">
+    <rect x="12" y="12" width="232" height="232" rx="52" fill="#0c0f16"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L214.7 185.4L219.9 176.6L224.3 167.4L227.7 157.8L230.1 147.8Z" fill="#334992"/>
+    <path d="M230.1 147.8L227.7 157.8L224.3 167.4L219.9 176.6L214.7 185.4L311.5 249.4L322.5 230.9L331.6 211.3L338.8 190.9L344 170Z" fill="#1d2749"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L186.2 214.2L194.3 208.1L201.9 201.2L208.7 193.6L214.7 185.4Z" fill="#4059ab"/>
+    <path d="M214.7 185.4L208.7 193.6L201.9 201.2L194.3 208.1L186.2 214.2L251 310.4L268.3 297.5L284.2 282.9L298.7 266.8L311.5 249.4Z" fill="#253363"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L148.7 229.9L158.6 227.4L168.2 223.9L177.4 219.5L186.2 214.2Z" fill="#304691"/>
+    <path d="M186.2 214.2L177.4 219.5L168.2 223.9L158.6 227.4L148.7 229.9L171.9 343.6L192.8 338.2L213.1 330.9L232.6 321.6L251 310.4Z" fill="#222c4d"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L108.2 230.1L118.3 231.5L128.5 232L138.6 231.5L148.7 229.9Z" fill="#4861ae"/>
+    <path d="M148.7 229.9L138.6 231.5L128.5 232L118.3 231.5L108.2 230.1L86 344L107.4 347L129 348L150.5 346.8L171.9 343.6Z" fill="#303d6b"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L70.6 214.7L79.4 219.9L88.6 224.3L98.2 227.7L108.2 230.1Z" fill="#3c5097"/>
+    <path d="M108.2 230.1L98.2 227.7L88.6 224.3L79.4 219.9L70.6 214.7L6.6 311.5L25.1 322.5L44.7 331.6L65.1 338.8L86 344Z" fill="#1f294a"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L41.8 186.2L47.9 194.3L54.8 201.9L62.4 208.7L70.6 214.7Z" fill="#425bac"/>
+    <path d="M70.6 214.7L62.4 208.7L54.8 201.9L47.9 194.3L41.8 186.2L-54.4 251L-41.5 268.3L-26.9 284.2L-10.8 298.7L6.6 311.5Z" fill="#273564"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L26.1 148.7L28.6 158.6L32.1 168.2L36.5 177.4L41.8 186.2Z" fill="#324892"/>
+    <path d="M41.8 186.2L36.5 177.4L32.1 168.2L28.6 158.6L26.1 148.7L-87.6 171.9L-82.2 192.8L-74.9 213.1L-65.6 232.6L-54.4 251Z" fill="#1d2749"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L25.9 108.2L24.5 118.3L24 128.5L24.5 138.6L26.1 148.7Z" fill="#3d57a9"/>
+    <path d="M26.1 148.7L24.5 138.6L24 128.5L24.5 118.3L25.9 108.2L-88 86L-91 107.4L-92 129L-90.8 150.5L-87.6 171.9Z" fill="#323f6d"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L41.3 70.6L36.1 79.4L31.7 88.6L28.3 98.2L25.9 108.2Z" fill="#3d5197"/>
+    <path d="M25.9 108.2L28.3 98.2L31.7 88.6L36.1 79.4L41.3 70.6L-55.5 6.6L-66.5 25.1L-75.6 44.7L-82.8 65.1L-88 86Z" fill="#2a3353"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L69.8 41.8L61.7 47.9L54.1 54.8L47.3 62.4L41.3 70.6Z" fill="#475fae"/>
+    <path d="M41.3 70.6L47.3 62.4L54.1 54.8L61.7 47.9L69.8 41.8L5 -54.4L-12.3 -41.5L-28.2 -26.9L-42.7 -10.8L-55.5 6.6Z" fill="#253363"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L107.3 26.1L97.4 28.6L87.8 32.1L78.6 36.5L69.8 41.8Z" fill="#344a93"/>
+    <path d="M69.8 41.8L78.6 36.5L87.8 32.1L97.4 28.6L107.3 26.1L84.1 -87.6L63.2 -82.2L42.9 -74.9L23.4 -65.6L5 -54.4Z" fill="#263050"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L147.8 25.9L137.7 24.5L127.5 24L117.4 24.5L107.3 26.1Z" fill="#465ead"/>
+    <path d="M107.3 26.1L117.4 24.5L127.5 24L137.7 24.5L147.8 25.9L170 -88L148.6 -91L127 -92L105.5 -90.8L84.1 -87.6Z" fill="#313e6c"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L185.4 41.3L176.6 36.1L167.4 31.7L157.8 28.3L147.8 25.9Z" fill="#3e5298"/>
+    <path d="M147.8 25.9L157.8 28.3L167.4 31.7L176.6 36.1L185.4 41.3L249.4 -55.5L230.9 -66.5L211.3 -75.6L190.9 -82.8L170 -88Z" fill="#1d2748"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L214.2 69.8L208.1 61.7L201.2 54.1L193.6 47.3L185.4 41.3Z" fill="#445cac"/>
+    <path d="M185.4 41.3L193.6 47.3L201.2 54.1L208.1 61.7L214.2 69.8L310.4 5L297.5 -12.3L282.9 -28.2L266.8 -42.7L249.4 -55.5Z" fill="#2e3b69"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L229.9 107.3L227.4 97.4L223.9 87.8L219.5 78.6L214.2 69.8Z" fill="#374d94"/>
+    <path d="M214.2 69.8L219.5 78.6L223.9 87.8L227.4 97.4L229.9 107.3L343.6 84.1L338.2 63.2L330.9 42.9L321.6 23.4L310.4 5Z" fill="#1e284a"/>
+    <path d="M128 128L128 128L128 128L128 128L128 128L230.1 147.8L231.5 137.7L232 127.5L231.5 117.4L229.9 107.3Z" fill="#415aab"/>
+    <path d="M229.9 107.3L231.5 117.4L232 127.5L231.5 137.7L230.1 147.8L344 170L347 148.6L348 127L346.8 105.5L343.6 84.1Z" fill="#243162"/>
+    <path d="M128 128L344 170M128 128L311.5 249.4M128 128L251 310.4M128 128L171.9 343.6M128 128L86 344M128 128L6.6 311.5M128 128L-54.4 251M128 128L-87.6 171.9M128 128L-88 86M128 128L-55.5 6.6M128 128L5 -54.4M128 128L84.1 -87.6M128 128L170 -88M128 128L249.4 -55.5M128 128L310.4 5M128 128L343.6 84.1M24 128a104 104 0 1 0 208 0a104 104 0 1 0 -208 0Z" fill="none" stroke="#0c0f16" stroke-width="4.5"/>
+    <path d="M128 42L165.2 63.5L149.7 90.5L128 78Z" fill="#c1cad8" stroke="#0c0f16" stroke-width="4.5" stroke-linejoin="round"/>
+    <path d="M165.2 63.5L202.5 85L171.3 103L149.7 90.5Z" fill="#c0c9d7" stroke="#0c0f16" stroke-width="4.5" stroke-linejoin="round"/>
+    <path d="M202.5 85L202.5 128L171.3 128L171.3 103Z" fill="#7d8a9d" stroke="#0c0f16" stroke-width="4.5" stroke-linejoin="round"/>
+    <path d="M202.5 128L202.5 171L171.3 153L171.3 128Z" fill="#647184" stroke="#0c0f16" stroke-width="4.5" stroke-linejoin="round"/>
+    <path d="M202.5 171L165.2 192.5L149.7 165.5L171.3 153Z" fill="#646e82" stroke="#0c0f16" stroke-width="4.5" stroke-linejoin="round"/>
+    <path d="M165.2 192.5L128 214L128 178L149.7 165.5Z" fill="#596478" stroke="#0c0f16" stroke-width="4.5" stroke-linejoin="round"/>
+    <path d="M128 214L90.8 192.5L106.3 165.5L128 178Z" fill="#596373" stroke="#0c0f16" stroke-width="4.5" stroke-linejoin="round"/>
+    <path d="M90.8 192.5L53.5 171L84.7 153L106.3 165.5Z" fill="#586171" stroke="#0c0f16" stroke-width="4.5" stroke-linejoin="round"/>
+    <path d="M53.5 171L53.5 128L84.7 128L84.7 153Z" fill="#8b97ab" stroke="#0c0f16" stroke-width="4.5" stroke-linejoin="round"/>
+    <path d="M53.5 128L53.5 85L84.7 103L84.7 128Z" fill="#758195" stroke="#0c0f16" stroke-width="4.5" stroke-linejoin="round"/>
+    <path d="M53.5 85L90.8 63.5L106.3 90.5L84.7 103Z" fill="#dae1ea" stroke="#0c0f16" stroke-width="4.5" stroke-linejoin="round"/>
+    <path d="M90.8 63.5L128 42L128 78L106.3 90.5Z" fill="#c5cbd6" stroke="#0c0f16" stroke-width="4.5" stroke-linejoin="round"/>
+    <path d="M128 78L171.3 103L171.3 153L128 178L84.7 153L84.7 103Z" fill="#121a36" stroke="#0c0f16" stroke-width="4.5" stroke-linejoin="round"/>
+    <path d="M128 128L128 30L141 115Z" fill="#4266dc" stroke="#0c0f16" stroke-width="4" stroke-linejoin="round"/>
+    <path d="M128 128L141 115L216 128Z" fill="#9db6ff" stroke="#0c0f16" stroke-width="4" stroke-linejoin="round"/>
+    <path d="M128 128L216 128L141 141Z" fill="#4f70de" stroke="#0c0f16" stroke-width="4" stroke-linejoin="round"/>
+    <path d="M128 128L141 141L128 226Z" fill="#4064db" stroke="#0c0f16" stroke-width="4" stroke-linejoin="round"/>
+    <path d="M128 128L128 226L115 141Z" fill="#9ab4ff" stroke="#0c0f16" stroke-width="4" stroke-linejoin="round"/>
+    <path d="M128 128L115 141L40 128Z" fill="#4b6ddd" stroke="#0c0f16" stroke-width="4" stroke-linejoin="round"/>
+    <path d="M128 128L40 128L115 115Z" fill="#9db6ff" stroke="#0c0f16" stroke-width="4" stroke-linejoin="round"/>
+    <path d="M128 128L115 115L128 30Z" fill="#9fb8ff" stroke="#0c0f16" stroke-width="4" stroke-linejoin="round"/>
+    <circle cx="128" cy="128" r="12" fill="#eef3ff" stroke="#0c0f16" stroke-width="4"/>
+    <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#light)"/>
+  </g>
+  <rect x="13" y="13" width="230" height="230" rx="51" fill="none" stroke="url(#rim)" stroke-width="2"/>
+</svg>

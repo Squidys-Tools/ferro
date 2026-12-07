@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Ferro - Spark Core Etched</title>
+  <defs>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4a5675"/>
+      <stop offset=".45" stop-color="#252d3f"/>
+      <stop offset="1" stop-color="#141821"/>
+    </linearGradient>
+    <clipPath id="clip"><rect x="12" y="12" width="232" height="232" rx="52"/></clipPath>
+    <linearGradient id="plate" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f2f5fa"/>
+      <stop offset=".5" stop-color="#b9c3d3"/>
+      <stop offset="1" stop-color="#7f8ca2"/>
+    </linearGradient>
+    <linearGradient id="blueLit" gradientUnits="userSpaceOnUse" x1="40" y1="30" x2="216" y2="226">
+      <stop offset="0" stop-color="#a9c0ff"/>
+      <stop offset="1" stop-color="#3a5fd6"/>
+    </linearGradient>
+    <linearGradient id="blueShade" gradientUnits="userSpaceOnUse" x1="40" y1="30" x2="216" y2="226">
+      <stop offset="0" stop-color="#3a5fd6"/>
+      <stop offset="1" stop-color="#121d4d"/>
+    </linearGradient>
+    <radialGradient id="heat" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#6d93ff" stop-opacity=".6"/>
+      <stop offset=".5" stop-color="#5580ff" stop-opacity=".18"/>
+      <stop offset="1" stop-color="#5580ff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset=".3" stop-color="#ffffff" stop-opacity="0"/>
+      <stop offset=".42" stop-color="#ffffff" stop-opacity=".3"/>
+      <stop offset=".52" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="vignette" cx=".5" cy=".5" r=".72">
+      <stop offset=".62" stop-color="#0b0e15" stop-opacity="0"/>
+      <stop offset="1" stop-color="#0b0e15" stop-opacity=".38"/>
+    </radialGradient>
+  </defs>
+  <g clip-path="url(#clip)">
+    <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#plate)"/>
+    <path d="M27.8 12.5L218.4 12.5M30.2 13.6L249.9 13.6M55.3 33.3L221.2 33.3M44.2 39.3L230.5 39.3M59.2 46L230.5 46M46.8 50.6L244.5 50.6M48.2 65L235.8 65M29.7 67.1L202 67.1M24.4 86.3L200.1 86.3M13.3 94.4L202.6 94.4M22.3 96.6L240.5 96.6M52.5 97.9L200.9 97.9M26.4 107.6L221 107.6M24.1 111.8L215.5 111.8M41.1 128.5L197.2 128.5M58.7 130L201.6 130M40.8 131.6L209.9 131.6M12.2 137.5L237.1 137.5M47.9 141.2L249.2 141.2M15.6 145.5L210.8 145.5M59.9 157.7L204.4 157.7M15.3 165.7L213.7 165.7M33.5 171.9L238.3 171.9M30.9 176.6L249.6 176.6M45.6 179.6L199.4 179.6M4.7 186.9L211.5 186.9M4.4 194.8L227.5 194.8M10.9 196.4L214.3 196.4M45.1 198L234.7 198M52.4 208.9L226.7 208.9M59.9 211.1L215.4 211.1M29.6 229.7L228.2 229.7M43.6 233.7L207 233.7M27.3 235.2L203.3 235.2" stroke="#ffffff" stroke-opacity="0.1" stroke-width=".7"/>
+    <path d="M42 15.7L239.7 15.7M26 47.5L208.8 47.5M0.7 58.9L199.7 58.9M0.9 60.3L243.9 60.3M6.2 78.7L238 78.7M1.6 89.9L242.5 89.9M25 101.4L249.9 101.4M13.2 103.2L199.5 103.2M50.2 109.1L219.9 109.1M28 110.5L251.5 110.5M21.4 125.6L252.8 125.6M44.6 133.5L199.1 133.5M20.4 136.2L240.9 136.2M50.9 159L234.2 159M51.1 163.8L208.4 163.8M58.8 189L206.1 189M31.1 190.9L231.6 190.9M41.8 213.3L215.1 213.3M36.5 217.4L244.5 217.4M52 221.9L213.2 221.9M28 231.5L220.2 231.5M32.8 236.8L244.9 236.8M32.6 241.8L235.2 241.8" stroke="#ffffff" stroke-opacity="0.07" stroke-width=".7"/>
+    <path d="M25.4 17.9L206.1 17.9M53.2 21.5L251.1 21.5M25.3 23.4L201.3 23.4M3.3 27L218.7 27M34.7 29.6L249.7 29.6M6.6 44.4L248.9 44.4M47.9 68.3L245.2 68.3M34.4 76.8L253.3 76.8M43.7 80.8L236.7 80.8M14.6 84.5L233.3 84.5M6.4 93.1L216.9 93.1M12.7 116L228.5 116M0.6 120.7L251.3 120.7M48 127.3L242.6 127.3M56.2 139.7L238.9 139.7M12 149.9L245.9 149.9M57.9 152.9L198.5 152.9M9.6 169.2L236.8 169.2M25.6 173.4L206.6 173.4M13.4 181.4L211.6 181.4M47.9 185.4L234.7 185.4M41.2 220L203.1 220M21.8 240L223.8 240M34.9 243.2L205.4 243.2" stroke="#ffffff" stroke-opacity="0.04" stroke-width=".7"/>
+    <path d="M55.4 19.5L231.4 19.5M24.1 54.7L218.4 54.7M25.2 63.2L204.6 63.2M39.1 73L230.9 73M57.2 91.1L231.4 91.1M11.2 104.3L217.2 104.3M41.6 122.1L226.6 122.1M45.4 156.5L249.1 156.5M15.2 160.6L232.8 160.6M59.9 162.3L240.3 162.3M56.2 167.5L218.2 167.5M12.6 170.4L211.5 170.4M34.2 207.8L211.9 207.8M17 215.4L201.6 215.4M26.8 223.9L206.3 223.9M5.8 226L241.6 226" stroke="#3a4558" stroke-opacity="0.07" stroke-width=".7"/>
+    <path d="M20.5 24.9L198.6 24.9M44.2 28.4L247 28.4M3.3 37.4L229.3 37.4M40.4 42.4L231.4 42.4M18.4 49.4L213.1 49.4M34 52.5L200 52.5M17.4 55.9L237.6 55.9M58.5 57.1L206.4 57.1M31.4 74.7L228.2 74.7M0.9 99.7L211.2 99.7M52.6 106.4L251.2 106.4M27.8 119.5L196.2 119.5M23.7 124L249.3 124M11.2 134.6L242.7 134.6M33.4 143.4L251.1 143.4M23.7 151.3L200.6 151.3M48.4 183.6L226.5 183.6M22.8 192.7L212.4 192.7M38.8 204L237.8 204M0.7 205.8L213.1 205.8M17.7 218.7L218.6 218.7M14.2 238.8L228.8 238.8" stroke="#3a4558" stroke-opacity="0.04" stroke-width=".7"/>
+    <path d="M8 31.7L251.1 31.7M42.1 35.3L204.7 35.3M54.4 40.9L205.7 40.9M8.2 62L201.2 62M12.2 70.3L224.4 70.3M10.4 71.9L224.9 71.9M13.9 82.8L245.4 82.8M5.1 88.3L197.8 88.3M12.7 112.9L217.9 112.9M58.5 114.1L253.7 114.1M25.3 117.9L209.6 117.9M31.9 146.8L252 146.8M59.9 148.1L197.7 148.1M42.7 155L234.2 155M50.8 175.1L217.8 175.1M27.4 178L213.3 178M51.6 199.7L199.5 199.7M5.3 201.3L220.5 201.3M47.7 202.8L205.8 202.8M15.6 227.8L208 227.8" stroke="#3a4558" stroke-opacity="0.1" stroke-width=".7"/>
+    <path d="M128 42L202.5 85L171.3 103L128 78Z" fill="#ffffff" fill-opacity="0.15"/>
+    <path d="M202.5 85L202.5 171L171.3 153L171.3 103Z" fill="#1c2332" fill-opacity="0.06"/>
+    <path d="M202.5 171L128 214L128 178L171.3 153Z" fill="#1c2332" fill-opacity="0.22"/>
+    <path d="M128 214L53.5 171L84.7 153L128 178Z" fill="#1c2332" fill-opacity="0.30"/>
+    <path d="M53.5 171L53.5 85L84.7 103L84.7 153Z" fill="#ffffff" fill-opacity="0.04"/>
+    <path d="M53.5 85L128 42L128 78L84.7 103Z" fill="#ffffff" fill-opacity="0.35"/>
+    <path d="M128 78L171.3 103L171.3 153L128 178L84.7 153L84.7 103Z" fill="#151b29"/>
+    <path d="M128 42L202.5 85L202.5 171L128 214L53.5 171L53.5 85ZM128 78L171.3 103L171.3 153L128 178L84.7 153L84.7 103ZM128 42L128 78M202.5 85L171.3 103M202.5 171L171.3 153M128 214L128 178M53.5 171L84.7 153M53.5 85L84.7 103" fill="none" stroke="#ffffff" stroke-opacity=".75" stroke-width="1.3" stroke-linejoin="round" transform="translate(1 1.2)"/>
+    <path d="M128 42L202.5 85L202.5 171L128 214L53.5 171L53.5 85ZM128 78L171.3 103L171.3 153L128 178L84.7 153L84.7 103ZM128 42L128 78M202.5 85L171.3 103M202.5 171L171.3 153M128 214L128 178M53.5 171L84.7 153M53.5 85L84.7 103" fill="none" stroke="#232a38" stroke-opacity=".85" stroke-width="2" stroke-linejoin="round"/>
+    <circle cx="128" cy="128" r="96" fill="url(#heat)"/>
+    <path d="M128 128L128 30L141 115Z" fill="url(#blueShade)"/>
+    <path d="M128 128L141 115L216 128Z" fill="url(#blueLit)"/>
+    <path d="M128 128L216 128L141 141Z" fill="url(#blueShade)"/>
+    <path d="M128 128L141 141L128 226Z" fill="url(#blueShade)"/>
+    <path d="M128 128L128 226L115 141Z" fill="url(#blueLit)"/>
+    <path d="M128 128L115 141L40 128Z" fill="url(#blueShade)"/>
+    <path d="M128 128L40 128L115 115Z" fill="url(#blueLit)"/>
+    <path d="M128 128L115 115L128 30Z" fill="url(#blueLit)"/>
+    <path d="M128 128L128 30M128 128L216 128M128 128L128 226M128 128L40 128" stroke="#ffffff" stroke-opacity=".55" stroke-width="1.2"/>
+    <path d="M128 30L141 115L216 128L141 141L128 226L115 141L40 128L115 115Z" fill="none" stroke="#ffffff" stroke-opacity=".75" stroke-width="1.3" stroke-linejoin="round" transform="translate(1 1.2)"/>
+    <path d="M128 30L141 115L216 128L141 141L128 226L115 141L40 128L115 115Z" fill="none" stroke="#232a38" stroke-opacity=".85" stroke-width="2" stroke-linejoin="round"/>
+    <circle cx="128" cy="128" r="15" fill="#c9d7ff" fill-opacity=".55"/>
+    <circle cx="128" cy="128" r="8" fill="#ffffff"/>
+    <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#sheen)"/>
+    <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#vignette)"/>
+  </g>
+  <rect x="13" y="13" width="230" height="230" rx="51" fill="none" stroke="url(#rim)" stroke-width="2"/>
+</svg>
