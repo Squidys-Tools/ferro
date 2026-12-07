@@ -113,6 +113,7 @@ App :: struct {
 	op_stage:        string,
 	icons:           Icons,
 	dialog:          Dialog,
+	diag:            Diagnostics_View,
 	clean_result:    string,
 	form:            Instance_Form,
 	// Java runtimes and detected installations

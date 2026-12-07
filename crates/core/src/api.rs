@@ -15,6 +15,7 @@ use crate::Core;
 use crate::auth::{Account, AccountKind};
 use crate::content::{ContentEntry, ContentKind, ContentManifest, Update};
 use crate::core::{InstancesSort, OnLaunch, SearchKind, VersionSummary};
+use crate::diagnostics::{self, DiagnosticsPreview};
 use crate::gc::CleanReport;
 use crate::instance::InstanceConfig;
 use crate::settings::InstanceChanges;
@@ -301,6 +302,30 @@ pub enum Command {
         urls: Vec<String>,
         size: u32,
     },
+    /// Collects redacted diagnostics for previewing and reporting a problem.
+    CollectDiagnostics {
+        #[serde(default)]
+        instance: Option<String>,
+        #[serde(default)]
+        extra_errors: Vec<String>,
+    },
+    /// Saves a redacted diagnostics `.zip` bundle from a collected snapshot.
+    SaveDiagnosticsBundle {
+        snapshot_id: String,
+        path: PathBuf,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+    },
+    /// Builds a bounded GitCafe new-issue URL (plus full markdown body for clipboard) from a collected snapshot.
+    BuildDiagnosticsIssueUrl {
+        snapshot_id: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -482,6 +507,22 @@ pub enum Event {
         #[serde(flatten)]
         chunk: LogChunk,
     },
+    Diagnostics {
+        request: u64,
+        #[serde(flatten)]
+        preview: DiagnosticsPreview,
+    },
+    DiagnosticsSaved {
+        request: u64,
+        path: PathBuf,
+        bytes: u64,
+    },
+    DiagnosticsIssueUrl {
+        request: u64,
+        url: String,
+        truncated: bool,
+        body: String,
+    },
     Error { request: u64, message: String },
 }
 
@@ -541,7 +582,9 @@ impl Host {
         let core = self.core.clone();
         self.rt.as_ref().expect("runtime alive").spawn(async move {
             if let Err(e) = run(&core, &sink, request, command).await {
-                sink.emit(Event::Error { request, message: format!("{e:#}") });
+                let message = format!("{e:#}");
+                core.record_error("command", &message);
+                sink.emit(Event::Error { request, message });
             }
         });
         request
@@ -663,6 +706,11 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
                 let started = Instant::now();
                 let code = launched.child.wait().ok().and_then(|s| s.code());
                 let _ = core.record_play(&instance, Some(started.elapsed().as_secs()));
+                if let Some(c) = code
+                    && c != 0
+                {
+                    core.record_error("game", format!("Instance `{instance}` exited with code {c}"));
+                }
                 sink.emit(Event::GameExited { request, code });
             });
         }
@@ -910,6 +958,20 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
                     sink.emit(Event::Icon { request, url, size: size.clamp(16, 256), rgba });
                 })
                 .await;
+        }
+        Command::CollectDiagnostics { instance, extra_errors } => {
+            let (snapshot_id, report) = core.collect_diagnostics_snapshot(instance.as_deref(), &extra_errors).await?;
+            sink.emit(Event::Diagnostics { request, preview: diagnostics::preview(snapshot_id, &report) });
+        }
+        Command::SaveDiagnosticsBundle { snapshot_id, path, title, description } => {
+            let bytes = core
+                .save_diagnostics_bundle(&snapshot_id, &path, title.as_deref(), description.as_deref())
+                .await?;
+            sink.emit(Event::DiagnosticsSaved { request, path, bytes });
+        }
+        Command::BuildDiagnosticsIssueUrl { snapshot_id, title, description } => {
+            let (issue, body) = core.build_diagnostics_issue_url(&snapshot_id, title.as_deref(), description.as_deref())?;
+            sink.emit(Event::DiagnosticsIssueUrl { request, url: issue.url, truncated: issue.truncated, body });
         }
     }
     Ok(())

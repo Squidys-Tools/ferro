@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::auth::{self, Account, AccountStore, DeviceCode};
 use crate::content::{self, ContentKind, ContentManifest, Update};
 use crate::demo::{self, Catalog};
+use crate::diagnostics::{self, DiagnosticsReport, ErrorLog};
 use crate::duplicate;
 use crate::download::{ProgressFn, Verify};
 use crate::instance::{self, Instance, InstanceConfig, Loader, LoaderKind, version_component};
@@ -111,6 +112,30 @@ pub struct VersionSummary {
     pub release_time: String,
 }
 
+const MAX_DIAGNOSTICS_SNAPSHOTS: usize = 8;
+
+#[derive(Default)]
+struct DiagnosticsSnapshots {
+    next_id: u64,
+    entries: std::collections::VecDeque<(String, DiagnosticsReport)>,
+}
+
+impl DiagnosticsSnapshots {
+    fn insert(&mut self, report: DiagnosticsReport) -> String {
+        self.next_id += 1;
+        let id = format!("diag-{}", self.next_id);
+        if self.entries.len() >= MAX_DIAGNOSTICS_SNAPSHOTS {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((id.clone(), report));
+        id
+    }
+
+    fn get(&self, id: &str) -> Option<DiagnosticsReport> {
+        self.entries.iter().rev().find(|(k, _)| k == id).map(|(_, r)| r.clone())
+    }
+}
+
 /// Everything the CLI and the UI can do. Owns the HTTP client so connections are reused across operations.
 pub struct Core {
     pub paths: Paths,
@@ -130,6 +155,10 @@ pub struct Core {
     instance_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Set for demo data roots; replaces every network source.
     demo: Option<Catalog>,
+    /// Recent launcher errors for built-in diagnostics reports.
+    error_log: ErrorLog,
+    /// Collected diagnostics snapshots keyed by id so saving and URL generation use the exact reviewed report.
+    diagnostics_snapshots: std::sync::Mutex<DiagnosticsSnapshots>,
 }
 
 impl Core {
@@ -153,6 +182,8 @@ impl Core {
             storage_lock: Default::default(),
             instance_locks: Default::default(),
             demo,
+            error_log: ErrorLog::default(),
+            diagnostics_snapshots: Default::default(),
         })
     }
 
@@ -797,6 +828,87 @@ impl Core {
 
     pub fn clear_log(&self, id: &str, source: &str) -> Result<()> {
         logs::clear(&self.instance(id)?, source)
+    }
+
+    pub fn record_error(&self, source: impl Into<String>, message: impl Into<String>) {
+        self.error_log.record(source, message);
+    }
+
+    pub async fn collect_diagnostics(&self, instance: Option<&str>, extra_errors: &[String]) -> Result<DiagnosticsReport> {
+        let java = self.java_overview().await?;
+        let inst = instance
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|id| self.instance(id))
+            .transpose()?;
+        let demo = self.is_demo();
+        let recent = self.error_log.snapshot();
+        let extra = extra_errors.to_vec();
+        let mut literal_secrets = Vec::new();
+        if let Some(id) = self.config().msa_client_id
+            && !id.trim().is_empty()
+        {
+            literal_secrets.push(id);
+        }
+        tokio::task::spawn_blocking(move || diagnostics::collect(demo, &java, inst.as_ref(), &recent, &extra, &literal_secrets))
+            .await
+            .context("collecting diagnostics")
+    }
+
+    pub async fn collect_diagnostics_snapshot(
+        &self,
+        instance: Option<&str>,
+        extra_errors: &[String],
+    ) -> Result<(String, DiagnosticsReport)> {
+        let report = self.collect_diagnostics(instance, extra_errors).await?;
+        let snapshot_id = self.diagnostics_snapshots.lock().expect("diagnostics snapshots lock").insert(report.clone());
+        Ok((snapshot_id, report))
+    }
+
+    fn diagnostics_snapshot(&self, snapshot_id: &str) -> Result<DiagnosticsReport> {
+        self.diagnostics_snapshots
+            .lock()
+            .expect("diagnostics snapshots lock")
+            .get(snapshot_id)
+            .context("diagnostics snapshot expired; reopen Report a problem to collect a fresh report")
+    }
+
+    pub async fn save_diagnostics_bundle(
+        &self,
+        snapshot_id: &str,
+        path: &std::path::Path,
+        title: Option<&str>,
+        description: Option<&str>,
+    ) -> Result<u64> {
+        let report = self.diagnostics_snapshot(snapshot_id)?;
+        let title = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| diagnostics::suggested_title(&report));
+        let description = description.unwrap_or("").to_string();
+        let out = path.to_path_buf();
+        tokio::task::spawn_blocking(move || diagnostics::write_bundle_zip(&report, &title, &description, &out))
+            .await
+            .context("writing diagnostics bundle")?
+    }
+
+    pub fn build_diagnostics_issue_url(
+        &self,
+        snapshot_id: &str,
+        title: Option<&str>,
+        description: Option<&str>,
+    ) -> Result<(diagnostics::IssueUrl, String)> {
+        let report = self.diagnostics_snapshot(snapshot_id)?;
+        let title = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| diagnostics::suggested_title(&report));
+        let description = description.unwrap_or("");
+        let full_body = diagnostics::render_issue_markdown(&report, description);
+        let issue = diagnostics::build_issue_url(&title, description, &report);
+        Ok((issue, full_body))
     }
 
     pub fn saves(&self, id: &str) -> Result<(Vec<saves::World>, Vec<saves::Screenshot>)> {

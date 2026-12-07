@@ -513,16 +513,28 @@ toasts :: proc(W, H, pad: f32) {
 			replace(&app.error, "")
 			replace(&app.error_log, "")
 		}
-		// A game that crashed: straight to its log.
-		if app.error_log != "" && link("View log", r.x + r.w - 100 * s, r.y + r.h - fonts.body.height - 10 * s, Icon.Logs) {
-			for inst, i in app.instances {
-				if inst.id == app.error_log {
-					open_instance(i)
-					app.tab = .Logs
-				}
+		// A game that crashed: straight to its log or report a problem.
+		if app.error_log != "" {
+			ay := r.y + r.h - fonts.body.height - 10 * s
+			view_w := text_width(&fonts.body, "View log") + 24 * s
+			report_w := text_width(&fonts.body, "Report problem") + 24 * s
+			if link("Report problem", r.x + r.w - 16 * s - view_w - 16 * s - report_w, ay, Icon.Warning) {
+				target := strings.clone(app.error_log, context.temp_allocator)
+				err_msg := strings.clone(app.error, context.temp_allocator)
+				replace(&app.error, "")
+				replace(&app.error_log, "")
+				open_report_problem(target, err_msg)
 			}
-			replace(&app.error, "")
-			replace(&app.error_log, "")
+			if app.error_log != "" && link("View log", r.x + r.w - 16 * s - view_w, ay, Icon.Logs) {
+				for inst, i in app.instances {
+					if inst.id == app.error_log {
+						open_instance(i)
+						app.tab = .Logs
+					}
+				}
+				replace(&app.error, "")
+				replace(&app.error_log, "")
+			}
 		}
 	}
 	if app.launch.request != 0 {
@@ -582,6 +594,7 @@ draw_dialog :: proc(W, H: f32) {
 	case .Restore_Backup: w, h = min(W - 80 * s, 620 * s), 260 * s
 	case .Export: w, h = min(W - 80 * s, 560 * s), 320 * s
 	case .New_Instance: w, h = min(W - 80 * s, 860 * s), min(H - 80 * s, 540 * s)
+	case .Report_Problem: w, h = min(W - 80 * s, 820 * s), min(H - 80 * s, 660 * s)
 	}
 	panel := Rect{(W - w) / 2, (H - h) / 2, w, h}
 	if ui.escape || (ui.mouse_pressed && !contains(panel, ui.mouse)) {
@@ -595,6 +608,8 @@ draw_dialog :: proc(W, H: f32) {
 	case .None:
 	case .New_Instance:
 		dialog_new_instance(panel)
+	case .Report_Problem:
+		dialog_report_problem(inner)
 	case .Rename_Skin:
 		dialog_rename_skin(inner)
 	case .Delete_Skin:
