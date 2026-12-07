@@ -1,0 +1,39 @@
+#define LANG_ENGLISH 0x09
+#define SUBLANG_DEFAULT 0x01
+#define VS_VERSION_INFO 1
+
+LANGUAGE LANG_ENGLISH, SUBLANG_DEFAULT
+#pragma code_page(65001)
+
+#define IDI_ICON1 101
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION @VERSION_COMMA@
+ PRODUCTVERSION @VERSION_COMMA@
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "squidllee"
+            VALUE "FileDescription", "@DESCRIPTION@"
+            VALUE "FileVersion", "@VERSION@"
+            VALUE "InternalName", "@INTERNAL_NAME@"
+            VALUE "LegalCopyright", "Copyright (c) squidllee"
+            VALUE "OriginalFilename", "@FILENAME@"
+            VALUE "ProductName", "ferro"
+            VALUE "ProductVersion", "@VERSION@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 0x04B0
+    END
+END
+
+IDI_ICON1 ICON "@ICON_PATH@"

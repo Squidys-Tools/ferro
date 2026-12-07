@@ -9,6 +9,32 @@ import vmem "core:mem/virtual"
 import "core:strings"
 import win "core:sys/windows"
 
+Import_External_Link :: struct {
+	path, target: string,
+	size: u64,
+	size_capped, refused: bool,
+}
+
+Import_Candidate :: struct {
+	source, path, source_root, profile, name, minecraft, loader, loader_version, error: string,
+	size: u64,
+	warnings: [dynamic]string,
+	external_links: [dynamic]Import_External_Link,
+	selected, include_external_links: bool,
+}
+
+Import_Selection :: struct {
+	source, path: string,
+	source_root, profile: Maybe(string),
+	approved_external_links: [dynamic]Import_External_Link,
+	include_external_links: bool,
+}
+
+Import_Command :: struct {
+	op: string,
+	instances: [dynamic]Import_Selection,
+}
+
 Instance :: struct {
 	id, name, minecraft, loader, loader_version, dir, modpack, icon_url, group: string,
 	last_played, play_seconds, created:                                  i64, // unix seconds; seconds; unix seconds
@@ -25,7 +51,16 @@ Content_Entry :: struct {
 }
 
 Update_Info :: struct {
-	file_name, kind, version: string,
+	file_name, kind, version, project_id, version_id: string,
+}
+
+Modpack_Change :: struct {
+	action, path: string,
+}
+
+Modpack_Update :: struct {
+	instance, title, current_version, new_version_id, new_version_number, minecraft, loader: string,
+	changes: [dynamic]Modpack_Change,
 }
 
 Hit :: struct {
@@ -67,6 +102,8 @@ Dialog_Kind :: enum {
 	Delete_Backup, // confirm moving backup `title` of world `project_id` to the Recycle Bin
 	Rename_Skin, // rename the skin whose id is `project_id`
 	Delete_Skin, // confirm deleting the skin whose id is `project_id`
+	Export, // export options for `instance`
+	Report_Problem, // redacted diagnostics preview, zip export, and GitCafe issue link
 }
 
 Dialog :: struct {
@@ -104,6 +141,8 @@ open_dialog :: proc(kind: Dialog_Kind, title: string, instance := "", project_id
 close_dialog :: proc() {
 	app.dialog.kind = .None
 	app.dialog.request = 0
+	app.diag.request = 0
+	app.diag.loading = false
 }
 
 format_bytes :: proc(n: u64) -> string {
@@ -194,6 +233,9 @@ request_content :: proc(instance: string) {
 	clear(&app.content)
 	clear(&app.updates)
 	app.updates_checked = false
+	app.modpack_update.instance = ""
+	app.modpack_checked = false
+	replace(&app.modpack_for, "")
 	send(struct {op, instance: string} {"list_content", instance})
 }
 
@@ -211,7 +253,9 @@ search :: proc(instance: string, kind: string, offset: int) {
 
 handle_event :: proc(e: json.Object) {
 	request := u64(jnum(e, "request"))
-	switch jstr(e, "type") {
+	kind := jstr(e, "type")
+	perf_core_event(kind)
+	switch kind {
 	case "instances":
 		first_load := len(app.instances) == 0 && app.pending_select == ""
 		previous := app.instances[app.selected].id if app.selected < len(app.instances) else ""
@@ -252,16 +296,93 @@ handle_event :: proc(e: json.Object) {
 		send(struct {op: string} {"list_instances"})
 		if request == app.op.request {
 			duplicating := app.op.label == "Duplicating instance"
+			updated := app.op_project == "modpack-update"
 			app.op.request = 0
-			set_status(concat({"Duplicated as " if duplicating else "Created ", jstr(o, "name")}))
+			if updated {
+				set_status(concat({"Updated ", jstr(o, "name")}))
+				app.modpack_update.instance = ""
+				app.modpack_checked = false
+				replace(&app.content_for, "")
+			} else {
+				set_status(concat({"Duplicated as " if duplicating else "Created ", jstr(o, "name")}))
+			}
 		}
-	case "content":
+	case "import_candidates":
+		if request != app.import_request {return}
+		a := store_reset(&app.import_store)
+		clear(&app.import_candidates)
+		for v in jarr(e, "instances") {
+			o := v.(json.Object) or_continue
+			candidate := Import_Candidate {
+				source = strings.clone(jstr(o, "source"), a),
+				path = strings.clone(jstr(o, "path"), a),
+				source_root = strings.clone(jstr(o, "source_root"), a),
+				profile = strings.clone(jstr(o, "profile"), a),
+				name = strings.clone(jstr(o, "name"), a),
+				minecraft = strings.clone(jstr(o, "minecraft"), a),
+				loader = strings.clone(jstr(o, "loader"), a),
+				loader_version = strings.clone(jstr(o, "loader_version"), a),
+				error = strings.clone(jstr(o, "error"), a),
+				size = u64(jnum(o, "size")),
+			}
+			for w in jarr(o, "warnings") {
+				append(&candidate.warnings, strings.clone(w.(json.String) or_else "", a))
+			}
+			for v in jarr(o, "external_links") {
+				link := v.(json.Object) or_continue
+				append(&candidate.external_links, Import_External_Link {
+					path = strings.clone(jstr(link, "path"), a),
+					target = strings.clone(jstr(link, "target"), a),
+					size = u64(jnum(link, "size")),
+					size_capped = jbool(link, "size_capped"),
+					refused = jbool(link, "refused"),
+				})
+			}
+			append(&app.import_candidates, candidate)
+		}
+		app.import_loading = false
+		app.import_request = 0
+	case "instances_imported":
 		if request == app.op.request {
 			app.op.request = 0
-			clear(&app.updates)
+			count := len(jarr(e, "instances"))
+			warnings := 0
+			for v in jarr(e, "instances") {
+				o := v.(json.Object) or_continue
+				warnings += len(jarr(o, "warnings"))
+			}
+			errors := len(jarr(e, "errors"))
+			if count > 0 {
+				msg := fmt.tprintf("Imported %d instance%s", count, "s" if count != 1 else "")
+				if warnings > 0 {msg = fmt.tprintf("%s with %d warning%s", msg, warnings, "s" if warnings != 1 else "")}
+				set_status(msg)
+			}
+			if errors > 0 {queue_status(fmt.tprintf("%d instance%s couldn't be imported", errors, "s" if errors != 1 else ""))}
+			send(struct {op: string} {"list_instances"})
+		}
+	case "content":
+		matched := request == app.op.request
+		project := ""
+		label := ""
+		if matched {
+			project = app.op_project
+			label = app.op.label
+			app.op.request = 0
+			set_status("Content updated" if label == "Updating" else "Content installed")
 		}
 		if jstr(e, "instance") != app.content_for {
 			return
+		}
+		if matched {
+			if project == "" {
+				clear(&app.updates)
+			} else {
+				remove := -1
+				for u, i in app.updates {
+					if u.project_id == project {remove = i}
+				}
+				if remove >= 0 {ordered_remove(&app.updates, remove)}
+			}
 		}
 		a := store_reset(&app.content_store)
 		clear(&app.content)
@@ -280,6 +401,28 @@ handle_event :: proc(e: json.Object) {
 		}
 	case "local_content_installed":
 		queue_status(concat({"Installed ", jstr(e, "title"), " as ", jstr(e, "kind")}))
+	case "modpack_update":
+		if request == app.op.request {app.op.request = 0}
+		if jstr(e, "instance") == app.content_for || jstr(e, "instance") == app.modpack_update.instance || app.page == .Instance {
+			app.modpack_checked = true
+			replace(&app.modpack_for, jstr(e, "instance"))
+			app.modpack_update.instance = ""
+			clear(&app.modpack_update.changes)
+			if u, has_update := e["update"].(json.Object); has_update {
+				a := store_reset(&app.modpack_store)
+				app.modpack_update.instance = strings.clone(jstr(e, "instance"), a)
+				app.modpack_update.title = strings.clone(jstr(u, "title"), a)
+				app.modpack_update.current_version = strings.clone(jstr(u, "current_version"), a)
+				app.modpack_update.new_version_id = strings.clone(jstr(u, "new_version_id"), a)
+				app.modpack_update.new_version_number = strings.clone(jstr(u, "new_version_number"), a)
+				app.modpack_update.minecraft = strings.clone(jstr(u, "minecraft"), a)
+				app.modpack_update.loader = strings.clone(jstr(u, "loader"), a)
+				for v in jarr(u, "changes") {
+					co := v.(json.Object) or_continue
+					append(&app.modpack_update.changes, Modpack_Change{strings.clone(jstr(co, "action"), a), strings.clone(jstr(co, "path"), a)})
+				}
+			}
+		}
 	case "updates":
 		if request == app.op.request {app.op.request = 0}
 		if jstr(e, "instance") != app.content_for {
@@ -293,6 +436,8 @@ handle_event :: proc(e: json.Object) {
 				file_name = strings.clone(jstr(o, "file_name"), a),
 				kind = strings.clone(jstr(o, "kind"), a),
 				version = strings.clone(jstr(o, "new_version_number"), a),
+				project_id = strings.clone(jstr(o, "project_id"), a),
+				version_id = strings.clone(jstr(o, "new_version_id"), a),
 			})
 		}
 		app.updates_checked = true
@@ -330,6 +475,12 @@ handle_event :: proc(e: json.Object) {
 		on_logs(e)
 	case "log_chunk":
 		on_log_chunk(e, request)
+	case "diagnostics":
+		on_diagnostics(e, request)
+	case "diagnostics_saved":
+		on_diagnostics_saved(e, request)
+	case "diagnostics_issue_url":
+		on_diagnostics_issue_url(e, request)
 	case "saves":
 		on_saves(e, request)
 	case "servers":
@@ -386,6 +537,9 @@ handle_event :: proc(e: json.Object) {
 		if request == app.op.request {app.op.request = 0}
 		freed := e["freed"].(json.Object) or_else nil
 		replace(&app.clean_result, fmt.tprintf("Removed %d unused files, freed %s", u64(jnum(freed, "files")), format_bytes(u64(jnum(freed, "bytes")))))
+	case "launcher_update":
+		replace(&app.update_version, jstr(e, "version"))
+		replace(&app.update_url, jstr(e, "url"))
 	case "config":
 		for id, mode in ON_LAUNCH_IDS {
 			if id == jstr(e, "on_launch") {app.on_launch = mode}
@@ -393,6 +547,7 @@ handle_event :: proc(e: json.Object) {
 		set_themes_dir(jstr(e, "themes_dir"))
 		replace(&app.root_dir, jstr(e, "root"))
 		app.demo = jbool(e, "demo")
+		app.check_updates = jbool(e, "check_updates")
 		app.animation_ms = int(jnum(e, "animation_ms"))
 		for id, mode in INSTANCE_SORT_IDS {
 			if id == jstr(e, "instances_sort") {app.instances_sort = mode}
@@ -411,8 +566,13 @@ handle_event :: proc(e: json.Object) {
 		}
 		replace(&app.default_account, jstr(e, "default"))
 	case "account_added":
-		replace(&app.device_code, "")
+		if request == app.msa_request {
+			app.msa_request = 0
+			replace(&app.device_code, "")
+			replace(&app.device_uri, "")
+		}
 		strings.builder_reset(&app.offline_name.text)
+		if o := e["account"].(json.Object) or_else nil; o != nil {set_status(concat({"Added account ", jstr(o, "name")}))}
 		send(struct {op: string} {"list_accounts"})
 	case "ok":
 		if request == app.op.request {
@@ -493,7 +653,16 @@ handle_event :: proc(e: json.Object) {
 		if request == app.form.java_req {app.form.java_req = 0}
 		if request == app.search_req {app.search_loading = false}
 		if request == app.dialog.request {app.dialog.loading = false}
+		if request == app.import_request {app.import_request = 0; app.import_loading = false}
+		if request == app.diag.request {app.diag.request = 0; app.diag.loading = false}
+		if request == app.diag.save_request {app.diag.save_request = 0; app.diag.saving = false}
+		if request == app.diag.url_request {app.diag.url_request = 0; app.diag.opening = false}
 		if request == app.form.request {app.form.saving = false}
+		if request == app.msa_request {
+			app.msa_request = 0
+			replace(&app.device_code, "")
+			replace(&app.device_uri, "")
+		}
 		if app.game_mode {leave_game_mode()}
 	}
 }

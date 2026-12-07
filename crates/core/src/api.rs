@@ -15,12 +15,14 @@ use crate::Core;
 use crate::auth::{Account, AccountKind};
 use crate::content::{ContentEntry, ContentKind, ContentManifest, Update};
 use crate::core::{InstancesSort, OnLaunch, SearchKind, VersionSummary};
+use crate::diagnostics::{self, DiagnosticsPreview};
 use crate::gc::CleanReport;
 use crate::instance::InstanceConfig;
 use crate::settings::InstanceChanges;
 use crate::download::{ProgressFn, Verify};
 use crate::instance::{Instance, LoaderKind, PlayStats};
 use crate::java_manage::{JavaInstall, JavaRuntimeInfo};
+use crate::launcher_import::{ImportCandidate, ImportIssue};
 use crate::launch::Timings;
 use crate::logs::{LogChunk, LogSource};
 use crate::saves::{Kind as SaveKind, RestoreMode, Screenshot, World};
@@ -28,6 +30,7 @@ use crate::servers::ServerStatus;
 use crate::skins::{SkinEntry, SkinLibrary, SkinModel};
 use crate::meta::LoaderVersion;
 use crate::modrinth::SearchHit;
+use crate::mrpack::{ExportOptions, ModpackUpdate};
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -105,6 +108,8 @@ pub enum Command {
         animation_ms: Option<u32>,
         #[serde(default)]
         instances_sort: Option<InstancesSort>,
+        #[serde(default)]
+        check_updates: Option<bool>,
     },
     Search {
         #[serde(default)]
@@ -141,6 +146,28 @@ pub enum Command {
     ApplyUpdates {
         instance: String,
     },
+    ApplyUpdate {
+        instance: String,
+        project_id: String,
+        version_id: String,
+    },
+    CheckModpackUpdate {
+        instance: String,
+    },
+    ApplyModpackUpdate {
+        instance: String,
+        version_id: String,
+    },
+    /// Detects importable instances from other launchers; `paths` are optional user-chosen instance folders,
+    /// instances roots, launcher roots or exported MultiMC/Prism zips.
+    ImportDetect {
+        #[serde(default)]
+        paths: Vec<PathBuf>,
+    },
+    /// Imports selected instances. Each candidate's source/path/profile fields locate the source; parsing happens again.
+    ImportInstances {
+        instances: Vec<ImportCandidate>,
+    },
     ImportModpack {
         path: PathBuf,
     },
@@ -152,6 +179,8 @@ pub enum Command {
     ExportModpack {
         instance: String,
         path: PathBuf,
+        #[serde(default)]
+        options: ExportOptions,
     },
     DeleteInstance {
         instance: String,
@@ -273,6 +302,30 @@ pub enum Command {
         urls: Vec<String>,
         size: u32,
     },
+    /// Collects redacted diagnostics for previewing and reporting a problem.
+    CollectDiagnostics {
+        #[serde(default)]
+        instance: Option<String>,
+        #[serde(default)]
+        extra_errors: Vec<String>,
+    },
+    /// Saves a redacted diagnostics `.zip` bundle from a collected snapshot.
+    SaveDiagnosticsBundle {
+        snapshot_id: String,
+        path: PathBuf,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+    },
+    /// Builds a bounded GitCafe new-issue URL (plus full markdown body for clipboard) from a collected snapshot.
+    BuildDiagnosticsIssueUrl {
+        snapshot_id: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -326,6 +379,12 @@ pub struct ServerSummary {
 }
 
 #[derive(Debug, Serialize)]
+pub struct ImportedSummary {
+    pub instance: InstanceSummary,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct InstanceSummary {
     pub id: String,
     pub name: String,
@@ -345,7 +404,7 @@ impl From<&Instance> for InstanceSummary {
     fn from(i: &Instance) -> Self {
         let lv = i.config.loader.kind_and_version();
         Self {
-            icon_url: i.config.modpack.as_ref().and_then(|m| m.icon_url.clone()),
+            icon_url: i.config.modpack.as_ref().and_then(|m| m.icon_url.clone()).or_else(|| i.dir.join("icon.png").is_file().then(|| format!("instance-icon://{}", i.id))),
             group: i.config.group.clone(),
             created: i.config.created,
             stats: i.stats(),
@@ -399,6 +458,9 @@ pub enum Event {
     Versions { request: u64, versions: Vec<VersionSummary> },
     LoaderVersions { request: u64, versions: Vec<LoaderVersion> },
     InstanceCreated { request: u64, instance: InstanceSummary },
+    ImportCandidates { request: u64, instances: Vec<ImportCandidate> },
+    InstancesImported { request: u64, instances: Vec<ImportedSummary>, errors: Vec<ImportIssue> },
+    ModpackUpdate { request: u64, instance: String, update: Option<ModpackUpdate> },
     Accounts { request: u64, accounts: Vec<AccountSummary>, default: Option<String> },
     DeviceCode { request: u64, user_code: String, verification_uri: String, message: String },
     AccountAdded { request: u64, account: AccountSummary },
@@ -411,7 +473,9 @@ pub enum Event {
     Launched { request: u64, pid: u32, timings: Timings },
     GameExited { request: u64, code: Option<i32> },
     /// `themes_dir` is where user theme files live (created if missing).
-    Config { request: u64, theme: Option<String>, on_launch: OnLaunch, animation_ms: u32, instances_sort: InstancesSort, themes_dir: PathBuf, root: PathBuf, demo: bool },
+    Config { request: u64, theme: Option<String>, on_launch: OnLaunch, animation_ms: u32, instances_sort: InstancesSort, check_updates: bool, themes_dir: PathBuf, root: PathBuf, demo: bool },
+    /// Startup release check result; `request` is 0 because no command asked for it.
+    LauncherUpdate { request: u64, version: String, url: String },
     /// `rgba` is base64 of `width` x `height` RGBA8 pixels.
     Image { request: u64, path: PathBuf, width: u32, height: u32, rgba: String },
     SearchResults { request: u64, hits: Vec<SearchHit>, offset: u32, total_hits: u32 },
@@ -443,6 +507,22 @@ pub enum Event {
         #[serde(flatten)]
         chunk: LogChunk,
     },
+    Diagnostics {
+        request: u64,
+        #[serde(flatten)]
+        preview: DiagnosticsPreview,
+    },
+    DiagnosticsSaved {
+        request: u64,
+        path: PathBuf,
+        bytes: u64,
+    },
+    DiagnosticsIssueUrl {
+        request: u64,
+        url: String,
+        truncated: bool,
+        body: String,
+    },
     Error { request: u64, message: String },
 }
 
@@ -473,10 +553,19 @@ pub struct Host {
 
 impl Host {
     pub fn new(root: Option<PathBuf>, notify: Notify) -> Result<Self> {
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).thread_name("ferro-core").enable_all().build()?;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(64).thread_name("ferro-core").enable_all().build()?;
         let core = Arc::new(Core::new(root)?);
         let (tx, rx) = mpsc::channel();
-        Ok(Self { rt: Some(rt), core, sink: Sink { tx, notify: Arc::new(notify) }, rx: Mutex::new(rx), next_id: AtomicU64::new(1) })
+        let sink = Sink { tx, notify: Arc::new(notify) };
+        if core.config().check_updates && !core.is_demo() {
+            let (core, sink) = (core.clone(), sink.clone());
+            rt.spawn(async move {
+                if let Ok(Some(update)) = core.launcher_update().await {
+                    sink.emit(Event::LauncherUpdate { request: 0, version: update.version, url: update.url });
+                }
+            });
+        }
+        Ok(Self { rt: Some(rt), core, sink, rx: Mutex::new(rx), next_id: AtomicU64::new(1) })
     }
 
     /// Queues a command and returns its request id. Parse errors are reported as an `error` event.
@@ -493,7 +582,9 @@ impl Host {
         let core = self.core.clone();
         self.rt.as_ref().expect("runtime alive").spawn(async move {
             if let Err(e) = run(&core, &sink, request, command).await {
-                sink.emit(Event::Error { request, message: format!("{e:#}") });
+                let message = format!("{e:#}");
+                core.record_error("command", &message);
+                sink.emit(Event::Error { request, message });
             }
         });
         request
@@ -507,7 +598,7 @@ impl Host {
 impl Drop for Host {
     fn drop(&mut self) {
         if let Some(rt) = self.rt.take() {
-            rt.shutdown_background();
+            rt.shutdown_timeout(Duration::from_secs(10));
         }
     }
 }
@@ -605,7 +696,7 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
         }
         Command::Launch { instance, account, server, verify } => {
             let progress = throttled_progress(sink.clone(), request);
-            let verify = if verify { Verify::Hash } else { Verify::Size };
+            let verify = if verify { Verify::Strict } else { Verify::Size };
             let mut launched = core.launch(&instance, account.as_deref(), server.as_deref(), verify, &progress).await?;
             // Stats are a nicety: failing to write them never fails the launch.
             let _ = core.record_play(&instance, None);
@@ -615,11 +706,16 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
                 let started = Instant::now();
                 let code = launched.child.wait().ok().and_then(|s| s.code());
                 let _ = core.record_play(&instance, Some(started.elapsed().as_secs()));
+                if let Some(c) = code
+                    && c != 0
+                {
+                    core.record_error("game", format!("Instance `{instance}` exited with code {c}"));
+                }
                 sink.emit(Event::GameExited { request, code });
             });
         }
         Command::GetConfig => emit_config(sink, core, request, core.config()),
-        Command::SetConfig { theme, on_launch, animation_ms, instances_sort } => {
+        Command::SetConfig { theme, on_launch, animation_ms, instances_sort, check_updates } => {
             let config = core.update_config(|c| {
                 if theme.is_some() {
                     c.theme = theme;
@@ -632,6 +728,9 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
                 }
                 if let Some(sort) = instances_sort {
                     c.instances_sort = sort;
+                }
+                if let Some(check) = check_updates {
+                    c.check_updates = check;
                 }
             })?;
             emit_config(sink, core, request, config);
@@ -666,6 +765,30 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
             let manifest = core.apply_updates(&instance, &progress).await?;
             emit_content(sink, request, instance, &manifest);
         }
+        Command::ApplyUpdate { instance, project_id, version_id } => {
+            let progress = throttled_progress(sink.clone(), request);
+            let manifest = core.apply_update(&instance, &project_id, &version_id, &progress).await?;
+            emit_content(sink, request, instance, &manifest);
+        }
+        Command::CheckModpackUpdate { instance } => {
+            let progress = throttled_progress(sink.clone(), request);
+            let update = core.check_modpack_update(&instance, &progress).await?;
+            sink.emit(Event::ModpackUpdate { request, instance, update });
+        }
+        Command::ApplyModpackUpdate { instance, version_id } => {
+            let progress = throttled_progress(sink.clone(), request);
+            let instance = core.apply_modpack_update(&instance, &version_id, &progress).await?;
+            sink.emit(Event::InstanceCreated { request, instance: (&instance).into() });
+        }
+        Command::ImportDetect { paths } => {
+            sink.emit(Event::ImportCandidates { request, instances: core.detect_imports(paths).await? });
+        }
+        Command::ImportInstances { instances } => {
+            let progress = throttled_progress(sink.clone(), request);
+            let report = core.import_instances(instances, &progress).await?;
+            let instances = report.imported.iter().map(|i| ImportedSummary { instance: (&i.instance).into(), warnings: i.warnings.clone() }).collect();
+            sink.emit(Event::InstancesImported { request, instances, errors: report.errors });
+        }
         Command::ImportModpack { path } => {
             let progress = throttled_progress(sink.clone(), request);
             let instance = core.import_modpack(&path, &progress).await?;
@@ -676,8 +799,8 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
             let instance = core.install_modpack(&project_id, version_id.as_deref(), &progress).await?;
             sink.emit(Event::InstanceCreated { request, instance: (&instance).into() });
         }
-        Command::ExportModpack { instance, path } => {
-            core.export_modpack(&instance, &path).await?;
+        Command::ExportModpack { instance, path, options } => {
+            core.export_modpack(&instance, &path, options).await?;
             sink.emit(Event::Ok { request });
         }
         Command::DeleteInstance { instance } => {
@@ -836,6 +959,20 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
                 })
                 .await;
         }
+        Command::CollectDiagnostics { instance, extra_errors } => {
+            let (snapshot_id, report) = core.collect_diagnostics_snapshot(instance.as_deref(), &extra_errors).await?;
+            sink.emit(Event::Diagnostics { request, preview: diagnostics::preview(snapshot_id, &report) });
+        }
+        Command::SaveDiagnosticsBundle { snapshot_id, path, title, description } => {
+            let bytes = core
+                .save_diagnostics_bundle(&snapshot_id, &path, title.as_deref(), description.as_deref())
+                .await?;
+            sink.emit(Event::DiagnosticsSaved { request, path, bytes });
+        }
+        Command::BuildDiagnosticsIssueUrl { snapshot_id, title, description } => {
+            let (issue, body) = core.build_diagnostics_issue_url(&snapshot_id, title.as_deref(), description.as_deref())?;
+            sink.emit(Event::DiagnosticsIssueUrl { request, url: issue.url, truncated: issue.truncated, body });
+        }
     }
     Ok(())
 }
@@ -844,7 +981,7 @@ fn emit_config(sink: &Sink, core: &Core, request: u64, config: crate::core::Conf
     let themes_dir = core.paths.root.join("themes");
     let _ = std::fs::create_dir_all(&themes_dir);
     let root = std::path::absolute(&core.paths.root).unwrap_or_else(|_| core.paths.root.clone());
-    sink.emit(Event::Config { request, theme: config.theme, on_launch: config.on_launch, animation_ms: config.animation_ms, instances_sort: config.instances_sort, themes_dir, root, demo: core.is_demo() });
+    sink.emit(Event::Config { request, theme: config.theme, on_launch: config.on_launch, animation_ms: config.animation_ms, instances_sort: config.instances_sort, check_updates: config.check_updates, themes_dir, root, demo: core.is_demo() });
 }
 
 async fn emit_servers(sink: &Sink, core: &Arc<Core>, request: u64, instance: String) -> Result<()> {

@@ -9,6 +9,9 @@ use ferro_core::content::{ContentKind, ContentManifest};
 use ferro_core::core::SearchKind;
 use ferro_core::download::{ProgressFn, Verify};
 use ferro_core::instance::LoaderKind;
+use ferro_core::launcher_import::{ImportCandidate, ImportSource};
+
+mod ui_control;
 
 #[derive(Parser)]
 #[command(name = "ferro", version, about = "A fast, light Minecraft launcher")]
@@ -163,10 +166,44 @@ enum Cmd {
         #[arg(long)]
         instance: Option<String>,
     },
+    /// Import instances from other launchers.
+    Import {
+        #[command(subcommand)]
+        command: ImportCmd,
+    },
     /// Modpacks (.mrpack).
     Modpack {
         #[command(subcommand)]
         command: ModpackCmd,
+    },
+    /// Collect redacted diagnostics (preview markdown/JSON, save a zip bundle, or build a GitCafe issue URL).
+    Diagnostics {
+        /// Instance id or name to include (config, loader, mods, logs, newest crash report).
+        #[arg(long)]
+        instance: Option<String>,
+        /// Write a redacted `.zip` bundle to this path.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Custom issue title (defaults to a suggested title from analysis/context).
+        #[arg(long)]
+        title: Option<String>,
+        /// Short description of what happened.
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Print structured JSON instead of markdown.
+        #[arg(long)]
+        json: bool,
+        /// Print the prefilled GitCafe new-issue URL (bounded for browser URL limits).
+        #[arg(long)]
+        url: bool,
+    },
+    /// Drive a running ferro-ui window by widget name (list widgets, click, type, press keys, read state).
+    Ui {
+        /// The ferro-ui process; optional when only one window is running.
+        #[arg(long)]
+        pid: Option<u32>,
+        #[command(subcommand)]
+        command: ui_control::UiCmd,
     },
 }
 
@@ -181,6 +218,104 @@ enum JavaCmd {
 }
 
 #[derive(Subcommand)]
+enum ImportCmd {
+    /// List instances found in the other launchers (plus optional extra instance folders/exports).
+    List {
+        /// Extra instance folder, instances root, launcher root or exported Prism/MultiMC zip.
+        #[arg(long = "path")]
+        paths: Vec<PathBuf>,
+    },
+    /// Import one Prism Launcher instance by name or path.
+    Prism {
+        target: String,
+        /// Copy detected linked folders outside the source launcher.
+        #[arg(long)]
+        include_external_links: bool,
+    },
+    /// Import one MultiMC instance by name or path.
+    Multimc {
+        target: String,
+        /// Copy detected linked folders outside the source launcher.
+        #[arg(long)]
+        include_external_links: bool,
+    },
+    /// Import one CurseForge instance by name or path.
+    Curseforge {
+        target: String,
+        /// Copy detected linked folders outside the source launcher.
+        #[arg(long)]
+        include_external_links: bool,
+    },
+    /// Import one official Minecraft Launcher profile by name or path.
+    Official {
+        target: String,
+        /// Copy detected linked folders outside the source launcher.
+        #[arg(long)]
+        include_external_links: bool,
+    },
+    /// Import one Modrinth App profile by name or path.
+    Modrinth {
+        target: String,
+        /// Copy detected linked folders outside the source launcher.
+        #[arg(long)]
+        include_external_links: bool,
+    },
+}
+
+fn print_import_candidates(candidates: &[ImportCandidate]) {
+    for c in candidates {
+        let loader = match &c.loader_version {
+            Some(v) => format!("{} {v}", c.loader),
+            None => c.loader.clone(),
+        };
+        println!("{:<18} {:<28} {:<10} {:<18} {:>9}  {}", c.source.label(), c.name, c.minecraft, loader, human(c.size), c.path.display());
+    }
+}
+
+async fn resolve_import(core: &Core, source: ImportSource, target: &str) -> Result<ImportCandidate> {
+    let target_path = PathBuf::from(target);
+    let extra = if target_path.exists() { vec![target_path.clone()] } else { vec![] };
+    let candidates = core.detect_imports(extra).await?;
+    let mut matches: Vec<ImportCandidate> = candidates.into_iter().filter(|c| c.source == source).collect();
+    if target_path.exists() {
+        let target_abs = std::path::absolute(&target_path).unwrap_or(target_path);
+        matches.retain(|c| std::path::absolute(&c.path).unwrap_or_else(|_| c.path.clone()) == target_abs);
+    } else {
+        let needle = target.to_lowercase();
+        matches.retain(|c| c.name.to_lowercase() == needle || c.path.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == needle));
+    }
+    match matches.len() {
+        0 => anyhow::bail!("no {} instance named or at `{target}`", source.label()),
+        1 => Ok(matches.remove(0)),
+        _ => anyhow::bail!("`{target}` matches several {} instances; use the exact instance path", source.label()),
+    }
+}
+
+async fn run_import(core: &Core, source: ImportSource, target: &str, include_external_links: bool) -> Result<()> {
+    let mut candidate = resolve_import(core, source, target).await?;
+    if include_external_links {
+        // Detection happened in resolve_import above, so this approves exactly the links and targets seen in the
+        // same run; links added or retargeted afterwards are skipped by the core.
+        candidate.approve_detected_external_links();
+    }
+    let report = core.import_instances(vec![candidate], &progress_bar()).await?;
+    eprintln!();
+    for imported in &report.imported {
+        println!("imported `{}` as `{}` at {}", imported.instance.config.name, imported.instance.id, imported.instance.dir.display());
+        for warning in &imported.warnings {
+            eprintln!("warning: {warning}");
+        }
+    }
+    for error in &report.errors {
+        eprintln!("error importing {}: {}", error.instance, error.message);
+    }
+    if report.imported.is_empty() {
+        anyhow::bail!("nothing was imported");
+    }
+    Ok(())
+}
+
+#[derive(Subcommand)]
 enum ModpackCmd {
     /// Install a modpack from Modrinth as a new instance.
     Install {
@@ -192,6 +327,8 @@ enum ModpackCmd {
     Import { file: PathBuf },
     /// Export an instance as a .mrpack file.
     Export { instance: String, out: PathBuf },
+    /// Check a Modrinth modpack instance for a newer pack version; `--apply` installs it.
+    Update { instance: String, #[arg(long)] apply: bool },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -260,6 +397,8 @@ enum AccountCmd {
 enum LoaderArg {
     Fabric,
     Quilt,
+    Neoforge,
+    Forge,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -267,6 +406,8 @@ enum LoaderChoice {
     Vanilla,
     Fabric,
     Quilt,
+    Neoforge,
+    Forge,
 }
 
 impl From<LoaderArg> for LoaderKind {
@@ -274,6 +415,8 @@ impl From<LoaderArg> for LoaderKind {
         match l {
             LoaderArg::Fabric => LoaderKind::Fabric,
             LoaderArg::Quilt => LoaderKind::Quilt,
+            LoaderArg::Neoforge => LoaderKind::NeoForge,
+            LoaderArg::Forge => LoaderKind::Forge,
         }
     }
 }
@@ -284,6 +427,8 @@ impl LoaderChoice {
             LoaderChoice::Vanilla => None,
             LoaderChoice::Fabric => Some(LoaderKind::Fabric),
             LoaderChoice::Quilt => Some(LoaderKind::Quilt),
+            LoaderChoice::Neoforge => Some(LoaderKind::NeoForge),
+            LoaderChoice::Forge => Some(LoaderKind::Forge),
         }
     }
 }
@@ -317,9 +462,13 @@ async fn main() -> Result<()> {
         println!("use it with: --root \"{}\" (CLI) or FERRO_HOME=\"{}\" (UI)", s.root.display(), s.root.display());
         return Ok(());
     }
+    // Talks to a running window, not to a data folder.
+    if let Cmd::Ui { pid, command } = cli.command {
+        return ui_control::run(pid, command);
+    }
     let core = Core::new(cli.root)?;
     match cli.command {
-        Cmd::Demo { .. } => unreachable!("handled above"),
+        Cmd::Demo { .. } | Cmd::Ui { .. } => unreachable!("handled above"),
         Cmd::Versions { snapshots } => {
             for v in core.versions(snapshots).await? {
                 println!("{:<24} {}", v.id, v.kind);
@@ -370,7 +519,7 @@ async fn main() -> Result<()> {
             }
         },
         Cmd::Launch { instance, account, server, verify, detach } => {
-            let verify = if verify { Verify::Hash } else { Verify::Size };
+            let verify = if verify { Verify::Strict } else { Verify::Size };
             let mut launched = core.launch(&instance, account.as_deref(), server.as_deref(), verify, &progress_bar()).await?;
             let _ = core.record_play(&instance, None);
             let t = launched.timings;
@@ -484,6 +633,18 @@ async fn main() -> Result<()> {
                 println!("{:<10} {:<36} {:<8} {} [{}]", v.id, v.version_number, v.version_type, v.game_versions.join(","), v.loaders.join(","));
             }
         }
+        Cmd::Import { command } => match command {
+            ImportCmd::List { paths } => {
+                let candidates = core.detect_imports(paths).await?;
+                print_import_candidates(&candidates);
+                eprintln!("{} importable instance(s)", candidates.len());
+            }
+            ImportCmd::Prism { ref target, include_external_links } => run_import(&core, ImportSource::Prism, target, include_external_links).await?,
+            ImportCmd::Multimc { ref target, include_external_links } => run_import(&core, ImportSource::Multimc, target, include_external_links).await?,
+            ImportCmd::Curseforge { ref target, include_external_links } => run_import(&core, ImportSource::Curseforge, target, include_external_links).await?,
+            ImportCmd::Official { ref target, include_external_links } => run_import(&core, ImportSource::Official, target, include_external_links).await?,
+            ImportCmd::Modrinth { ref target, include_external_links } => run_import(&core, ImportSource::Modrinth, target, include_external_links).await?,
+        },
         Cmd::Modpack { command } => match command {
             ModpackCmd::Install { project, version } => {
                 let i = core.install_modpack(&project, version.as_deref(), &progress_bar()).await?;
@@ -496,10 +657,48 @@ created `{}` at {}", i.id, i.dir.display());
 created `{}` at {}", i.id, i.dir.display());
             }
             ModpackCmd::Export { instance, out } => {
-                core.export_modpack(&instance, &out).await?;
+                core.export_modpack(&instance, &out, Default::default()).await?;
                 eprintln!("wrote {}", out.display());
             }
+            ModpackCmd::Update { instance, apply } => {
+                let silent: ProgressFn = Arc::new(|_, _, _| {});
+                match core.check_modpack_update(&instance, &silent).await? {
+                    Some(u) => {
+                        println!("{} {} -> {} ({} file change(s))", u.title, u.current_version, u.new_version_number, u.changes.len());
+                        if apply {
+                            let i = core.apply_modpack_update(&instance, &u.new_version_id, &progress_bar()).await?;
+                            eprintln!("updated `{}` to {}", i.id, u.new_version_number);
+                        }
+                    }
+                    None => println!("modpack is up to date"),
+                }
+            }
         },
+        Cmd::Diagnostics { instance, out, title, description, json, url } => {
+            let report = core.collect_diagnostics(instance.as_deref(), &[]).await?;
+            let effective_title = title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| ferro_core::diagnostics::suggested_title(&report));
+            if let Some(path) = out {
+                let bytes = ferro_core::diagnostics::write_bundle_zip(&report, &effective_title, &description, &path)?;
+                eprintln!("wrote {} ({})", path.display(), human(bytes));
+            }
+            if json {
+                println!("{}", ferro_core::diagnostics::summary_json(&report)?);
+            } else if url {
+                let issue = ferro_core::diagnostics::build_issue_url(&effective_title, &description, &report);
+                println!("{}", issue.url);
+                if issue.truncated {
+                    eprintln!("note: report exceeded URL length limit; short summary used (save with --out and attach the zip)");
+                }
+            } else {
+                let body = ferro_core::diagnostics::render_issue_markdown(&report, &description);
+                println!("# {effective_title}\n\n{body}");
+            }
+        }
     }
     Ok(())
 }

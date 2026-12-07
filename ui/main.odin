@@ -36,7 +36,11 @@ App :: struct {
 	server_address:  Text_Field,
 	thumbs:          Thumbs,
 	root_dir:        string,
+	version:         string,
 	demo:            bool, // the core runs on generated demo data (`ferro demo`)
+	check_updates:   bool,
+	update_version:  string,
+	update_url:      string,
 	// window chrome: the top bar doubles as the title bar, except over these rects
 	chrome_hot:      [dynamic]Rect,
 	topbar_h:        f32,
@@ -64,6 +68,11 @@ App :: struct {
 	instances_search: Text_Field,
 	content_search:  Text_Field,
 	import_path:     string,
+	import_candidates: [dynamic]Import_Candidate,
+	import_store:    Store,
+	import_request:  u64,
+	import_loading:  bool,
+	import_extra:    string,
 	duplicate_worlds: bool,
 	// settings page
 	offline_name:    Text_Field,
@@ -73,6 +82,7 @@ App :: struct {
 	skin_account:    string,
 	device_code:     string,
 	device_uri:      string,
+	msa_request:     u64,
 	on_launch:       On_Launch,
 	config_loaded:   bool,
 	// content and Modrinth
@@ -82,6 +92,12 @@ App :: struct {
 	updates:         [dynamic]Update_Info,
 	updates_store:   Store,
 	updates_checked: bool,
+	modpack_update:  Modpack_Update,
+	modpack_store:   Store,
+	modpack_checked: bool,
+	modpack_for:     string,
+	export_configs:  bool,
+	export_local:    bool,
 	hits:            [dynamic]Hit,
 	hits_store:      Store,
 	hits_total:      int,
@@ -97,6 +113,7 @@ App :: struct {
 	op_stage:        string,
 	icons:           Icons,
 	dialog:          Dialog,
+	diag:            Diagnostics_View,
 	clean_result:    string,
 	form:            Instance_Form,
 	// Java runtimes and detected installations
@@ -116,6 +133,7 @@ App :: struct {
 
 app: App
 
+
 TRAY_MESSAGE :: win.WM_APP + 1
 WVR_VALIDRECTS :: 0x0400
 
@@ -129,7 +147,7 @@ replace :: proc(dst: ^string, src: string) {
 
 // Switches to a theme by id: the built-in `ferro-dark`, or `<themes_dir>/<id>.json`. A file that can't be read
 // keeps the current theme (editors often save in several partial writes).
-apply_theme :: proc(name: string) {
+apply_theme :: proc(name: string) -> bool {
 	theme: Theme
 	if name == "" || name == DEFAULT_THEME_ID {
 		theme = default_theme()
@@ -137,7 +155,7 @@ apply_theme :: proc(name: string) {
 		path, _ := filepath.join({app.themes_dir, concat({name, ".json"})}, context.temp_allocator)
 		loaded, ok := theme_load(path)
 		if !ok {
-			return
+			return false
 		}
 		theme = loaded
 	}
@@ -145,6 +163,7 @@ apply_theme :: proc(name: string) {
 	id := name if name != "" else DEFAULT_THEME_ID
 	if id != app.theme_file {replace(&app.theme_file, id)}
 	app.dirty = true
+	return true
 }
 
 // Swaps in a built theme. Fonts are rebaked only when they changed (the editor rebuilds on every edit).
@@ -164,8 +183,11 @@ set_theme :: proc(theme: Theme) {
 
 // Applies and remembers a theme the user picked.
 choose_theme :: proc(id: string) {
-	apply_theme(id)
-	send(struct {op, theme: string} {"set_config", app.theme_file})
+	if apply_theme(id) {
+		send(struct {op, theme: string} {"set_config", app.theme_file})
+	} else {
+		replace(&app.error, concat({"Theme `", id, "` couldn't be read; keeping ", app.theme.name}))
+	}
 }
 
 // The window has no system title bar (the top bar replaces it); the frame border follows the theme.
@@ -218,6 +240,7 @@ rebake_fonts :: proc() {
 	delete(fonts.pixels)
 	fonts.pixels = nil
 	app.fonts = fonts
+	perf_font_baked(fonts.atlas_size)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -251,18 +274,46 @@ file_dialog :: proc(save: bool, default_name := "", filter := "Modrinth modpack 
 	return text, err == nil
 }
 
+// Folder picker for importing an instance folder, an instances root, or a launcher root.
+folder_dialog :: proc() -> (path: string, ok: bool) {
+	display: [1024]u16
+	title := win.utf8_to_wstring("Choose a launcher instance or instances folder", context.temp_allocator)
+	info := win.BROWSEINFOW {
+		hwndOwner = app.hwnd,
+		pszDisplayName = &display[0],
+		lpszTitle = title,
+		ulFlags = win.BIF_RETURNONLYFSDIRS | win.BIF_NEWDIALOGSTYLE,
+	}
+	pidl := win.SHBrowseForFolderW(&info)
+	// The dialog swallows the mouse-up, so don't leave a widget pressed.
+	ui.active, ui.mouse_down = 0, false
+	if pidl == nil {return "", false}
+	defer win.CoTaskMemFree(pidl)
+	buf: [1024]u16
+	if !win.SHGetPathFromIDListW(pidl, &buf[0]) {return "", false}
+	n := 0
+	for n < len(buf) && buf[n] != 0 {n += 1}
+	text, err := win.utf16_to_utf8(buf[:n], context.temp_allocator)
+	return text, err == nil
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Game mode: while the game runs, the launcher gives back its window, GPU device and caches, keeping only the
 // core (to notice the game exiting) and a tray icon.
 
+app_icon :: proc(instance: win.HINSTANCE, cx, cy: win.INT) -> win.HICON {
+	return win.HICON(win.LoadImageW(instance, cstring16(win.MAKEINTRESOURCEW(101)), win.IMAGE_ICON, cx, cy, win.LR_DEFAULTCOLOR | win.LR_SHARED))
+}
+
 tray_icon :: proc(add: bool) {
+	instance := win.HINSTANCE(win.GetModuleHandleW(nil))
 	nid := win.NOTIFYICONDATAW {
 		cbSize           = size_of(win.NOTIFYICONDATAW),
 		hWnd             = app.hwnd,
 		uID              = 1,
 		uFlags           = win.NIF_MESSAGE | win.NIF_ICON | win.NIF_TIP,
 		uCallbackMessage = TRAY_MESSAGE,
-		hIcon            = win.LoadIconW(nil, cstring16(win._IDI_APPLICATION)),
+		hIcon            = app_icon(instance, win.GetSystemMetrics(win.SM_CXSMICON), win.GetSystemMetrics(win.SM_CYSMICON)),
 	}
 	tip := win.utf8_to_utf16("ferro - game running (click to open)", context.temp_allocator)
 	copy(nid.szTip[:len(nid.szTip) - 1], tip)
@@ -274,6 +325,8 @@ enter_game_mode :: proc() {
 		return
 	}
 	app.game_mode = true
+	// No frames run while hidden, so a request waiting on one would never be answered.
+	if control.stage != .Idle {control_fail("the window was hidden because the game started")}
 	win.ShowWindow(app.hwnd, win.SW_HIDE)
 	gfx_shutdown(&app.gfx)
 	icons_reset()
@@ -380,6 +433,9 @@ wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lp
 	case win.WM_DROPFILES:
 		on_wm_dropfiles(win.HDROP(wparam))
 		return 0
+	case CONTROL_MESSAGE:
+		control_receive()
+		return 0
 	case DROP_TEST_MESSAGE:
 		run_drop_test_hook()
 		return 0
@@ -392,6 +448,7 @@ wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lp
 	case win.WM_LBUTTONDOWN, win.WM_LBUTTONDBLCLK:
 		win.SetCapture(hwnd)
 		ui.mouse_down, ui.mouse_pressed = true, true
+		ui.focus_visible = false
 		ui.double = msg == win.WM_LBUTTONDBLCLK
 		app.dirty = true
 	case win.WM_LBUTTONUP:
@@ -402,6 +459,14 @@ wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lp
 		ui.wheel += f32(win.GET_WHEEL_DELTA_WPARAM(wparam)) / win.WHEEL_DELTA
 		app.dirty = true
 		return 0
+	case win.WM_KILLFOCUS:
+		keyboard_focus_lost()
+		return 0
+	case win.WM_ACTIVATE:
+		if win.LOWORD(wparam) == win.WA_INACTIVE {
+			keyboard_focus_lost()
+			return 0
+		}
 	case win.WM_CHAR:
 		append(&ui.typed, rune(wparam))
 		app.dirty = true
@@ -427,16 +492,16 @@ wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lp
 		app.dirty = true
 		return 0
 	case win.WM_SYSKEYDOWN:
+		keyboard_key(wparam, true)
 		// Ctrl+Alt+A always gets back to the built-in theme, whatever a custom theme did.
-		if wparam == 'A' && win.GetKeyState(win.VK_CONTROL) < 0 {
+		if wparam == 'A' && (ui.ctrl_down || win.GetKeyState(win.VK_CONTROL) < 0) {
 			choose_theme(DEFAULT_THEME_ID)
 			return 0
 		}
 	case win.WM_KEYDOWN:
-		if wparam == win.VK_ESCAPE {
-			ui.escape = true
-			app.dirty = true
-		}
+		keyboard_key(wparam, true)
+	case win.WM_KEYUP, win.WM_SYSKEYUP:
+		keyboard_key(wparam, false)
 	case TRAY_MESSAGE:
 		switch win.LOWORD(lparam) {
 		case win.WM_LBUTTONUP, win.WM_LBUTTONDBLCLK, win.WM_RBUTTONUP:
@@ -461,6 +526,8 @@ wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lp
 }
 
 main :: proc() {
+	perf_init()
+	perf_event("main")
 	win.SetProcessDpiAwarenessContext(win.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
 	instance := win.HINSTANCE(win.GetModuleHandleW(nil))
 	class_name: cstring16 = "FerroWindow"
@@ -469,12 +536,16 @@ main :: proc() {
 		style         = win.CS_HREDRAW | win.CS_VREDRAW | win.CS_DBLCLKS,
 		lpfnWndProc   = wnd_proc,
 		hInstance     = instance,
+		hIcon         = app_icon(instance, win.GetSystemMetrics(win.SM_CXICON), win.GetSystemMetrics(win.SM_CYICON)),
 		hCursor       = win.LoadCursorA(nil, win.IDC_ARROW),
 		lpszClassName = class_name,
+		hIconSm       = app_icon(instance, win.GetSystemMetrics(win.SM_CXSMICON), win.GetSystemMetrics(win.SM_CYSMICON)),
 	}
 	win.RegisterClassExW(&wc)
 	app.hwnd = win.CreateWindowExW(0, class_name, win.L("ferro"), win.WS_OVERLAPPEDWINDOW, win.CW_USEDEFAULT, win.CW_USEDEFAULT, 1100, 720, nil, nil, instance, nil)
+	perf_event("window_created")
 	win.DragAcceptFiles(app.hwnd, true)
+	control_start()
 	ui.scale = f32(win.GetDpiForWindow(app.hwnd)) / 96
 	ui.clip = NO_CLIP_RECT
 	// SWP_FRAMECHANGED makes Windows ask WM_NCCALCSIZE again, which removes the system title bar.
@@ -484,19 +555,27 @@ main :: proc() {
 		win.MessageBoxW(nil, win.L("Direct3D 11 initialisation failed."), win.L("ferro"), win.MB_ICONERROR)
 		return
 	}
+	perf_event("gfx_ready")
 	app.motion = motion_allowed()
 	app.theme = default_theme()
 	replace(&app.theme_file, DEFAULT_THEME_ID)
 	rebake_fonts()
+	perf_event("fonts_ready")
 	icons_reset()
 	thumbs_reset()
 	skin_art_reset()
 	apply_title_bar()
 
+	app.export_configs = true
+	app.export_local = true
 	if err, ok := core_open(&app.core); ok {
 		refresh_all()
 	} else {
 		app.core_error = err
+	}
+	perf_event("core_started")
+	if app.core.api.version != nil {
+		replace(&app.version, strings.clone_from_cstring(app.core.api.version()))
 	}
 
 	app.dirty = true

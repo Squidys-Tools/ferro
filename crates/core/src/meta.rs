@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::download::{self, get_json};
-use crate::instance::{Loader, LoaderKind};
+use crate::instance::{Loader, LoaderKind, version_component};
 use crate::paths::Paths;
 use crate::rules::Rule;
 
@@ -197,6 +197,37 @@ pub struct LoaderVersion {
     pub stable: bool,
 }
 
+/// A repository/archive-relative path that cannot escape the directory it is joined into.
+pub(crate) fn contained_path(path: &str) -> Result<PathBuf> {
+    let unsafe_path = path.is_empty()
+        || path.starts_with(['/', '\\'])
+        || path.contains(':')
+        || path.split(['/', '\\']).any(|part| part.is_empty() || part == "." || part == "..");
+    if unsafe_path {
+        bail!("unsafe relative path `{path}`");
+    }
+    Ok(PathBuf::from(path))
+}
+
+pub(crate) fn url_path_segment(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len());
+    for &b in value.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+pub(crate) fn url_path(path: &str) -> String {
+    path.split('/').map(url_path_segment).collect::<Vec<_>>().join("/")
+}
+
 /// Maven coordinate `group:artifact:version[:classifier][@ext]` to its repository-relative path.
 pub fn maven_path(coord: &str) -> Result<String> {
     let (coord, ext) = coord.split_once('@').unwrap_or((coord, "jar"));
@@ -210,7 +241,9 @@ pub fn maven_path(coord: &str) -> Result<String> {
         Some(c) => format!("{artifact}-{version}-{c}.{ext}"),
         None => format!("{artifact}-{version}.{ext}"),
     };
-    Ok(format!("{}/{artifact}/{version}/{file}", group.replace('.', "/")))
+    let path = format!("{}/{artifact}/{version}/{file}", group.replace('.', "/"));
+    contained_path(&path)?;
+    Ok(path)
 }
 
 /// `group:artifact[:classifier]`, used to let loader libraries replace vanilla ones.
@@ -279,7 +312,7 @@ impl Meta<'_> {
     /// Vanilla version JSON, cached by its content hash.
     pub async fn vanilla(&self, entry: &ManifestEntry) -> Result<VersionJson> {
         let path = self.paths.meta().join("versions").join(format!("{}.json", entry.id));
-        let item = download::Download { url: entry.url.clone(), path: path.clone(), sha1: Some(entry.sha1.clone()), size: None };
+        let item = download::Download { url: entry.url.clone(), path: path.clone(), sha1: Some(entry.sha1.clone()), sha512: None, size: None, max_size: None };
         let noop: download::ProgressFn = std::sync::Arc::new(|_, _, _| {});
         download::ensure_all(self.http, "metadata", vec![item], download::Verify::Hash, 1, &noop).await?;
         read_json(&path)
@@ -294,18 +327,33 @@ impl Meta<'_> {
         Ok(merge(vanilla, profile))
     }
 
-    async fn loader_profile(&self, kind: LoaderKind, minecraft: &str, version: &str) -> Result<VersionJson> {
+    pub(crate) async fn loader_profile(&self, kind: LoaderKind, minecraft: &str, version: &str) -> Result<VersionJson> {
+        if !matches!(kind, LoaderKind::Fabric | LoaderKind::Quilt) {
+            bail!("{} installs through its installer profile", kind.as_str());
+        }
+        version_component("Minecraft", minecraft)?;
+        version_component(kind.as_str(), version)?;
         let path = self.paths.meta().join("loaders").join(format!("{}-{version}-{minecraft}.json", kind.as_str()));
         if let Ok(p) = read_json(&path) {
             return Ok(p);
         }
-        let url = format!("{}/{minecraft}/{version}/profile/json", kind.meta_base());
+        let minecraft_url = url_path_segment(minecraft);
+        let version_url = url_path_segment(version);
+        let url = format!("{}/{minecraft_url}/{version_url}/profile/json", kind.meta_base());
         let profile: VersionJson = get_json(self.http, &url).await.with_context(|| format!("{} {version} for {minecraft}", kind.as_str()))?;
         write_json(&path, &profile)?;
         Ok(profile)
     }
 
     pub async fn loader_versions(&self, kind: LoaderKind, minecraft: &str) -> Result<Vec<LoaderVersion>> {
+        match kind {
+            LoaderKind::Fabric | LoaderKind::Quilt => self.simple_loader_versions(kind, minecraft).await,
+            LoaderKind::NeoForge => self.neoforge_versions(minecraft).await,
+            LoaderKind::Forge => self.forge_versions(minecraft).await,
+        }
+    }
+
+    async fn simple_loader_versions(&self, kind: LoaderKind, minecraft: &str) -> Result<Vec<LoaderVersion>> {
         #[derive(Deserialize)]
         struct Entry {
             loader: LoaderVersionRaw,
@@ -316,7 +364,7 @@ impl Meta<'_> {
             #[serde(default)]
             stable: Option<bool>,
         }
-        let url = format!("{}/{minecraft}", kind.meta_base());
+        let url = format!("{}/{}", kind.meta_base(), url_path_segment(minecraft));
         let entries: Vec<Entry> = get_json(self.http, &url).await?;
         let mut versions: Vec<LoaderVersion> = entries
             .into_iter()
@@ -329,6 +377,27 @@ impl Meta<'_> {
         // Quilt's meta is not ordered, so sort newest first.
         versions.sort_by_key(|v| std::cmp::Reverse(version_order(&v.version)));
         Ok(versions)
+    }
+
+    async fn neoforge_versions(&self, minecraft: &str) -> Result<Vec<LoaderVersion>> {
+        #[derive(Deserialize)]
+        struct Releases {
+            versions: Vec<String>,
+        }
+        let releases: Releases = get_json(self.http, "https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge").await?;
+        Ok(neoforge_versions_for(minecraft, releases.versions))
+    }
+
+    async fn forge_versions(&self, minecraft: &str) -> Result<Vec<LoaderVersion>> {
+        let xml = download::get_text(self.http, "https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml").await?;
+        #[derive(Deserialize)]
+        struct Promotions {
+            promos: HashMap<String, String>,
+        }
+        let promos: Promotions = get_json(self.http, "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json").await.unwrap_or(Promotions { promos: HashMap::new() });
+        let recommended = promos.promos.get(&format!("{minecraft}-recommended")).map(String::as_str);
+        let latest = promos.promos.get(&format!("{minecraft}-latest")).map(String::as_str);
+        Ok(forge_versions_for(&xml, minecraft, recommended, latest))
     }
 
     pub async fn latest_loader(&self, kind: LoaderKind, minecraft: &str) -> Result<String> {
@@ -347,6 +416,7 @@ impl LoaderKind {
         match self {
             LoaderKind::Fabric => "https://meta.fabricmc.net/v2/versions/loader",
             LoaderKind::Quilt => "https://meta.quiltmc.org/v3/versions/loader",
+            _ => unreachable!("installer loaders have no simple meta endpoint"),
         }
     }
 }
@@ -361,18 +431,83 @@ fn version_order(v: &str) -> (Vec<u64>, bool, Vec<u64>) {
     }
 }
 
+
+/// The NeoForge version series for a Minecraft version: 1.21.1 -> 21.1, 26.3 -> 26.3.0.
+pub(crate) fn neoforge_series(minecraft: &str) -> Option<String> {
+    let parts: Vec<&str> = minecraft.split('.').collect();
+    if parts.len() < 2 || !parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    if parts[0] == "1" {
+        let minor: u32 = parts.get(1)?.parse().ok()?;
+        let patch: u32 = match parts.get(2) {
+            Some(p) => p.parse().ok()?,
+            None => 0,
+        };
+        if minor < 20 || (minor == 20 && patch < 2) {
+            return None;
+        }
+        Some(format!("{minor}.{patch}"))
+    } else {
+        let patch = parts.get(2).copied().unwrap_or("0");
+        Some(format!("{}.{}.{}", parts[0], parts[1], patch))
+    }
+}
+
+fn neoforge_versions_for(minecraft: &str, all: Vec<String>) -> Vec<LoaderVersion> {
+    let Some(series) = neoforge_series(minecraft) else { return vec![] };
+    let prefix = format!("{series}.");
+    let mut versions: Vec<LoaderVersion> = all
+        .into_iter()
+        .filter(|v| v.starts_with(&prefix))
+        .map(|v| LoaderVersion { stable: !v.contains('-'), version: v })
+        .collect();
+    versions.sort_by_key(|v| std::cmp::Reverse(version_order(&v.version)));
+    versions
+}
+
+/// Forge's Maven metadata versions look like `1.20.1-47.4.29`; old ones repeat the Minecraft version at the end.
+fn parse_forge_metadata(xml: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<version>") {
+        rest = &rest[start + "<version>".len()..];
+        let Some(end) = rest.find("</version>") else { break };
+        let full = rest[..end].trim();
+        rest = &rest[end + "</version>".len()..];
+        let Some((minecraft, loader)) = full.split_once('-') else { continue };
+        out.push((minecraft.to_string(), loader.to_string()));
+    }
+    out
+}
+
+fn forge_versions_for(xml: &str, minecraft: &str, recommended: Option<&str>, latest: Option<&str>) -> Vec<LoaderVersion> {
+    let mut versions: Vec<LoaderVersion> = parse_forge_metadata(xml)
+        .into_iter()
+        .filter(|(mc, _)| mc == minecraft)
+        .map(|(_, version)| {
+            let promoted = version.strip_suffix(&format!("-{minecraft}")).unwrap_or(&version);
+            let stable = recommended == Some(promoted) || (recommended.is_none() && latest == Some(promoted));
+            LoaderVersion { version, stable }
+        })
+        .collect();
+    versions.sort_by_key(|v| std::cmp::Reverse(version_order(&v.version)));
+    versions.dedup_by(|a, b| a.version == b.version);
+    // Maven metadata has no per-build stability; without promotions, treat the newest build as the stable choice.
+    if !versions.iter().any(|v| v.stable) && let Some(first) = versions.first_mut() {
+        first.stable = true;
+    }
+    versions
+}
+
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let bytes = std::fs::read(path)?;
     serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
 }
 
 pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp: PathBuf = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec(value)?)?;
-    std::fs::rename(&tmp, path)?;
+    let bytes = serde_json::to_vec(value)?;
+    crate::fs::write_atomic(path, &bytes)?;
     Ok(())
 }
 
@@ -390,6 +525,19 @@ mod tests {
         assert_eq!(maven_path("a.b:c:1@zip").unwrap(), "a/b/c/1/c-1.zip");
         assert_eq!(library_key("org.ow2.asm:asm:9.10.1"), "org.ow2.asm:asm");
         assert_eq!(library_key("org.lwjgl:lwjgl:3.4.3:natives-windows"), "org.lwjgl:lwjgl:natives-windows");
+        assert!(maven_path("a.b:..:1").is_err());
+        assert!(maven_path("a.b:c:../1").is_err());
+        assert!(contained_path("../escaped").is_err());
+        assert!(contained_path("C:/escaped").is_err());
+        assert!(contained_path("safe/path.jar").is_ok());
+    }
+
+    #[test]
+    fn url_path_segments_escape_spaces_and_url_syntax() {
+        assert_eq!(url_path_segment("1.14 Pre-Release 1"), "1.14%20Pre-Release%201");
+        assert_eq!(url_path_segment("3D Shareware v1.34"), "3D%20Shareware%20v1.34");
+        assert_eq!(url_path_segment("x/y?#%"), "x%2Fy%3F%23%25");
+        assert_eq!(url_path("net/example/lib/1.14 Pre-Release 1/lib.jar"), "net/example/lib/1.14%20Pre-Release%201/lib.jar");
     }
 
     #[test]
@@ -397,6 +545,29 @@ mod tests {
         let mut v = vec!["0.20.0-beta.9", "0.24.0", "0.25.0-beta.10", "0.25.0-beta.3", "0.23.1", "0.25.0"];
         v.sort_by(|a, b| version_order(b).cmp(&version_order(a)));
         assert_eq!(v, ["0.25.0", "0.25.0-beta.10", "0.25.0-beta.3", "0.24.0", "0.23.1", "0.20.0-beta.9"]);
+    }
+
+    #[test]
+    fn neoforge_series_and_versions() {
+        assert_eq!(neoforge_series("1.20.1"), None);
+        assert_eq!(neoforge_series("1.20.2").as_deref(), Some("20.2"));
+        assert_eq!(neoforge_series("1.21.1").as_deref(), Some("21.1"));
+        assert_eq!(neoforge_series("26.3").as_deref(), Some("26.3.0"));
+        assert_eq!(neoforge_series("26.1.2").as_deref(), Some("26.1.2"));
+        let all = vec!["21.1.268".into(), "21.1.300-beta".into(), "21.0.167".into(), "21.1.267".into()];
+        let versions = neoforge_versions_for("1.21.1", all);
+        assert_eq!(versions.iter().map(|v| v.version.as_str()).collect::<Vec<_>>(), ["21.1.300-beta", "21.1.268", "21.1.267"]);
+        assert!(versions[1].stable && !versions[0].stable);
+    }
+
+    #[test]
+    fn forge_metadata_and_promotions() {
+        let xml = "<metadata><versioning><versions><version>1.20.1-47.4.28</version><version>1.20.1-47.4.29</version><version>1.8.9-11.15.1.2318-1.8.9</version></versions></versioning></metadata>";
+        assert_eq!(parse_forge_metadata(xml), [("1.20.1".into(), "47.4.28".into()), ("1.20.1".into(), "47.4.29".into()), ("1.8.9".into(), "11.15.1.2318-1.8.9".into())]);
+        let versions = forge_versions_for(xml, "1.20.1", Some("47.4.28"), Some("47.4.29"));
+        assert_eq!(versions.iter().map(|v| (v.version.as_str(), v.stable)).collect::<Vec<_>>(), [("47.4.29", false), ("47.4.28", true)]);
+        let legacy = forge_versions_for(xml, "1.8.9", Some("11.15.1.2318"), Some("11.15.1.2318"));
+        assert_eq!(legacy.iter().map(|v| (v.version.as_str(), v.stable)).collect::<Vec<_>>(), [("11.15.1.2318-1.8.9", true)]);
     }
 
     #[test]

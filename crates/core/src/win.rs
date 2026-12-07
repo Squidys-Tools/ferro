@@ -20,6 +20,22 @@ pub fn stop_inheriting_std_handles() {
     }
 }
 
+/// The process creation time as a raw Win32 FILETIME value, or None when the process doesn't exist (or can't be
+/// queried). Pairing this with the pid makes a stale pid file safe against pid reuse.
+pub fn process_creation_time(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() { return None; }
+        let mut creation: FILETIME = std::mem::zeroed();
+        let mut ignored: FILETIME = std::mem::zeroed();
+        let ok = GetProcessTimes(process, &mut creation, &mut ignored, &mut ignored, &mut ignored);
+        CloseHandle(process);
+        (ok != 0).then_some(((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
+    }
+}
+
 /// Moves a file or folder to the Recycle Bin, so deleting a world or screenshot can be undone.
 pub fn recycle(path: &std::path::Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
@@ -109,4 +125,92 @@ pub fn os_version() -> (u32, u32, u32) {
     let mut info = OsVersionInfoW { size: size_of::<OsVersionInfoW>() as u32, major: 0, minor: 0, build: 0, platform: 0, csd: [0; 128] };
     unsafe { RtlGetVersion(&mut info) };
     (info.major, info.minor, info.build)
+}
+
+/// CPU marketing name from the registry (`ProcessorNameString`), if available.
+pub fn cpu_name() -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+    let subkey: Vec<u16> = std::ffi::OsStr::new(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let value: Vec<u16> = std::ffi::OsStr::new("ProcessorNameString")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut key = std::ptr::null_mut();
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut key) } != 0 || key.is_null() {
+        return None;
+    }
+    let mut kind = 0;
+    let mut len = 0;
+    let res = unsafe { RegQueryValueExW(key, value.as_ptr(), std::ptr::null(), &mut kind, std::ptr::null_mut(), &mut len) };
+    if res != 0 || kind != REG_SZ || len < 2 {
+        unsafe { RegCloseKey(key) };
+        return None;
+    }
+    let mut data = vec![0u8; len as usize];
+    let ok = unsafe { RegQueryValueExW(key, value.as_ptr(), std::ptr::null(), &mut kind, data.as_mut_ptr(), &mut len) } == 0;
+    unsafe { RegCloseKey(key) };
+    if !ok {
+        return None;
+    }
+    let mut wide: Vec<u16> = data.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+    while wide.last() == Some(&0) {
+        wide.pop();
+    }
+    let name = String::from_utf16_lossy(&wide).trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Active display adapter names via `EnumDisplayDevicesW` (cheap, no process spawn).
+pub fn gpu_names() -> Vec<String> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_MIRRORING_DRIVER, DISPLAY_DEVICEW, EnumDisplayDevicesW,
+    };
+    let mut attached = Vec::new();
+    let mut fallback = Vec::new();
+    for i in 0..32u32 {
+        let mut dev: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+        dev.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+        if unsafe { EnumDisplayDevicesW(std::ptr::null(), i, &mut dev, 0) } == 0 {
+            break;
+        }
+        if (dev.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER) != 0 {
+            continue;
+        }
+        let end = dev.DeviceString.iter().position(|&c| c == 0).unwrap_or(dev.DeviceString.len());
+        let name = String::from_utf16_lossy(&dev.DeviceString[..end]).trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        if (dev.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0 {
+            if !attached.contains(&name) {
+                attached.push(name);
+            }
+        } else if !fallback.contains(&name) {
+            fallback.push(name);
+        }
+    }
+    if attached.is_empty() { fallback } else { attached }
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn GetUserNameW(buffer: *mut u16, size: *mut u32) -> i32;
+}
+
+/// Current Windows account name via `GetUserNameW`, if available.
+pub fn current_username() -> Option<String> {
+    let mut buf = [0u16; 257];
+    let mut len = buf.len() as u32;
+    if unsafe { GetUserNameW(buf.as_mut_ptr(), &mut len) } == 0 || len <= 1 {
+        return None;
+    }
+    let end = (len as usize).saturating_sub(1).min(buf.len());
+    let name = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+    (!name.is_empty()).then_some(name)
 }

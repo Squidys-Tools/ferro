@@ -1,0 +1,8 @@
+[package]
+name = "ferro-shaderc"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "ferro-shaderc"
+path = "src/main.rs"

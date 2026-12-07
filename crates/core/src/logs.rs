@@ -217,18 +217,26 @@ fn between<'a>(s: &'a str, open: &str, close: &str) -> Option<&'a str> {
     Some(&s[start..end])
 }
 
-/// Recognises the problems players hit most often. Each kind is reported once, missing mods once per mod.
-pub fn analyze(lines: &[Line]) -> Vec<Problem> {
-    let mut out: Vec<Problem> = Vec::new();
-    let mut push = |p: Problem| {
-        let dup = out.iter().any(|o| o.kind == p.kind && (o.kind != "missing_mod" || o.action == p.action));
+/// Incremental problem detector that inspects log lines in a single streaming pass without buffering the file.
+#[derive(Debug, Default)]
+pub struct Analyzer {
+    out: Vec<Problem>,
+    description: Option<(usize, String)>,
+    line: usize,
+}
+
+impl Analyzer {
+    fn push_problem(&mut self, p: Problem) {
+        let dup = self.out.iter().any(|o| o.kind == p.kind && (o.kind != "missing_mod" || o.action == p.action));
         if !dup {
-            out.push(p);
+            self.out.push(p);
         }
-    };
-    let mut description: Option<(usize, String)> = None;
-    for (i, line) in lines.iter().enumerate() {
-        let t = line.text.as_str();
+    }
+
+    pub fn push_line(&mut self, raw: &str) {
+        let i = self.line;
+        self.line += 1;
+        let t = raw.trim_end_matches(['\r', '\n']);
         // Fabric and Quilt: "Mod 'A' (a) requires ... mod 'Loom API' (loom-api), which is missing!"
         if t.contains("which is missing")
             && let Some(rest) = t.find("requires").map(|p| &t[p..])
@@ -236,7 +244,7 @@ pub fn analyze(lines: &[Line]) -> Vec<Problem> {
             && let Some(id) = between(rest, &format!("'{name}' ("), ")")
         {
             let needed_by = between(t, "Mod '", "'").map(|m| format!("{m} needs it, but it isn't installed.")).unwrap_or_else(|| "Another mod needs it, but it isn't installed.".into());
-            push(Problem {
+            self.push_problem(Problem {
                 kind: "missing_mod",
                 title: format!("Missing mod: {name}"),
                 detail: needed_by,
@@ -244,7 +252,7 @@ pub fn analyze(lines: &[Line]) -> Vec<Problem> {
                 action: Some(Action::InstallProject { project_id: id.to_string(), name: name.to_string() }),
             });
         } else if t.contains("java.lang.OutOfMemoryError") {
-            push(Problem {
+            self.push_problem(Problem {
                 kind: "out_of_memory",
                 title: "The game ran out of memory".into(),
                 detail: "Give it more memory in Settings (most modpacks need 4-8 GB), or remove some mods.".into(),
@@ -252,7 +260,7 @@ pub fn analyze(lines: &[Line]) -> Vec<Problem> {
                 action: Some(Action::OpenSettings),
             });
         } else if t.contains("Could not reserve enough space for") || t.contains("Invalid maximum heap size") {
-            push(Problem {
+            self.push_problem(Problem {
                 kind: "memory_too_high",
                 title: "Java couldn't get the memory it was given".into(),
                 detail: "The maximum memory is more than this PC can spare. Lower it in Settings.".into(),
@@ -260,7 +268,7 @@ pub fn analyze(lines: &[Line]) -> Vec<Problem> {
                 action: Some(Action::OpenSettings),
             });
         } else if let Some(v) = between(t, "Unsupported class file major version ", " ").or_else(|| t.split("Unsupported class file major version ").nth(1)) {
-            push(Problem {
+            self.push_problem(Problem {
                 kind: "java_version",
                 title: "A mod or the loader is too old for this Java".into(),
                 detail: format!("Something was built for an older Java (class file version {}). Update the mod loader version in Settings, or update the mod.", v.trim()),
@@ -268,7 +276,7 @@ pub fn analyze(lines: &[Line]) -> Vec<Problem> {
                 action: Some(Action::OpenSettings),
             });
         } else if t.contains("has been compiled by a more recent version of the Java Runtime") {
-            push(Problem {
+            self.push_problem(Problem {
                 kind: "java_too_old",
                 title: "A mod needs a newer Java".into(),
                 detail: "Use the bundled Java in Settings, or a newer custom Java.".into(),
@@ -276,7 +284,7 @@ pub fn analyze(lines: &[Line]) -> Vec<Problem> {
                 action: Some(Action::OpenSettings),
             });
         } else if t.contains("Duplicate mods found") || t.contains("Found duplicate mod") || t.contains("duplicate mod ids") {
-            push(Problem {
+            self.push_problem(Problem {
                 kind: "duplicate_mod",
                 title: "The same mod is installed twice".into(),
                 detail: "Remove one of the copies from the Mods tab.".into(),
@@ -284,7 +292,7 @@ pub fn analyze(lines: &[Line]) -> Vec<Problem> {
                 action: None,
             });
         } else if let Some(id) = between(t, "Mixin apply for mod ", " failed").or_else(|| between(t, "Mixin apply failed", " -> ").map(|_| "")) {
-            push(Problem {
+            self.push_problem(Problem {
                 kind: "mixin",
                 title: if id.is_empty() { "A mod failed to load".into() } else { format!("The mod {id} failed to load") },
                 detail: "It probably doesn't support this Minecraft or loader version. Update or disable it.".into(),
@@ -292,7 +300,7 @@ pub fn analyze(lines: &[Line]) -> Vec<Problem> {
                 action: None,
             });
         } else if t.contains("WGL: The driver does not appear to support OpenGL") || t.contains("GLFW error 65542") {
-            push(Problem {
+            self.push_problem(Problem {
                 kind: "graphics_driver",
                 title: "The graphics driver doesn't support OpenGL".into(),
                 detail: "Update your graphics driver from your GPU maker's website.".into(),
@@ -300,7 +308,7 @@ pub fn analyze(lines: &[Line]) -> Vec<Problem> {
                 action: None,
             });
         } else if t.contains("Incompatible mods found") || t.contains("Some of your mods are incompatible") {
-            push(Problem {
+            self.push_problem(Problem {
                 kind: "incompatible",
                 title: "Some mods don't work together or with this version".into(),
                 detail: "The lines below say which. Update, remove or disable those mods.".into(),
@@ -308,20 +316,20 @@ pub fn analyze(lines: &[Line]) -> Vec<Problem> {
                 action: None,
             });
         } else if let Some(d) = t.strip_prefix("Description: ") {
-            description = Some((i, d.trim().to_string()));
-        } else if let Some((at, d)) = description.take() {
+            self.description = Some((i, d.trim().to_string()));
+        } else if let Some((at, d)) = self.description.take() {
             // A crash report: the line after the description block is the exception.
             if looks_like_exception(t) || t.contains("Exception") || t.contains("Error") {
-                push(Problem { kind: "crash", title: format!("The game crashed: {d}"), detail: t.trim().to_string(), line: at, action: None });
+                self.push_problem(Problem { kind: "crash", title: format!("The game crashed: {d}"), detail: t.trim().to_string(), line: at, action: None });
             } else {
-                description = Some((at, d));
+                self.description = Some((at, d));
             }
         }
         if let Some(mods) = t.trim().strip_prefix("Suspected Mod").and_then(|r| r.split_once(':')).map(|(_, m)| m.trim())
             && !mods.is_empty()
             && mods != "None"
         {
-            push(Problem {
+            self.push_problem(Problem {
                 kind: "suspected",
                 title: format!("Suspected mod: {mods}"),
                 detail: "The crash happened inside this mod. Try updating or disabling it.".into(),
@@ -330,12 +338,24 @@ pub fn analyze(lines: &[Line]) -> Vec<Problem> {
             });
         }
     }
-    // Named missing mods say more than the loader's generic "incompatible" line; and fixes go first.
-    if out.iter().any(|p| p.kind == "missing_mod") {
-        out.retain(|p| p.kind != "incompatible");
+
+    pub fn finish(mut self) -> Vec<Problem> {
+        // Named missing mods say more than the loader's generic "incompatible" line; and fixes go first.
+        if self.out.iter().any(|p| p.kind == "missing_mod") {
+            self.out.retain(|p| p.kind != "incompatible");
+        }
+        self.out.sort_by_key(|p| p.action.is_none());
+        self.out
     }
-    out.sort_by_key(|p| p.action.is_none());
-    out
+}
+
+/// Recognises the problems players hit most often. Each kind is reported once, missing mods once per mod.
+pub fn analyze(lines: &[Line]) -> Vec<Problem> {
+    let mut analyzer = Analyzer::default();
+    for line in lines {
+        analyzer.push_line(&line.text);
+    }
+    analyzer.finish()
 }
 
 #[cfg(test)]

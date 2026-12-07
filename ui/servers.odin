@@ -107,55 +107,57 @@ tab_servers :: proc(r: Rect, inst: Instance) {
 	for server in v.entries {
 		row := Rect{list.x, y, list.w - 12 * s, row_h}
 		y += row_h + 8 * s
-		if row.y > list.y + list.h || row.y + row.h < list.y {continue}
+		visible := row.y <= list.y + list.h && row.y + row.h >= list.y
 		_, hovered, _ := interact(id(concat({"server:", fmt.tprint(server.index)})), row)
-		draw_slot(g, .Card_Hover if hovered else .Card, row)
-		cell := f32(app.icons.cell)
-		icon := Rect{row.x + 12 * s, row.y + (row_h - cell) / 2, cell, cell}
-		if server.has_icon {
-			draw_icon(g, server_icon_key(inst.id, server.index), icon.x, icon.y)
-		} else {
-			fill(g, icon, c.surface_hover, style(.Icon).radius * s)
-			glyph(g, .Grid, icon.x + icon.w / 2, icon.y + icon.h / 2, c.text_muted)
-		}
-		tx := icon.x + icon.w + 16 * s
-		right_w := 246 * s
-		tw := row.w - (tx - row.x) - right_w
-		name := server.name
-		if server.hidden {name = concat({name, "  ·  hidden"})}
-		draw_text(g, &fonts.strong, fit_text(&fonts.strong, name, tw), tx, row.y + 13 * s, c.text)
-		muted(fit_text(&fonts.body, server.address, tw), tx, row.y + 16 * s + fonts.strong.height)
+		if visible {
+			draw_slot(g, .Card_Hover if hovered else .Card, row)
+			cell := f32(app.icons.cell)
+			icon := Rect{row.x + 12 * s, row.y + (row_h - cell) / 2, cell, cell}
+			if server.has_icon {
+				draw_icon(g, server_icon_key(inst.id, server.index), icon.x, icon.y)
+			} else {
+				fill(g, icon, c.surface_hover, style(.Icon).radius * s)
+				glyph(g, .Grid, icon.x + icon.w / 2, icon.y + icon.h / 2, c.text_muted)
+			}
+			tx := icon.x + icon.w + 16 * s
+			right_w := 246 * s
+			tw := row.w - (tx - row.x) - right_w
+			name := server.name
+			if server.hidden {name = concat({name, "  ·  hidden"})}
+			draw_text(g, &fonts.strong, fit_text(&fonts.strong, name, tw), tx, row.y + 13 * s, c.text)
+			muted(fit_text(&fonts.body, server.address, tw), tx, row.y + 16 * s + fonts.strong.height)
 
-		status: string
-		color := c.text_muted
-		if !v.loaded {
-			status = "Pinging..."
-		} else if server.online {
-			status = server.motd
-			if status == "" {status = "Online"}
-			status = fmt.tprintf("%s  ·  %d/%d players  ·  %s  ·  %d ms", status, server.players_online, server.players_max, server.version, server.latency_ms)
-			color = c.success
-		} else {
-			status = "Offline"
-			color = c.danger
+			status: string
+			color := c.text_muted
+			if !v.loaded {
+				status = "Pinging..."
+			} else if server.online {
+				status = server.motd
+				if status == "" {status = "Online"}
+				status = fmt.tprintf("%s  ·  %d/%d players  ·  %s  ·  %d ms", status, server.players_online, server.players_max, server.version, server.latency_ms)
+				color = c.success
+			} else {
+				status = "Offline"
+				color = c.danger
+			}
+			motd_w := row.w - (tx - row.x) - right_w
+			draw_text(g, &fonts.body, fit_text(&fonts.body, status, motd_w), tx, row.y + row_h - 10 * s - fonts.body.height, color)
 		}
-		motd_w := row.w - (tx - row.x) - right_w
-		draw_text(g, &fonts.body, fit_text(&fonts.body, status, motd_w), tx, row.y + row_h - 10 * s - fonts.body.height, color)
 
 		busy := v.request != 0
 		by := row.y + (row_h - 38 * s) / 2
 		bx := row.x + row.w - 12 * s - 38 * s
-		if icon_button(.Delete, {bx, by, 38 * s, 38 * s}, fmt.tprintf("server-del-%d", server.index), framed = false) && !busy {
+		if icon_button(.Delete, {bx, by, 38 * s, 38 * s}, fmt.tprintf("server-del-%d", server.index), framed = false, draw = visible) && !busy {
 			open_dialog(.Delete_Server, server.name, inst.id)
 			app.dialog.server_index = server.index
 		}
 		bx -= 42 * s
-		if icon_button(.Edit, {bx, by, 38 * s, 38 * s}, fmt.tprintf("server-edit-%d", server.index), framed = false) && !busy {
+		if icon_button(.Edit, {bx, by, 38 * s, 38 * s}, fmt.tprintf("server-edit-%d", server.index), framed = false, draw = visible) && !busy {
 			open_server_dialog(inst, server.index)
 		}
 		bx -= 100 * s
-		label := "Preparing..." if app.launch.request != 0 && app.launch.instance == inst.id else ("Running" if app.launch.running && app.launch.instance == inst.id else "Join")
-		if button(g, fonts, t, label, {bx, by, 92 * s, 38 * s}, .Primary, fmt.tprintf("join-%d", server.index), Icon.Play) && label == "Join" {
+		label := "Updating..." if modpack_update_running() else ("Preparing..." if app.launch.request != 0 && app.launch.instance == inst.id else ("Running" if app.launch.running && app.launch.instance == inst.id else "Join"))
+		if button(g, fonts, t, label, {bx, by, 92 * s, 38 * s}, .Primary, fmt.tprintf("join-%d", server.index), icon = Icon.Play, draw = visible) && label == "Join" {
 			launch_instance(inst, server.address)
 		}
 	}

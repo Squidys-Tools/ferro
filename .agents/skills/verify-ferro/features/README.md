@@ -4,7 +4,7 @@ This folder is the maintained source for verifying what a ferro user can do. Rea
 
 ## Baseline preconditions
 
-- Fresh build: `powershell -File build.ps1`, then `verify.ps1 launch -Run <id> -Demo`: the offline demo root (15 instances, 4 accounts, fake catalog and launches). Use a real root (no flag or `-Seed`) only when the change touches downloads, real Modrinth/Mojang data or the real JVM, and say which root you used.
+- Fresh build: `powershell -File build.ps1`, then `verify.ps1 launch -Run <id> -Demo`: the offline demo root (17 instances, 4 accounts, fake catalog and launches). Use a real root (no flag or `-Seed`) only when the change touches downloads, real Modrinth/Mojang data or the real JVM, and say which root you used.
 - `verify.ps1 doctor -Run <id>` passes with no WARN, at the default window size (client 1184x792 logical).
 - Real roots only: network access to Mojang, Fabric/Quilt meta and Modrinth.
 - Only drive windows started by this helper; never the user's `%APPDATA%\ferro` launcher.
@@ -30,6 +30,7 @@ Each feature file has an H1, one paragraph on the user-visible behaviour, then f
 
 ## Features
 
+- [NeoForge and Forge instances](./loader-forge-neoforge.md): loader choices in create/settings, demo installs, installer caching and the real NeoForge launch proof. **Proven on demo data and a real network run, 2026-12-04.**
 - [Create an instance](./create-instance.md): New instance dialog from Home and Instances, scratch path with name/version/loader, the result on the Instances page and on disk. **Proven on a real root and on demo data, 2026-12-03.**
 - [Instance settings](./instance-settings.md): the instance Settings tab: rename, version/loader, memory, save/revert, persisted to `instance.toml`.
 - [Browse and install content](./browse-install.md): Browse page, target instance, kind tabs, Modrinth search, Install with dependencies, and the Mods tab of the instance. **Proven on demo data, 2026-12-03.**
@@ -42,5 +43,13 @@ Each feature file has an H1, one paragraph on the user-visible behaviour, then f
 - [Logs and crash help](./logs.md): the Logs tab: log picker, problems with fixes (install a missing mod), filters and search, copy, clear, live follow, the crash toast. Uses demo data (`ferro demo`). **Proven on demo data on 2026-12-04.**
 - [Skin library](./skins.md): Settings > Skins local PNG library, previews, classic/slim override, per-account selection, rename, delete and drag/drop import. **Proven on demo data, 2026-12-04.**
 - [Java management](./java.md): Settings > Java runtime list, repair/remove, detected system Java, and the instance Java picker with version warnings. **Proven on demo data on 2026-12-04.**
-
-Not mapped yet: modpack install/export, content updates, Accounts settings, Appearance and the theme editor, Storage cleanup, the account avatar menu's quick settings.
+- [Performance measurement](./performance.md): repeatable startup, memory, idle-CPU and binary-size measurement on demo data. **Proven on demo data, 2026-12-04.**
+- [Launcher General settings](./settings-general.md): game-start behaviour, animation duration, and the avatar menu quick settings. **Proven on demo data, 2026-12-04.**
+- [Appearance and the theme editor](./appearance-theme-editor.md): theme picker, broken/worst-case themes, Ctrl+Alt+A reset, live editor, slots, picking, save/import/export. **Proven on demo data, 2026-12-04.**
+- [Storage cleanup](./storage.md): cleanup of orphaned shared files, result text, and opening the launcher folder. **Proven on demo data, 2026-12-04.**
+- [Accounts and skins settings](./accounts.md): offline accounts, default/remove, Microsoft error path, avatar quick settings, Skins placeholder. **Proven on demo data, 2026-12-04.**
+- [Keyboard operation](./keyboard.md): focus ring, Tab traversal, Enter/Space activation, arrows in rows and menus, page/search/refresh shortcuts, and modal focus. **Proven on demo data on 2026-12-04.**
+- [Launcher release and updates](./launcher-release.md): portable zip contents and portability, executable icons/version resources, Settings > General About row, and the update-check toggle. **About row, toggle, zip portability and resources proven on demo data plus a fresh real `FERRO_HOME`, 2026-12-04.**
+- [Windows installer](./installer.md): per-user setup, silent flags, shortcuts, Windows Apps entry, upgrade-in-place, running-app refusal, and both uninstall data modes. **Proven on this machine, 2026-12-04.**
+- [Modpacks](./modpacks.md): install, export with options, import, and update a pack after previewing file changes. **Proven on demo data, 2026-12-04.**
+- [Content updates](./content-updates.md): check compatible updates, update one content row, or update all. **Proven on demo data, 2026-12-04.**

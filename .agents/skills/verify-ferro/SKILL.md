@@ -7,7 +7,9 @@ description: Launch and drive the ferro Minecraft launcher's desktop UI (ferro-u
 
 The primary surface is the desktop UI `target\release\ferro-ui.exe`; it loads `ferro.dll` (the Rust core) from the same folder. The secondary surface is the CLI `target\release\ferro.exe`, which reads the same data root, so use it as the second view for proving side effects. Everything below runs in PowerShell from the repo root. Windows only.
 
-The UI draws every control itself, so there is no accessibility tree, ARIA or automation id. To drive it you send window messages at **logical client coordinates** (96-DPI pixels, top-left of the client area, no frame) and read back screenshots saved at the same logical size. A pixel you read off a screenshot is the coordinate you click. The helper does the DPI scaling and frame cropping.
+Every interactive widget is also an API. The UI serves a control pipe (`ui/control.odin`) that lists the widgets on screen by name and clicks, focuses, types into and presses keys on them through the same paths real input takes. Drive it with `ferro ui` (`verify.ps1 ui` targets the run's PID), and prefer it to clicking at coordinates. Screenshots are still the visual proof. Pixel input (`act -Click x,y`) is the fallback for things without a widget name (hover, wheel scrolling) and for proving the mouse path itself.
+
+For pixel input you send window messages at **logical client coordinates** (96-DPI pixels, top-left of the client area, no frame), and screenshots are saved at the same logical size, so a pixel you read off a screenshot is the coordinate you click. The helper does the DPI scaling and frame cropping.
 
 Helper: `.agents/skills/verify-ferro/verify.ps1` (below, `$v`). Every run lives in `.verify/<run>/` (gitignored):
 
@@ -51,11 +53,30 @@ It checks that the PID is alive and is the same process (start ticks match, so a
 
 ## Drive
 
+By widget name (preferred):
+
+```powershell
+& $v ui -Run <id> widgets                          # name, rect, layer, focused/blocked/offscreen for every control on screen
+& $v ui -Run <id> widgets button:                  # only names containing "button:"
+& $v ui -Run <id> state                            # page, tab, dialog, menu, selected instance, toast text, running operation
+& $v ui -Run <id> click top:Instances              # a real click through interact; an open dialog blocks it as it would a person
+& $v ui -Run <id> click inst:<instance-id> --double   # cards open on double-click
+& $v ui -Run <id> focus "field:Search instances"
+& $v ui -Run <id> type "My name"                   # into the focused field
+& $v ui -Run <id> key tab                          # tab enter space escape backspace left right up down f5, letters/digits
+& $v ui -Run <id> key 1 --ctrl                     # Ctrl+1 (Home)
+```
+
+Names are widget ids: `button:<label>`, `icon:<key>`, `link:<label>`, `tab:<label>`, `top:<page>`, `menu:<label>`, `field:<placeholder>`, `toggle:<key>`, `segment:<option>`, `inst:<id>`, `recent:<id>` and so on; run `widgets` rather than guessing. A request is answered after the frame that handled it, so `state` right after `click` already shows the result. Widgets scrolled out of a scroll area are scrolled into view first. In game mode the window is hidden and requests fail until it returns.
+
+By coordinates:
+
 ```powershell
 & $v act -Run <id> -Click 120,474                  # move + left click (logical x,y)
 & $v act -Run <id> -DoubleClick 155,375            # real WM_LBUTTONDBLCLK (cards open on double-click)
 & $v act -Run <id> -Click 755,249 -Type "My name"  # click a text field to focus it, then type (WM_CHAR)
-& $v act -Run <id> -Key Enter                      # also Escape (closes menus/dialogs), Backspace
+& $v act -Run <id> -Key Enter                      # Enter Escape Backspace Tab Shift+Tab arrows Space F5
+& $v act -Run <id> -Key Ctrl+F                     # modifiers: Ctrl+<key>; combine as Ctrl+Shift+Tab
 & $v act -Run <id> -Wheel -3                       # scroll down 3 notches over the last mouse position; -Move x,y first to pick the area
 & $v act -Run <id> -Key Backspace -Repeat 20       # repeat the whole action
 & $v act -Run <id> -Shot 03-form                   # screenshot only -> evidence/03-form.png

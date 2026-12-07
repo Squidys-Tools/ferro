@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -6,21 +8,24 @@ use serde::{Deserialize, Serialize};
 use crate::auth::{self, Account, AccountStore, DeviceCode};
 use crate::content::{self, ContentKind, ContentManifest, Update};
 use crate::demo::{self, Catalog};
+use crate::diagnostics::{self, DiagnosticsReport, ErrorLog};
 use crate::duplicate;
 use crate::download::{ProgressFn, Verify};
-use crate::instance::{self, Instance, InstanceConfig, Loader, LoaderKind};
+use crate::instance::{self, Instance, InstanceConfig, Loader, LoaderKind, version_component};
 use crate::java_manage;
 use crate::launch::{self, Launched};
 use crate::meta::{JavaVersion, LoaderVersion, Manifest, Meta};
 use crate::gc::{self, CleanReport};
 use crate::icons;
 use crate::local_content::{self, LocalInstall};
+use crate::launcher_import::{self, ImportCandidate, ImportIssue, ImportReport};
+use crate::launcher_update::{self, LauncherUpdate};
 use crate::logs;
 use crate::saves;
 use crate::servers;
 use crate::skins::{self, SkinEntry, SkinLibrary, SkinModel};
 use crate::modrinth::{Modrinth, SearchFilter, SearchResults, Version};
-use crate::mrpack;
+use crate::mrpack::{self, ExportOptions, ModpackUpdate};
 use crate::paths::Paths;
 use crate::settings::{self, InstanceChanges};
 
@@ -28,7 +33,7 @@ use crate::settings::{self, InstanceChanges};
 const TRASH: &str = ".trash";
 
 /// Launcher-wide settings from `<root>/config.toml`.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// Azure app (client) id used for Microsoft sign-in. `FERRO_MSA_CLIENT_ID` overrides it.
@@ -43,6 +48,27 @@ pub struct Config {
     pub demo: bool,
     /// How the Instances page sorts its grid.
     pub instances_sort: InstancesSort,
+    /// Check GitCafe once when the UI starts; only a link is shown, nothing is downloaded.
+    #[serde(default = "default_check_updates")]
+    pub check_updates: bool,
+}
+
+fn default_check_updates() -> bool {
+    true
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            msa_client_id: None,
+            theme: None,
+            on_launch: OnLaunch::default(),
+            animation_ms: 0,
+            demo: false,
+            instances_sort: InstancesSort::default(),
+            check_updates: default_check_updates(),
+        }
+    }
 }
 
 /// Instances page ordering. Everything but name sorts newest/most first.
@@ -86,10 +112,34 @@ pub struct VersionSummary {
     pub release_time: String,
 }
 
+const MAX_DIAGNOSTICS_SNAPSHOTS: usize = 8;
+
+#[derive(Default)]
+struct DiagnosticsSnapshots {
+    next_id: u64,
+    entries: std::collections::VecDeque<(String, DiagnosticsReport)>,
+}
+
+impl DiagnosticsSnapshots {
+    fn insert(&mut self, report: DiagnosticsReport) -> String {
+        self.next_id += 1;
+        let id = format!("diag-{}", self.next_id);
+        if self.entries.len() >= MAX_DIAGNOSTICS_SNAPSHOTS {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((id.clone(), report));
+        id
+    }
+
+    fn get(&self, id: &str) -> Option<DiagnosticsReport> {
+        self.entries.iter().rev().find(|(k, _)| k == id).map(|(_, r)| r.clone())
+    }
+}
+
 /// Everything the CLI and the UI can do. Owns the HTTP client so connections are reused across operations.
 pub struct Core {
     pub paths: Paths,
-    pub http: reqwest::Client,
+    http: std::sync::OnceLock<reqwest::Client>,
     config: std::sync::Mutex<Config>,
     accounts_lock: tokio::sync::Mutex<()>,
     /// Serialises edits to instance content manifests.
@@ -101,8 +151,14 @@ pub struct Core {
     /// Anything that downloads into the shared store or game files holds this for reading; cleanup holds it for
     /// writing, so it never deletes a file that's downloaded but not linked or recorded in a plan yet.
     storage_lock: tokio::sync::RwLock<()>,
+    /// Serialises launch preparation with modpack replacement for each instance.
+    instance_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Set for demo data roots; replaces every network source.
     demo: Option<Catalog>,
+    /// Recent launcher errors for built-in diagnostics reports.
+    error_log: ErrorLog,
+    /// Collected diagnostics snapshots keyed by id so saving and URL generation use the exact reviewed report.
+    diagnostics_snapshots: std::sync::Mutex<DiagnosticsSnapshots>,
 }
 
 impl Core {
@@ -114,16 +170,20 @@ impl Core {
             Err(_) => Config::default(),
         };
         let demo = if config.demo { Some(Catalog::load(&paths)?) } else { None };
+        mrpack::recover_updates(&paths)?;
         Ok(Self {
             paths,
-            http: crate::download::client(),
+            http: Default::default(),
             config: std::sync::Mutex::new(config),
             accounts_lock: Default::default(),
             content_lock: Default::default(),
             servers_lock: Default::default(),
             skins_lock: Default::default(),
             storage_lock: Default::default(),
+            instance_locks: Default::default(),
             demo,
+            error_log: ErrorLog::default(),
+            diagnostics_snapshots: Default::default(),
         })
     }
 
@@ -131,8 +191,21 @@ impl Core {
         self.demo.is_some()
     }
 
+    fn http(&self) -> &reqwest::Client {
+        self.http.get_or_init(crate::download::client)
+    }
+
+    fn instance_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.instance_locks
+            .lock()
+            .expect("instance lock map")
+            .entry(id.to_string())
+            .or_default()
+            .clone()
+    }
+
     fn meta(&self) -> Meta<'_> {
-        Meta { http: &self.http, paths: &self.paths }
+        Meta { http: self.http(), paths: &self.paths }
     }
 
     async fn manifest(&self) -> Result<Manifest> {
@@ -161,8 +234,17 @@ impl Core {
     pub fn update_config(&self, edit: impl FnOnce(&mut Config)) -> Result<Config> {
         let mut config = self.config.lock().expect("config lock");
         edit(&mut config);
-        std::fs::write(self.paths.config(), toml::to_string_pretty(&*config)?)?;
+        let bytes = toml::to_string_pretty(&*config)?;
+        crate::fs::write_atomic(&self.paths.config(), bytes.as_bytes())?;
         Ok(config.clone())
+    }
+
+    /// Newer launcher release on GitCafe, if one is published. Demo roots never ask the network.
+    pub async fn launcher_update(&self) -> Result<Option<LauncherUpdate>> {
+        if self.demo.is_some() {
+            return Ok(None);
+        }
+        launcher_update::latest_release(self.http()).await
     }
 
     pub async fn versions(&self, snapshots: bool) -> Result<Vec<VersionSummary>> {
@@ -176,6 +258,7 @@ impl Core {
     }
 
     pub async fn loader_versions(&self, kind: LoaderKind, minecraft: &str) -> Result<Vec<LoaderVersion>> {
+        version_component("Minecraft", minecraft)?;
         match &self.demo {
             Some(cat) => Ok(cat.loader_versions(kind, minecraft)),
             None => self.meta().loader_versions(kind, minecraft).await,
@@ -190,6 +273,10 @@ impl Core {
         loader: Option<LoaderKind>,
         loader_version: Option<String>,
     ) -> Result<Instance> {
+        version_component("Minecraft", minecraft)?;
+        if let Some(version) = loader_version.as_deref() {
+            version_component("loader", version)?;
+        }
         let manifest = self.manifest().await?;
         let minecraft = manifest.find(minecraft)?.id.clone();
         let loader = match loader {
@@ -225,8 +312,11 @@ impl Core {
     pub async fn login_microsoft(&self, on_code: impl FnOnce(&DeviceCode)) -> Result<Account> {
         let client_id = self
             .msa_client_id()
-            .context("set `msa_client_id` in config.toml (or FERRO_MSA_CLIENT_ID) to your Azure app id")?;
-        let account = auth::login_microsoft(&self.http, &client_id, on_code).await?;
+            .context("Microsoft sign-in isn't configured: set `msa_client_id` in config.toml (or FERRO_MSA_CLIENT_ID) to your Azure app id")?;
+        if self.demo.is_some() {
+            anyhow::bail!("Microsoft sign-in isn't available on demo data");
+        }
+        let account = auth::login_microsoft(self.http(), &client_id, on_code).await?;
         self.update_accounts(|s| {
             s.upsert(account.clone());
             Ok(())
@@ -310,24 +400,47 @@ impl Core {
     }
 
     pub async fn launch(&self, instance: &str, account: Option<&str>, server: Option<&str>, verify: Verify, progress: &ProgressFn) -> Result<Launched> {
-        let instance = instance::find(&self.paths, instance)?;
+        let requested = instance::find(&self.paths, instance)?;
         let server = server.map(servers::ServerAddress::parse).transpose()?;
         let client_id = self.msa_client_id();
         let auth = {
             let _guard = self.accounts_lock.lock().await;
             let mut store = AccountStore::load(&self.paths)?;
             let account = store.select(account)?;
-            let (auth, changed) = auth::launch_auth(&self.http, client_id.as_deref(), account).await?;
+            let (auth, changed) = auth::launch_auth(self.http(), client_id.as_deref(), account).await?;
             if changed {
                 store.save(&self.paths)?;
             }
             auth
         };
-        if let Some(cat) = &self.demo {
-            return demo::launch(cat, &instance, server.as_ref(), progress).await;
+        let instance_lock = self.instance_lock(&requested.id);
+        let _instance_guard = instance_lock.lock().await;
+        let instance = instance::find(&self.paths, &requested.id)?;
+        let operation_lock = if instance.config.modpack.is_some() || mrpack::has_update_journal(&instance.dir) {
+            Some(mrpack::lock_instance_operation(&instance)?)
+        } else {
+            None
+        };
+        if operation_lock.is_some() {
+            mrpack::recover_instance_updates(&instance.dir)?;
         }
-        let _storage = self.storage_lock.read().await;
-        launch::launch(&self.http, &self.paths, &instance, &auth, server.as_ref(), verify, progress).await
+        let instance = if operation_lock.is_some() {
+            instance::find(&self.paths, &instance.id)?
+        } else {
+            instance
+        };
+        let mut launched = if let Some(cat) = &self.demo {
+            demo::launch(cat, &instance, server.as_ref(), progress).await?
+        } else {
+            let _storage = self.storage_lock.read().await;
+            launch::launch(self.http(), &self.paths, &instance, &auth, server.as_ref(), verify, progress).await?
+        };
+        let pid = launched.child.id();
+        if let Err(e) = instance::note_launch(&instance, pid) {
+            let _ = launched.child.kill();
+            return Err(e);
+        }
+        Ok(launched)
     }
 }
 
@@ -340,9 +453,9 @@ impl Core {
     pub async fn search(&self, query: &str, kind: SearchKind, instance: Option<&str>, offset: u32) -> Result<SearchResults> {
         let instance = instance.map(|i| self.instance(i)).transpose()?;
         let (project_type, loaders): (&str, &[&str]) = match (kind, &instance) {
-            (SearchKind::Modpack, _) => ("modpack", &["fabric", "quilt"]),
+            (SearchKind::Modpack, _) => ("modpack", &["fabric", "quilt", "neoforge", "forge"]),
             (SearchKind::Mod, Some(i)) => ("mod", ContentKind::Mod.loaders(&i.config.loader)),
-            (SearchKind::Mod, None) => ("mod", &["fabric", "quilt"]),
+            (SearchKind::Mod, None) => ("mod", &["fabric", "quilt", "neoforge", "forge"]),
             (SearchKind::Resourcepack, _) => ("resourcepack", &[]),
             (SearchKind::Shader, _) => ("shader", &[]),
         };
@@ -351,7 +464,7 @@ impl Core {
             return Ok(cat.search(query, project_type, game_version, loaders, offset, 20));
         }
         let filter = SearchFilter { project_type, game_version, loaders };
-        Modrinth { http: &self.http }.search(query, &filter, offset, 20).await
+        Modrinth { http: self.http() }.search(query, &filter, offset, 20).await
     }
 
     pub async fn content(&self, instance: &str) -> Result<ContentManifest> {
@@ -362,7 +475,7 @@ impl Core {
             content::save(&instance, &manifest)?;
             return Ok(manifest);
         }
-        content::sync(&self.http, &instance).await
+        content::sync(self.http(), &instance).await
     }
 
     pub async fn install_content(&self, instance: &str, project: &str, version: Option<&str>, progress: &ProgressFn) -> Result<ContentManifest> {
@@ -372,7 +485,7 @@ impl Core {
             let _guard = self.content_lock.lock().await;
             match &self.demo {
                 Some(cat) => demo::install(cat, &self.paths, &instance, project, version)?,
-                None => content::install(&self.http, &self.paths, &instance, Some(project), version, true, progress).await?,
+                None => content::install(self.http(), &self.paths, &instance, Some(project), version, true, progress).await?,
             }
         };
         self.clean_store().await?;
@@ -400,7 +513,7 @@ impl Core {
         let _guard = self.content_lock.lock().await;
         match &self.demo {
             Some(cat) => demo::check_updates(cat, &instance),
-            None => content::check_updates(&self.http, &instance).await,
+            None => content::check_updates(self.http(), &instance).await,
         }
     }
 
@@ -411,7 +524,22 @@ impl Core {
             let _guard = self.content_lock.lock().await;
             match &self.demo {
                 Some(cat) => demo::apply_updates(cat, &self.paths, &instance, progress)?,
-                None => content::apply_updates(&self.http, &self.paths, &instance, progress).await?,
+                None => content::apply_updates(self.http(), &self.paths, &instance, progress).await?,
+            }
+        };
+        self.clean_store().await?;
+        Ok(manifest)
+    }
+
+    /// Applies one update; dependencies stay dependencies.
+    pub async fn apply_update(&self, instance: &str, project: &str, version: &str, progress: &ProgressFn) -> Result<ContentManifest> {
+        let instance = self.instance(instance)?;
+        let manifest = {
+            let _storage = self.storage_lock.read().await;
+            let _guard = self.content_lock.lock().await;
+            match &self.demo {
+                Some(cat) => demo::install(cat, &self.paths, &instance, project, Some(version))?,
+                None => content::install(self.http(), &self.paths, &instance, Some(project), Some(version), false, progress).await?,
             }
         };
         self.clean_store().await?;
@@ -420,7 +548,62 @@ impl Core {
 
     pub async fn import_modpack(&self, path: &std::path::Path, progress: &ProgressFn) -> Result<Instance> {
         let _storage = self.storage_lock.read().await;
-        mrpack::import(&self.http, &self.paths, path, None, self.demo.is_some(), progress).await
+        match &self.demo {
+            Some(cat) => demo::import_modpack(cat, &self.paths, path, progress),
+            None => mrpack::import(self.http(), &self.paths, path, None, false, progress).await,
+        }
+    }
+
+    /// Finds instances from other launchers. Demo roots scan only the fake launcher data inside the demo root.
+    pub async fn detect_imports(&self, extra_paths: Vec<PathBuf>) -> Result<Vec<ImportCandidate>> {
+        let demo_root = self.demo.is_some().then(|| self.paths.root.clone());
+        let ferro_root = self.paths.root.clone();
+        tokio::task::spawn_blocking(move || launcher_import::detect(&extra_paths, demo_root.as_deref(), &ferro_root)).await?
+    }
+
+    /// Imports the selected launcher instances one at a time. A bad selection is reported in the result and does
+    /// not stop the rest of the batch.
+    pub async fn import_instances(&self, selections: Vec<ImportCandidate>, progress: &ProgressFn) -> Result<ImportReport> {
+        if selections.is_empty() {
+            anyhow::bail!("select at least one instance to import");
+        }
+        let total = selections.len() as u64;
+        progress("importing", 0, total);
+        let mut report = ImportReport::default();
+        for (index, selection) in selections.into_iter().enumerate() {
+            let display = selection.name.clone();
+            let outcome = {
+                let _storage = self.storage_lock.read().await;
+                let _content = self.content_lock.lock().await;
+                let paths = self.paths.clone();
+                let item_progress = progress.clone();
+                let sel = selection.clone();
+                let prepared = match tokio::task::spawn_blocking(move || launcher_import::prepare_import(&paths, &sel, &item_progress)).await {
+                    Ok(Ok(prepared)) => Ok(prepared),
+                    Ok(Err(e)) => Err(e),
+                    Err(e) => Err(anyhow::anyhow!("import worker failed: {e}")),
+                };
+                match prepared {
+                    Ok((instance, mut warnings)) => {
+                        let sync = match &self.demo {
+                            Some(cat) => demo::sync_catalog(cat, &instance),
+                            None => content::sync(self.http(), &instance).await,
+                        };
+                        if let Err(e) = sync {
+                            warnings.push(format!("couldn't match imported files against Modrinth: {e:#}"));
+                        }
+                        Ok((instance, warnings))
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            match outcome {
+                Ok((instance, warnings)) => report.imported.push(crate::launcher_import::ImportedInstance { instance, warnings }),
+                Err(e) => report.errors.push(ImportIssue { instance: display, message: format!("{e:#}") }),
+            }
+            progress("importing", index as u64 + 1, total);
+        }
+        Ok(report)
     }
 
     /// Copies an instance. Worlds (and their backups) are optional; store-backed content is hard-linked.
@@ -448,7 +631,7 @@ impl Core {
             let _storage = self.storage_lock.read().await;
             match &self.demo {
                 Some(cat) => demo::install_modpack(cat, &self.paths, project, version, progress)?,
-                None => mrpack::install_from_modrinth(&self.http, &self.paths, project, version, progress).await?,
+                None => mrpack::install_from_modrinth(self.http(), &self.paths, project, version, progress).await?,
             }
         };
         // The downloaded .mrpack itself is no longer needed.
@@ -456,11 +639,41 @@ impl Core {
         Ok(instance)
     }
 
-    pub async fn export_modpack(&self, instance: &str, out: &std::path::Path) -> Result<()> {
+    pub async fn export_modpack(&self, instance: &str, out: &std::path::Path, options: ExportOptions) -> Result<()> {
         let instance = self.instance(instance)?;
         let out = out.to_path_buf();
         let _guard = self.content_lock.lock().await;
-        tokio::task::spawn_blocking(move || mrpack::export(&instance, &out)).await?
+        tokio::task::spawn_blocking(move || mrpack::export(&instance, &out, &options)).await?
+    }
+
+    pub async fn check_modpack_update(&self, instance: &str, progress: &ProgressFn) -> Result<Option<ModpackUpdate>> {
+        let instance = self.instance(instance)?;
+        match &self.demo {
+            Some(cat) => demo::check_modpack_update(cat, &instance),
+            None => mrpack::check_update(self.http(), &self.paths, &instance, progress).await,
+        }
+    }
+
+    pub async fn apply_modpack_update(&self, instance: &str, version: &str, progress: &ProgressFn) -> Result<Instance> {
+        let instance = self.instance(instance)?;
+        let instance_lock = self.instance_lock(&instance.id);
+        let _instance_guard = instance_lock.lock().await;
+        if instance::game_is_running(&instance) {
+            anyhow::bail!("close `{}` before updating its modpack", instance.config.name);
+        }
+        let _operation_lock = mrpack::lock_instance_operation(&instance)?;
+        mrpack::recover_instance_updates(&instance.dir)?;
+        let instance = instance::find(&self.paths, &instance.id)?;
+        let updated = {
+            let _storage = self.storage_lock.read().await;
+            let _guard = self.content_lock.lock().await;
+            match &self.demo {
+                Some(cat) => demo::apply_modpack_update(cat, &self.paths, &instance, version, progress)?,
+                None => mrpack::apply_update(self.http(), &self.paths, &instance, version, progress).await?,
+            }
+        };
+        self.clean_store().await?;
+        Ok(updated)
     }
 }
 
@@ -515,7 +728,7 @@ impl Core {
             let loaders = ContentKind::from_project_type(&p.hit.project_type).map_or(&[][..], |k| k.loaders(&instance.config.loader));
             return cat.versions(project, loaders, Some(&instance.config.minecraft));
         }
-        let mr = Modrinth { http: &self.http };
+        let mr = Modrinth { http: self.http() };
         let Some(instance) = instance.map(|i| self.instance(i)).transpose()? else {
             return mr.project_versions(project, &[], &[]).await;
         };
@@ -525,6 +738,15 @@ impl Core {
     }
 
     pub async fn icon(&self, url: &str, size: u32) -> Result<icons::Icon> {
+        if let Some(id) = url.strip_prefix("instance-icon://") {
+            let instance = self.instance(id)?;
+            let path = instance.dir.join("icon.png");
+            if !path.is_file() {
+                anyhow::bail!("instance has no icon");
+            }
+            let bytes = tokio::fs::read(path).await?;
+            return tokio::task::spawn_blocking(move || icons::decode(&bytes, size)).await?;
+        }
         if let Some(rest) = url.strip_prefix("server-icon://") {
             let rest = rest.split_once('#').map_or(rest, |(key, _)| key);
             let (id, index) = rest.rsplit_once('/').context("bad server icon key")?;
@@ -532,7 +754,7 @@ impl Core {
             let instance = self.instance(id)?;
             return tokio::task::spawn_blocking(move || servers::icon(&instance, index, size)).await?;
         }
-        icons::load(&self.http, &self.paths, url, size).await
+        icons::load(self.http(), &self.paths, url, size).await
     }
 }
 
@@ -581,7 +803,7 @@ impl Core {
         if self.demo.is_some() {
             demo::repair_runtime(&self.paths, component, progress)
         } else {
-            crate::java::repair_runtime(&self.http, &self.paths, component, progress).await
+            crate::java::repair_runtime(crate::installer::executable_client(), &self.paths, component, progress).await
         }
     }
 
@@ -606,6 +828,87 @@ impl Core {
 
     pub fn clear_log(&self, id: &str, source: &str) -> Result<()> {
         logs::clear(&self.instance(id)?, source)
+    }
+
+    pub fn record_error(&self, source: impl Into<String>, message: impl Into<String>) {
+        self.error_log.record(source, message);
+    }
+
+    pub async fn collect_diagnostics(&self, instance: Option<&str>, extra_errors: &[String]) -> Result<DiagnosticsReport> {
+        let java = self.java_overview().await?;
+        let inst = instance
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|id| self.instance(id))
+            .transpose()?;
+        let demo = self.is_demo();
+        let recent = self.error_log.snapshot();
+        let extra = extra_errors.to_vec();
+        let mut literal_secrets = Vec::new();
+        if let Some(id) = self.config().msa_client_id
+            && !id.trim().is_empty()
+        {
+            literal_secrets.push(id);
+        }
+        tokio::task::spawn_blocking(move || diagnostics::collect(demo, &java, inst.as_ref(), &recent, &extra, &literal_secrets))
+            .await
+            .context("collecting diagnostics")
+    }
+
+    pub async fn collect_diagnostics_snapshot(
+        &self,
+        instance: Option<&str>,
+        extra_errors: &[String],
+    ) -> Result<(String, DiagnosticsReport)> {
+        let report = self.collect_diagnostics(instance, extra_errors).await?;
+        let snapshot_id = self.diagnostics_snapshots.lock().expect("diagnostics snapshots lock").insert(report.clone());
+        Ok((snapshot_id, report))
+    }
+
+    fn diagnostics_snapshot(&self, snapshot_id: &str) -> Result<DiagnosticsReport> {
+        self.diagnostics_snapshots
+            .lock()
+            .expect("diagnostics snapshots lock")
+            .get(snapshot_id)
+            .context("diagnostics snapshot expired; reopen Report a problem to collect a fresh report")
+    }
+
+    pub async fn save_diagnostics_bundle(
+        &self,
+        snapshot_id: &str,
+        path: &std::path::Path,
+        title: Option<&str>,
+        description: Option<&str>,
+    ) -> Result<u64> {
+        let report = self.diagnostics_snapshot(snapshot_id)?;
+        let title = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| diagnostics::suggested_title(&report));
+        let description = description.unwrap_or("").to_string();
+        let out = path.to_path_buf();
+        tokio::task::spawn_blocking(move || diagnostics::write_bundle_zip(&report, &title, &description, &out))
+            .await
+            .context("writing diagnostics bundle")?
+    }
+
+    pub fn build_diagnostics_issue_url(
+        &self,
+        snapshot_id: &str,
+        title: Option<&str>,
+        description: Option<&str>,
+    ) -> Result<(diagnostics::IssueUrl, String)> {
+        let report = self.diagnostics_snapshot(snapshot_id)?;
+        let title = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| diagnostics::suggested_title(&report));
+        let description = description.unwrap_or("");
+        let full_body = diagnostics::render_issue_markdown(&report, description);
+        let issue = diagnostics::build_issue_url(&title, description, &report);
+        Ok((issue, full_body))
     }
 
     pub fn saves(&self, id: &str) -> Result<(Vec<saves::World>, Vec<saves::Screenshot>)> {
@@ -674,7 +977,11 @@ impl Core {
         let mut instance = self.instance(id)?;
         let mut config = instance.config.clone();
         if let Some(minecraft) = &changes.minecraft {
+            version_component("Minecraft", minecraft)?;
             config.minecraft = self.manifest().await?.find(minecraft)?.id.clone();
+        }
+        if let Some(version) = changes.loader.as_ref().and_then(|c| c.version.as_deref()) {
+            version_component("loader", version)?;
         }
         let minecraft_changed = config.minecraft != instance.config.minecraft;
         let wanted = match &changes.loader {
@@ -712,5 +1019,210 @@ impl Core {
         instance.config = config;
         instance.save()?;
         Ok(instance.config)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn update_checks_are_opt_out() {
+        assert!(Config::default().check_updates);
+        let config: Config = toml::from_str("").expect("empty config");
+        assert!(config.check_updates);
+        let config: Config = toml::from_str("check_updates = false").expect("opted-out config");
+        assert!(!config.check_updates);
+    }
+
+    fn plant_pending_rollback(instance: &Instance, rel: &str) -> (PathBuf, PathBuf, Vec<u8>) {
+        let backup = instance.dir.join(".pack-update-test");
+        let journal = instance.dir.join(".pack-update-test.journal");
+        let target = instance.game_dir().join(rel);
+        let original = std::fs::read(&target).unwrap();
+        let backup_file = backup.join("files").join(rel);
+        std::fs::create_dir_all(backup_file.parent().unwrap()).unwrap();
+        std::fs::write(&backup_file, &original).unwrap();
+        std::fs::write(&target, b"partial replacement").unwrap();
+        let journal_json = serde_json::json!({
+            "committed": false,
+            "files": [[rel, true]],
+            "metadata": []
+        });
+        std::fs::write(&journal, serde_json::to_vec(&journal_json).unwrap()).unwrap();
+        (backup, journal, original)
+    }
+
+    fn stop_launched(mut launched: Launched) {
+        let pid = launched.child.id().to_string();
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid, "/T", "/F"])
+            .status();
+        let _ = launched.child.kill();
+        let _ = launched.child.wait();
+    }
+
+    #[tokio::test]
+    async fn modpack_update_recovers_a_pending_journal_before_retrying() {
+        let root = std::env::temp_dir().join(format!(
+            "ferro-update-pending-journal-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        demo::generate(&root, false).unwrap();
+        let core = Core::new(Some(root.clone())).unwrap();
+        let silent: ProgressFn = Arc::new(|_, _, _| {});
+        let update = core
+            .check_modpack_update("kitchen-sink", &silent)
+            .await
+            .unwrap()
+            .expect("kitchen sink is behind");
+        let added_path = update
+            .changes
+            .iter()
+            .find(|c| c.action == mrpack::ChangeAction::Add)
+            .expect("the demo update adds a file")
+            .path
+            .clone();
+        let instance = instance::find(&core.paths, "kitchen-sink").unwrap();
+        let rel = "config/user-added.toml";
+        let (backup, journal, original) = plant_pending_rollback(&instance, rel);
+        use std::os::windows::fs::OpenOptionsExt;
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(instance.game_dir().join(rel))
+            .unwrap();
+
+        let err = core
+            .apply_modpack_update("kitchen-sink", &update.new_version_id, &silent)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains(".pack-update-test"),
+            "the refused retry names the backup: {err:#}"
+        );
+        assert!(journal.exists());
+        assert!(backup.exists());
+
+        drop(locked);
+        let updated = core
+            .apply_modpack_update("kitchen-sink", &update.new_version_id, &silent)
+            .await
+            .unwrap();
+        assert_eq!(updated.config.modpack.as_ref().unwrap().version, update.new_version_number);
+        assert_eq!(
+            std::fs::read(instance.game_dir().join(rel)).unwrap(),
+            original,
+            "the pending rollback is recovered before the retry instead of after it"
+        );
+        assert!(!journal.exists());
+        assert!(!backup.exists());
+        assert!(instance.game_dir().join(&added_path).exists(), "the retry installed its new pack file");
+        let _restarted = Core::new(Some(root.clone())).unwrap();
+        assert!(
+            instance.game_dir().join(&added_path).exists(),
+            "restart recovery leaves the retried update's files intact"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn launch_recovers_a_pending_journal_before_starting() {
+        let root = std::env::temp_dir().join(format!(
+            "ferro-launch-pending-journal-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        demo::generate(&root, false).unwrap();
+        let core = Core::new(Some(root.clone())).unwrap();
+        let silent: ProgressFn = Arc::new(|_, _, _| {});
+        let instance = instance::find(&core.paths, "kitchen-sink").unwrap();
+        let rel = "config/user-added.toml";
+        let (backup, journal, original) = plant_pending_rollback(&instance, rel);
+        use std::os::windows::fs::OpenOptionsExt;
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(instance.game_dir().join(rel))
+            .unwrap();
+
+        let result = core
+            .launch("kitchen-sink", None, None, Verify::Size, &silent)
+            .await;
+        let err = match result {
+            Ok(launched) => {
+                stop_launched(launched);
+                panic!("launch must refuse a pending rollback that cannot be recovered");
+            }
+            Err(err) => err,
+        };
+        assert!(
+            format!("{err:#}").contains(".pack-update-test"),
+            "the refused launch names the backup: {err:#}"
+        );
+        assert!(journal.exists());
+        assert!(backup.exists());
+
+        drop(locked);
+        let launched = core
+            .launch("kitchen-sink", None, None, Verify::Size, &silent)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(instance.game_dir().join(rel)).unwrap(),
+            original,
+            "launching recovers the pending rollback first"
+        );
+        assert!(!journal.exists());
+        assert!(!backup.exists());
+        stop_launched(launched);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn modpack_update_waits_for_launch_preparation_and_sees_the_running_game() {
+        let root = std::env::temp_dir().join(format!(
+            "ferro-launch-update-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        demo::generate(&root, false).unwrap();
+        let core = Arc::new(Core::new(Some(root.clone())).unwrap());
+        let silent: ProgressFn = Arc::new(|_, _, _| {});
+        let update = core
+            .check_modpack_update("kitchen-sink", &silent)
+            .await
+            .unwrap()
+            .expect("kitchen sink is behind");
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_launch = entered.clone();
+        let launch_progress: ProgressFn = Arc::new(move |_, _, _| entered_launch.notify_one());
+        let launch_core = core.clone();
+        let launching = tokio::spawn(async move {
+            launch_core
+                .launch("kitchen-sink", None, None, Verify::Size, &launch_progress)
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        let err = core
+            .apply_modpack_update("kitchen-sink", &update.new_version_id, &silent)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("close `Kitchen Sink` before updating its modpack"),
+            "{err:#}"
+        );
+        let mut launched = tokio::time::timeout(std::time::Duration::from_secs(5), launching)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let pid = launched.child.id().to_string();
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid, "/T", "/F"])
+            .status();
+        let _ = launched.child.kill();
+        let _ = launched.child.wait();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1,5 +1,7 @@
 /target
 /ui/build
+/ui/.generated
 *.pdb
 /.dev-data
 /.verify
+/dist

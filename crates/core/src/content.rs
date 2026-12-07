@@ -61,6 +61,8 @@ impl ContentKind {
             (ContentKind::Mod, Loader::Fabric { .. }) => &["fabric"],
             // Quilt runs most Fabric mods.
             (ContentKind::Mod, Loader::Quilt { .. }) => &["quilt", "fabric"],
+            (ContentKind::Mod, Loader::NeoForge { .. }) => &["neoforge"],
+            (ContentKind::Mod, Loader::Forge { .. }) => &["forge"],
             (ContentKind::Mod, Loader::Vanilla) => &[],
             (ContentKind::Resourcepack, _) => &["minecraft"],
             (ContentKind::Shader, _) => &[],
@@ -334,10 +336,10 @@ pub async fn install(
         .iter()
         .map(|p| {
             let f = p.version.primary_file().ok_or_else(|| anyhow!("{} {} has no files", p.title, p.version.version_number))?;
-            Ok(Download { url: f.url.clone(), path: store_path(paths, &f.hashes.sha1), sha1: Some(f.hashes.sha1.clone()), size: Some(f.size) })
+            Ok(Download { url: f.url.clone(), path: store_path(paths, &f.hashes.sha1), sha1: Some(f.hashes.sha1.clone()), sha512: f.hashes.sha512.clone(), size: Some(f.size), max_size: None })
         })
         .collect::<Result<_>>()?;
-    download::ensure_all(http, "downloading", files, Verify::Size, 16, progress).await?;
+    download::ensure_all(http, "downloading", files, Verify::Hash, 16, progress).await?;
 
     let game = instance.game_dir();
     for p in planned {
@@ -421,27 +423,51 @@ pub fn set_enabled(instance: &Instance, kind: ContentKind, file_name: &str, enab
     Ok(manifest)
 }
 
+/// True when `candidate` is published after `current_id`. The project version list is newest first, so positions
+/// are the primary ordering; publication dates are the fallback when one side is no longer listed.
+pub(crate) fn version_is_newer(versions: &[Version], current_id: &str, candidate: &Version) -> bool {
+    let current_pos = versions.iter().position(|v| v.id == current_id);
+    let candidate_pos = versions.iter().position(|v| v.id == candidate.id);
+    if let (Some(current), Some(candidate)) = (current_pos, candidate_pos) { return candidate < current; }
+    let Some(current) = versions.iter().find(|v| v.id == current_id) else { return true };
+    !candidate.date_published.is_empty() && candidate.date_published > current.date_published
+}
+
 pub async fn check_updates(http: &reqwest::Client, instance: &Instance) -> Result<Vec<Update>> {
     let manifest = sync(http, instance).await?;
     let mr = Modrinth { http };
     let game_version = instance.config.minecraft.as_str();
-    let mut updates = Vec::new();
+    let mut candidates = Vec::new();
     for kind in ContentKind::ALL {
         let entries: Vec<&ContentEntry> = manifest.entries.iter().filter(|e| e.kind == kind && e.project_id.is_some()).collect();
         let hashes: Vec<String> = entries.iter().map(|e| e.sha1.clone()).collect();
         let latest = mr.latest_by_hash(&hashes, kind.loaders(&instance.config.loader), &[game_version]).await?;
         for e in entries {
             if let Some(v) = latest.get(&e.sha1).filter(|v| Some(&v.id) != e.version_id.as_ref()) {
-                updates.push(Update {
-                    file_name: e.file_name.clone(),
-                    title: e.title.clone(),
-                    kind,
-                    project_id: v.project_id.clone(),
-                    current: e.version_number.clone(),
-                    new_version_id: v.id.clone(),
-                    new_version_number: v.version_number.clone(),
-                });
+                candidates.push((e.clone(), v.clone()));
             }
+        }
+    }
+    let projects: HashSet<String> = candidates.iter().map(|(_, v)| v.project_id.clone()).collect();
+    let mut version_lists = HashMap::new();
+    for project in projects {
+        version_lists.insert(project.clone(), mr.project_versions(&project, &[], &[]).await?);
+    }
+    let mut updates = Vec::new();
+    for (e, v) in candidates {
+        let newer = e.version_id.as_deref().is_none_or(|current| {
+            version_lists.get(&v.project_id).is_some_and(|versions| version_is_newer(versions, current, &v))
+        });
+        if newer {
+            updates.push(Update {
+                file_name: e.file_name.clone(),
+                title: e.title.clone(),
+                kind: e.kind,
+                project_id: v.project_id.clone(),
+                current: e.version_number.clone(),
+                new_version_id: v.id.clone(),
+                new_version_number: v.version_number.clone(),
+            });
         }
     }
     Ok(updates)
@@ -457,6 +483,17 @@ pub async fn apply_updates(http: &reqwest::Client, paths: &Paths, instance: &Ins
     }
     progress("updating", total, total);
     sync(http, instance).await
+}
+
+/// Forgets the manifest entries for instance-relative paths (for example `mods/a.jar`), so the next sync
+/// treats those files as new and hashes/identifies them again.
+pub(crate) fn forget_paths(instance: &Instance, paths: &HashSet<PathBuf>) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut manifest = load(instance);
+    manifest.entries.retain(|e| !paths.contains(&Path::new(e.kind.dir()).join(&e.file_name)));
+    save(instance, &manifest)
 }
 
 pub fn list(instance: &Instance) -> ContentManifest {
@@ -493,6 +530,22 @@ mod tests {
             identified: true,
             ..blank(ContentKind::Mod)
         }
+    }
+
+    fn version(id: &str, date_published: &str) -> Version {
+        Version {
+            id: id.into(), project_id: "project".into(), name: id.into(), version_number: id.into(), version_type: "release".into(),
+            game_versions: vec![], loaders: vec![], files: vec![], dependencies: vec![], date_published: date_published.into(),
+        }
+    }
+
+    #[test]
+    fn update_candidates_must_be_newer_than_the_installed_version() {
+        let beta = version("beta", "2026-11-20T00:00:00Z");
+        let release = version("release", "2026-11-10T00:00:00Z");
+        let versions = vec![beta.clone(), release.clone()];
+        assert!(!version_is_newer(&versions, "beta", &release), "the latest release must not downgrade a newer beta");
+        assert!(version_is_newer(&versions, "release", &beta));
     }
 
     #[test]

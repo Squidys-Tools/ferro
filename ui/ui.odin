@@ -5,6 +5,7 @@ package ferro_ui
 import "core:hash"
 import "core:math"
 import "core:strings"
+import win "core:sys/windows"
 import "core:unicode/utf8"
 
 Rect :: struct {
@@ -21,6 +22,21 @@ Text_Field :: struct {
 	text: strings.Builder,
 }
 
+Key_Event :: struct {
+	vk:        u32,
+	ctrl:      bool,
+	shift:     bool,
+	consumed:  bool,
+}
+
+Focus_Item :: struct {
+	wid:        u64,
+	r:          Rect,
+	clip:       Rect,
+	layer:      int, // 0 page, 1 menu, 2 dialog
+	scroll_key: u64, // owning scroll_begin key, 0 outside a scroll area
+}
+
 UI :: struct {
 	mouse:          [2]f32,
 	mouse_down:     bool,
@@ -28,6 +44,13 @@ UI :: struct {
 	mouse_released: bool,
 	active:         u64,
 	focus:          u64,
+	focus_visible:  bool, // draw the ring: keyboard focus is visible until the mouse is used
+	focus_items:    [dynamic]Focus_Item, // being collected this frame
+	focus_order:    [dynamic]Focus_Item, // last frame's draw order, used by Tab and arrows
+	focus_rings:    [dynamic]Focus_Item,
+	keys:           [dynamic]Key_Event,
+	ctrl_down:      bool,
+	shift_down:     bool,
 	typed:          [dynamic]rune,
 	cursor:         Cursor,
 	scale:          f32,
@@ -35,10 +58,14 @@ UI :: struct {
 	wheel:          f32, // notches scrolled since the last frame (positive = up)
 	clip:           Rect,
 	scroll:         map[u64]f32,
+	scroll_stack:   [dynamic]u64, // scroll_begin keys, innermost last
 	modal:          bool, // a dialog is open: only widgets drawn inside it (`in_modal`) react
 	in_modal:       bool,
+	layer:          int, // layer being drawn right now (see Focus_Item.layer)
 	escape:         bool,
 	double:         bool, // the press being released is the second of a double-click
+	last_id:        u64, // the most recent `id` call, so `interact` can name its widget for programmatic control
+	last_label:     string,
 }
 
 NO_CLIP_RECT :: Rect{-1e9, -1e9, 2e9, 2e9}
@@ -46,7 +73,9 @@ NO_CLIP_RECT :: Rect{-1e9, -1e9, 2e9, 2e9}
 ui: UI
 
 id :: proc(label: string) -> u64 {
-	return hash.fnv64a(transmute([]u8)label)
+	ui.last_id = hash.fnv64a(transmute([]u8)label)
+	ui.last_label = label
+	return ui.last_id
 }
 
 concat :: proc(parts: []string) -> string {
@@ -61,23 +90,42 @@ inset :: proc(r: Rect, d: f32) -> Rect {
 	return {r.x + d, r.y + d, r.w - 2 * d, r.h - 2 * d}
 }
 
-// Interaction for a clickable region. A click is press and release over the same widget.
-interact :: proc(wid: u64, r: Rect) -> (clicked, hovered, pressed: bool) {
+// Interaction for a clickable region. A click is press and release over the same widget; Enter or Space activates
+// the keyboard-focused widget, and a `ferro ui click` request (control.odin) activates it by name.
+// Non-interactive hover regions pass `focusable = false` so they stay out of Tab order.
+interact :: proc(wid: u64, r: Rect, focusable := true) -> (clicked, hovered, pressed: bool) {
 	// Behind an open dialog nothing reacts, and nothing may touch the press state either: a button with the same
 	// label under the dialog would otherwise swallow the dialog button's click.
-	if (ui.modal && !ui.in_modal) || app.editor.picking {
+	enabled := !((ui.modal && !ui.in_modal) || app.editor.picking)
+	automated := control_record(wid, r, focusable, enabled)
+	if !enabled {
 		return
+	}
+	if focusable {
+		scroll_key := u64(0)
+		if len(ui.scroll_stack) > 0 {scroll_key = ui.scroll_stack[len(ui.scroll_stack) - 1]}
+		item := Focus_Item{wid, r, ui.clip, ui.layer, scroll_key}
+		append(&ui.focus_items, item)
+		if ui.focus == wid {
+			if ui.focus_visible {append(&ui.focus_rings, item)}
+			if take_activation() {clicked = true}
+		}
 	}
 	hovered = contains(r, ui.mouse) && contains(ui.clip, ui.mouse)
 	if hovered {
 		ui.cursor = .Hand
-		if ui.mouse_pressed {ui.active = wid}
+		if focusable && ui.mouse_pressed {
+			ui.active = wid
+			ui.focus = wid
+			ui.focus_visible = false
+		}
 	}
 	pressed = ui.active == wid && ui.mouse_down
 	if ui.active == wid && ui.mouse_released {
 		clicked = hovered
 		ui.active = 0
 	}
+	if automated {clicked = true}
 	if clicked {ui.clicked = true}
 	return
 }
@@ -92,6 +140,27 @@ ui_end_frame :: proc() {
 	ui.wheel = 0
 	ui.escape = false
 	clear(&ui.typed)
+	clear(&ui.keys)
+	// Replace only the layers that drew widgets this frame. While a menu or dialog is open the page underneath
+	// keeps its previous order, so Tab still works the moment the layer closes.
+	for layer in 0 ..< 3 {
+		drew := false
+		for item in ui.focus_items {
+			if item.layer == layer {drew = true; break}
+		}
+		if !drew {continue}
+		kept := 0
+		for item in ui.focus_order {
+			if item.layer != layer {
+				ui.focus_order[kept] = item
+				kept += 1
+			}
+		}
+		resize(&ui.focus_order, kept)
+		for item in ui.focus_items {
+			if item.layer == layer {append(&ui.focus_order, item)}
+		}
+	}
 }
 
 set_clip :: proc(g: ^Gfx, r: Rect) {
@@ -108,6 +177,7 @@ clear_clip :: proc(g: ^Gfx) {
 // Finish it with `scroll_end`, passing the height the content took.
 scroll_begin :: proc(g: ^Gfx, key: string, r: Rect) -> f32 {
 	k := id(key)
+	append(&ui.scroll_stack, k)
 	if contains(r, ui.mouse) && ui.wheel != 0 && (!ui.modal || ui.in_modal) {
 		ui.scroll[k] += ui.wheel * 60 * ui.scale
 		ui.wheel = 0
@@ -124,6 +194,7 @@ scroll_end :: proc(g: ^Gfx, t: ^Theme, key: string, r: Rect, content_h: f32) {
 		ui.scroll[k] = offset
 		ui.clicked = true
 	}
+	pop(&ui.scroll_stack)
 	clear_clip(g)
 	if content_h > r.h {
 		thumb := max(r.h * r.h / content_h, 24 * ui.scale)
@@ -221,8 +292,11 @@ Button_Style :: enum {
 	Ghost,
 }
 
-button :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, label: string, r: Rect, kind := Button_Style.Secondary, key := "", icon: Maybe(Icon) = nil) -> bool {
-	clicked, hovered, pressed := interact(id(concat({"button:", label, key})), r)
+button :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, label: string, r: Rect, kind := Button_Style.Secondary, key := "", icon: Maybe(Icon) = nil, draw := true, automation := "") -> bool {
+	name := concat({"button:", label, key})
+	if automation != "" {name = automation}
+	clicked, hovered, pressed := interact(id(name), r)
+	if !draw {return clicked}
 	slot: Slot
 	switch kind {
 	case .Primary:
@@ -245,9 +319,10 @@ button :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, label: string, r: Rect, kind :
 }
 
 // A square button showing only an icon (ghost until hovered unless `framed`).
-icon_button :: proc(icon: Icon, r: Rect, key: string, framed := true) -> bool {
-	g := &app.gfx
+icon_button :: proc(icon: Icon, r: Rect, key: string, framed := true, draw := true) -> bool {
 	clicked, hovered, pressed := interact(id(concat({"icon:", key})), r)
+	if !draw {return clicked}
+	g := &app.gfx
 	slot: Slot = .Button_Hover if hovered || pressed else .Button
 	if !framed {slot = .Button_Ghost_Hover}
 	if framed || hovered || pressed {draw_slot(g, slot, r)}
@@ -268,12 +343,26 @@ link :: proc(label: string, x, y: f32, icon: Maybe(Icon) = nil) -> bool {
 	return clicked
 }
 
+// A small labelled checkbox; returns the new state.
+checkbox :: proc(key: string, on: bool, r: Rect, draw := true) -> bool {
+	g, s := &app.gfx, ui.scale
+	side := min(22 * s, r.h)
+	box := Rect{r.x + r.w - side, r.y + (r.h - side) / 2, side, side}
+	clicked, hovered, _ := interact(id(concat({"checkbox:", key})), box)
+	result := !on if clicked else on
+	if !draw {return result}
+	draw_slot(g, .Input_Focus if result || hovered else .Input, box)
+	if result {glyph(g, .Check, box.x + box.w / 2, box.y + box.h / 2, app.theme.colors.accent, small = true)}
+	return result
+}
+
 // On/off switch drawn with the slider slots; returns the new state.
-toggle :: proc(key: string, on: bool, r: Rect) -> bool {
+toggle :: proc(key: string, on: bool, r: Rect, draw := true) -> bool {
 	g, s := &app.gfx, ui.scale
 	track := Rect{r.x + r.w - 40 * s, r.y + (r.h - 22 * s) / 2, 40 * s, 22 * s}
 	clicked, hovered, _ := interact(id(concat({"toggle:", key})), track)
 	result := !on if clicked else on
+	if !draw {return result}
 	st := style(.Slider_Fill if result else .Slider)
 	fill(g, track, st.fill, 11 * s)
 	knob := (16 if hovered else 14) * s
@@ -329,6 +418,7 @@ field_box :: proc(g: ^Gfx, t: ^Theme, r: Rect, focused := false) {
 // Row of mutually exclusive options; returns the selected index (or `selected` when nothing was clicked).
 segmented :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, options: []string, selected: int, r: Rect, key := "") -> int {
 	draw_slot(g, .Segmented, r)
+	move_row_focus("segment:", options)
 	w := r.w / f32(len(options))
 	result := selected
 	for opt, i in options {
@@ -342,8 +432,9 @@ segmented :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, options: []string, selected
 		} else if hovered {
 			draw_slot(g, .Segmented_Item_Hover, inset(cell, 3 * ui.scale))
 		}
-		tw := text_width(&fonts.body, opt)
-		draw_text(g, &fonts.body, opt, cell.x + (w - tw) / 2, cell.y + (r.h - fonts.body.height) / 2, color)
+		label := fit_text(&fonts.body, opt, w - 8 * ui.scale)
+		tw := text_width(&fonts.body, label)
+		draw_text(g, &fonts.body, label, cell.x + (w - tw) / 2, cell.y + (r.h - fonts.body.height) / 2, color)
 	}
 	return result
 }
@@ -351,6 +442,7 @@ segmented :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, options: []string, selected
 // Text tabs; the active one gets the `tab:selected` underline. Returns the selected index.
 tabs :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, options: []string, selected: int, x, y: f32) -> int {
 	s := ui.scale
+	move_row_focus("tab:", options)
 	result := selected
 	cx := x
 	for opt, i in options {
@@ -370,8 +462,20 @@ tabs :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, options: []string, selected: int
 // Horizontal slider snapping to `step`; drag anywhere on it. Returns the new value.
 slider :: proc(g: ^Gfx, t: ^Theme, key: string, value, lo, hi, step: int, r: Rect) -> int {
 	s := ui.scale
-	_, hovered, pressed := interact(id(concat({"slider:", key})), r)
+	wid := id(concat({"slider:", key}))
+	_, hovered, pressed := interact(wid, r)
 	v := clamp(value, lo, hi)
+	if ui.focus == wid {
+		delta := 0
+		if take_key(win.VK_LEFT) {delta -= step}
+		if take_key(win.VK_DOWN) {delta -= step}
+		if take_key(win.VK_RIGHT) {delta += step}
+		if take_key(win.VK_UP) {delta += step}
+		if delta != 0 {
+			v = clamp(v + delta, lo, hi)
+			ui.clicked = true
+		}
+	}
 	if pressed && hi > lo {
 		frac := clamp((ui.mouse.x - r.x) / r.w, 0, 1)
 		v = clamp(lo + int(math.round(frac * f32(hi - lo) / f32(step))) * step, lo, hi)

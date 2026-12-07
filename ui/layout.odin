@@ -129,7 +129,10 @@ frame :: proc(sync_interval: u32 = 1) {
 	ui.clicked = false
 	ui.modal = app.dialog.kind != .None || app.menu != .None
 	ui.in_modal = false
+	ui.layer = 0
 	clear(&app.chrome_hot)
+	clear(&ui.focus_items)
+	keyboard_begin_frame()
 
 	draw_slot(g, .Window, {0, 0, W, H})
 	if app.page == .Home {
@@ -169,24 +172,31 @@ frame :: proc(sync_interval: u32 = 1) {
 
 	if app.menu != .None {
 		ui.in_modal = true
+		ui.layer = 1
 		draw_menu(W, H)
+		ui.layer = 0
 		ui.in_modal = false
 	}
 	dialog_t := dialog_transition()
 	if app.dialog.kind != .None {
 		ui.in_modal = true
+		ui.layer = 2
 		g.alpha, g.offset_y = dialog_t, (1 - dialog_t) * 14 * s
 		draw_dialog(W, H)
 		g.alpha, g.offset_y = 1, 0
+		ui.layer = 0
 		ui.in_modal = false
 	}
 	editor_pick_end_frame()
+	draw_focus_rings()
 
 	icons_flush()
 	thumbs_flush()
 	skin_art_flush()
 	gfx_frame(g, c.canvas, sync_interval)
+	perf_presented()
 	ui_end_frame()
+	control_end_frame()
 	if ui.clicked {app.dirty = true}
 }
 
@@ -325,6 +335,19 @@ dropdown_panel :: proc(anchor: Rect, H, width, content_h: f32) -> Rect {
 	y = clamp(y, margin, max(margin, H - margin - h))
 	return {anchor.x, y, width, h}
 }
+account_tile_height :: proc(scale, strong_h, body_h: f32) -> f32 {
+	return max(56 * scale, strong_h + body_h + 22 * scale)
+}
+
+account_menu_height :: proc(scale, strong_h, body_h: f32) -> f32 {
+	h := 12 * scale
+	h += 56 * scale + 8 * scale
+	h += 92 * scale
+	h += strong_h + 8 * scale
+	h += account_tile_height(scale, strong_h, body_h) + 10 * scale
+	h += body_h + 8 * scale
+	return h
+}
 
 draw_menu :: proc(W, H: f32) {
 	g, t, fonts, s := &app.gfx, &app.theme, &app.fonts, ui.scale
@@ -335,7 +358,8 @@ draw_menu :: proc(W, H: f32) {
 	case .None:
 		return
 	case .Account:
-		panel = {min(anchor.x + anchor.w, W - 8 * s) - 320 * s, anchor.y + anchor.h + 10 * s, 320 * s, 292 * s}
+		menu_h := account_menu_height(s, fonts.strong.height, fonts.body.height)
+		panel = {min(anchor.x + anchor.w, W - 8 * s) - 320 * s, anchor.y + anchor.h + 10 * s, 320 * s, menu_h}
 	case .Target:
 		rows := max(len(app.instances), 1)
 		panel = dropdown_panel(anchor, H, max(anchor.w, 300 * s), f32(rows) * 44 * s + 12 * s)
@@ -404,16 +428,20 @@ draw_menu :: proc(W, H: f32) {
 			return clicked
 		}
 		tw := (inner.w - 8 * s) / 2
+		tile_h := account_tile_height(s, fonts.strong.height, fonts.body.height)
 		hide := app.on_launch == .Hide
-		if tile("Hide while playing", "On" if hide else "Off", hide, {inner.x, y, tw, 56 * s}) {
+		if tile("Hide while playing", "On" if hide else "Off", hide, {inner.x, y, tw, tile_h}) {
 			set_on_launch(.Keep_Open if hide else .Hide)
 		}
 		animated := app.animation_ms > 0
-		if tile("Animations", "On" if animated else "Off", animated, {inner.x + tw + 8 * s, y, tw, 56 * s}) {
+		if tile("Animations", "On" if animated else "Off", animated, {inner.x + tw + 8 * s, y, tw, tile_h}) {
 			set_animation(0 if animated else 160)
 		}
-		y += 66 * s
-		if link("Open launcher folder", inner.x + 4 * s, y + 4 * s, Icon.Folder) {open_path(app.root_dir)}
+		y += tile_h + 10 * s
+		if link("Open launcher folder", inner.x + 4 * s, y + 4 * s, Icon.Folder) {
+			open_path(app.root_dir)
+			app.menu = .None
+		}
 	case .Target:
 		offset := scroll_begin(g, "target-menu", inner)
 		y := inner.y + offset - 6 * s
@@ -443,6 +471,11 @@ set_on_launch :: proc(mode: On_Launch) {
 set_animation :: proc(ms: int) {
 	app.animation_ms = ms
 	send(struct {op: string, animation_ms: int} {"set_config", ms})
+}
+
+set_check_updates :: proc(on: bool) {
+	app.check_updates = on
+	send(struct {op: string, check_updates: bool} {"set_config", on})
 }
 
 open_path :: proc(path: string) {
@@ -480,16 +513,28 @@ toasts :: proc(W, H, pad: f32) {
 			replace(&app.error, "")
 			replace(&app.error_log, "")
 		}
-		// A game that crashed: straight to its log.
-		if app.error_log != "" && link("View log", r.x + r.w - 100 * s, r.y + r.h - fonts.body.height - 10 * s, Icon.Logs) {
-			for inst, i in app.instances {
-				if inst.id == app.error_log {
-					open_instance(i)
-					app.tab = .Logs
-				}
+		// A game that crashed: straight to its log or report a problem.
+		if app.error_log != "" {
+			ay := r.y + r.h - fonts.body.height - 10 * s
+			view_w := text_width(&fonts.body, "View log") + 24 * s
+			report_w := text_width(&fonts.body, "Report problem") + 24 * s
+			if link("Report problem", r.x + r.w - 16 * s - view_w - 16 * s - report_w, ay, Icon.Warning) {
+				target := strings.clone(app.error_log, context.temp_allocator)
+				err_msg := strings.clone(app.error, context.temp_allocator)
+				replace(&app.error, "")
+				replace(&app.error_log, "")
+				open_report_problem(target, err_msg)
 			}
-			replace(&app.error, "")
-			replace(&app.error_log, "")
+			if app.error_log != "" && link("View log", r.x + r.w - 16 * s - view_w, ay, Icon.Logs) {
+				for inst, i in app.instances {
+					if inst.id == app.error_log {
+						open_instance(i)
+						app.tab = .Logs
+					}
+				}
+				replace(&app.error, "")
+				replace(&app.error_log, "")
+			}
 		}
 	}
 	if app.launch.request != 0 {
@@ -508,6 +553,20 @@ toasts :: proc(W, H, pad: f32) {
 		if app.op.total > 0 {detail = fmt.tprintf("%s  %d / %d", app.op_stage, app.op.done, app.op.total)}
 		muted(fit_text(&fonts.body, detail if detail != "" else "Working...", r.w - 32 * s), r.x + 16 * s, r.y + 14 * s + fonts.strong.height)
 		progress_bar(g, {r.x + 16 * s, r.y + r.h - 8 * s, r.w - 32 * s, 3 * s}, app.op.done, app.op.total)
+	}
+	if app.update_version != "" {
+		r := toast(x, &y, w, 2)
+		glyph(g, .Info, r.x + 22 * s, r.y + 14 * s + fonts.body.height / 2, c.accent)
+		draw_text(g, &fonts.body, fit_text(&fonts.body, concat({"ferro ", app.update_version, " is available"}), r.w - 120 * s), r.x + 42 * s, r.y + 14 * s, c.text)
+		if link("View release", r.x + 42 * s, r.y + 16 * s + fonts.body.height, Icon.External) {
+			open_path(app.update_url)
+			replace(&app.update_version, "")
+			replace(&app.update_url, "")
+		}
+		if icon_button(.Close, {r.x + r.w - 32 * s, r.y + 8 * s, 24 * s, 24 * s}, "dismiss-update", framed = false) {
+			replace(&app.update_version, "")
+			replace(&app.update_url, "")
+		}
 	}
 	if app.status != "" && time.duration_seconds(time.tick_since(app.status_at)) < STATUS_SECONDS {
 		r := toast(x, &y, w, 1)
@@ -533,7 +592,9 @@ draw_dialog :: proc(W, H: f32) {
 	case .Server: w, h = min(W - 80 * s, 560 * s), 390 * s
 	case .Duplicate: w, h = min(W - 80 * s, 560 * s), 252 * s
 	case .Restore_Backup: w, h = min(W - 80 * s, 620 * s), 260 * s
+	case .Export: w, h = min(W - 80 * s, 560 * s), 320 * s
 	case .New_Instance: w, h = min(W - 80 * s, 860 * s), min(H - 80 * s, 540 * s)
+	case .Report_Problem: w, h = min(W - 80 * s, 820 * s), min(H - 80 * s, 660 * s)
 	}
 	panel := Rect{(W - w) / 2, (H - h) / 2, w, h}
 	if ui.escape || (ui.mouse_pressed && !contains(panel, ui.mouse)) {
@@ -547,6 +608,8 @@ draw_dialog :: proc(W, H: f32) {
 	case .None:
 	case .New_Instance:
 		dialog_new_instance(panel)
+	case .Report_Problem:
+		dialog_report_problem(inner)
 	case .Rename_Skin:
 		dialog_rename_skin(inner)
 	case .Delete_Skin:
@@ -631,6 +694,30 @@ draw_dialog :: proc(W, H: f32) {
 		if button(g, fonts, t, "Cancel", {inner.x + inner.w - 244 * s, by, 100 * s, 42 * s}, .Ghost) {
 			close_dialog()
 		}
+	case .Export:
+		page_title(concat({"Export ", app.dialog.title}), inner)
+		muted("Choose what goes into the .mrpack. Content hosted on Modrinth is always referenced when possible.", inner.x, inner.y + fonts.title.height + 20 * s)
+		y := inner.y + fonts.title.height + 58 * s
+		draw_text(g, &fonts.body, "Configs and pack files", inner.x, y + 9 * s, c.text)
+		muted("config, defaultconfigs, kubejs and scripts", inner.x, y + 13 * s + fonts.body.height)
+		app.export_configs = toggle("export-configs", app.export_configs, {inner.x + inner.w - 52 * s, y, 48 * s, 42 * s})
+		y += 58 * s
+		draw_text(g, &fonts.body, "Local content files", inner.x, y + 9 * s, c.text)
+		muted("mods, resource packs and shaders not hosted on Modrinth", inner.x, y + 13 * s + fonts.body.height)
+		app.export_local = toggle("export-local", app.export_local, {inner.x + inner.w - 52 * s, y, 48 * s, 42 * s})
+		by := inner.y + inner.h - 42 * s
+		if button(g, fonts, t, "Export...", {inner.x + inner.w - 132 * s, by, 132 * s, 42 * s}, .Primary) && app.op.request == 0 {
+			if path, picked := file_dialog(save = true, default_name = concat({app.dialog.instance, ".mrpack"})); picked {
+				op_start(send(struct {
+					op, instance, path: string,
+					options:           struct {include_configs, include_local_files: bool},
+				} {"export_modpack", app.dialog.instance, path, {include_configs = app.export_configs, include_local_files = app.export_local}}), "Exporting modpack")
+				close_dialog()
+			}
+		}
+		if button(g, fonts, t, "Cancel", {inner.x + inner.w - 244 * s, by, 100 * s, 42 * s}, .Ghost) {
+			close_dialog()
+		}
 	case .Delete:
 		page_title(concat({"Delete ", app.dialog.title, "?"}), inner)
 		y := inner.y + fonts.title.height + 28 * s
@@ -655,7 +742,7 @@ draw_dialog :: proc(W, H: f32) {
 		row_h := 56 * s
 		for v in app.dialog.rows {
 			row := Rect{list.x, y, list.w - 12 * s, row_h}
-			_, hovered, _ := interact(id(concat({"version:", v.id})), row)
+			_, hovered, _ := interact(id(concat({"version:", v.id})), row, focusable = false)
 			if hovered {draw_slot(g, .Row_Hover, row)}
 			label := v.number if v.kind == "release" else concat({v.number, "  (", v.kind, ")"})
 			draw_text(g, &fonts.body, fit_text(&fonts.body, label, row.w - 160 * s), row.x + 10 * s, row.y + 8 * s, c.text)
@@ -762,8 +849,31 @@ loader_label :: proc(loader: string) -> string {
 	switch loader {
 	case "fabric": return "Fabric"
 	case "quilt": return "Quilt"
+	case "neoforge": return "NeoForge"
+	case "forge": return "Forge"
 	}
 	return "Vanilla"
+}
+
+loader_kind_index :: proc(kind: string) -> int {
+	switch kind {
+	case "fabric": return 1
+	case "quilt": return 2
+	case "neoforge": return 3
+	case "forge": return 4
+	}
+	return 0
+}
+
+// Fixed loader identity colours, shown as a narrow strip on instance covers.
+loader_color :: proc(loader: string) -> Color {
+	switch loader {
+	case "fabric": return {0.78, 0.58, 0.25, 0.9}
+	case "quilt": return {0.52, 0.34, 0.80, 0.9}
+	case "neoforge": return {0.90, 0.38, 0.10, 0.9}
+	case "forge": return {0.55, 0.24, 0.15, 0.9}
+	}
+	return {0, 0, 0, 0}
 }
 
 format_playtime :: proc(seconds: i64) -> string {
@@ -811,14 +921,23 @@ instance_cover :: proc(inst: Instance, r: Rect, slot: Slot) {
 		bw := st.border_width * s
 		gradient(g, inset(r, bw), tint, clear, max(st.radius * s - bw, 0))
 	}
+	if col := loader_color(inst.loader); col.a > 0 {
+		bw := st.border_width * s
+		strip := Rect{r.x + bw, r.y + bw, 4 * s, r.h - 2 * bw}
+		gradient(g, strip, col, col, max(st.radius * s - bw, 0))
+	}
 	if inst.icon_url != "" {
 		draw_icon(g, inst.icon_url, r.x + 14 * s, r.y + 14 * s)
 	}
 }
 
 // Launches an instance (or reports why it can't).
+modpack_update_running :: proc() -> bool {
+	return app.op.request != 0 && app.op_project == "modpack-update"
+}
+
 launch_instance :: proc(inst: Instance, server := "") {
-	if app.launch.request != 0 {
+	if app.launch.request != 0 || modpack_update_running() {
 		return
 	}
 	replace(&app.error, "")
@@ -832,6 +951,7 @@ launch_instance :: proc(inst: Instance, server := "") {
 }
 
 launch_label :: proc(inst: Instance) -> string {
+	if modpack_update_running() {return "Updating..."}
 	if app.launch.request != 0 && app.launch.instance == inst.id {return "Preparing..."}
 	if app.launch.running && app.launch.instance == inst.id {return "Running"}
 	return "Launch"

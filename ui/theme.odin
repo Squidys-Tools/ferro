@@ -86,6 +86,7 @@ Slot :: enum {
 	Button_Ghost_Hover,
 	Input,
 	Input_Focus,
+	Focus,
 	Segmented,
 	Segmented_Item_Hover,
 	Segmented_Item_Selected,
@@ -131,6 +132,7 @@ SLOT_NAMES := [Slot]string {
 	.Button_Ghost_Hover      = "button.ghost:hover",
 	.Input                   = "input",
 	.Input_Focus             = "input:focus",
+	.Focus                   = "focus",
 	.Segmented               = "segmented",
 	.Segmented_Item_Hover    = "segmented.item:hover",
 	.Segmented_Item_Selected = "segmented.item:selected",
@@ -281,6 +283,9 @@ derive_colors :: proc(canvas, accent: Color) -> Theme_Colors {
 enforce_contrast :: proc(c: ^Theme_Colors) {
 	c.text = readable(c.text, c.canvas, 7)
 	c.text_muted = readable(c.text_muted, c.canvas, 3.5)
+	// Accent is a control fill and a selection colour, so it has to stand out from the window too.
+	c.accent = readable(c.accent, c.canvas, 2)
+	c.accent_hover = readable(c.accent_hover, c.canvas, 2)
 	c.accent_text = readable(c.accent_text, c.accent, 4.5)
 }
 
@@ -320,6 +325,7 @@ default_slots :: proc(c: Theme_Colors, radius: f32) -> (s: [Slot]Style) {
 	s[.Button_Ghost_Hover] = box(c.surface_hover, none, 0, radius, c.text)
 	s[.Input] = box(c.surface, c.border, 1, radius, c.text)
 	s[.Input_Focus] = box(c.surface, c.accent, 1.5, radius, c.text)
+	s[.Focus] = box(none, c.accent, 2, radius + 3, c.text)
 	s[.Segmented] = box(c.surface, c.border, 1, radius, c.text)
 	s[.Segmented_Item_Hover] = box(c.surface_hover, none, 0, max(radius - 2, 0), c.text)
 	s[.Segmented_Item_Selected] = box(c.accent, none, 0, max(radius - 2, 0), c.accent_text)

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="canvas" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1a2130"/>
+      <stop offset="1" stop-color="#10151f"/>
+    </linearGradient>
+  </defs>
+  <rect x="14" y="14" width="228" height="228" rx="52" fill="url(#canvas)"/>
+  <rect x="16" y="16" width="224" height="224" rx="50" fill="none" stroke="#303a4f" stroke-width="2"/>
+  <polygon points="58,95 128,136 128,206 58,165" fill="#3f66d6"/>
+  <polygon points="198,95 128,136 128,206 198,165" fill="#5580ff"/>
+  <polygon points="128,54 198,95 128,136 58,95" fill="#86a4ff"/>
+  <polyline points="91,94 128,115 165,94" fill="none" stroke="#ffffff" stroke-opacity="0.28" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
