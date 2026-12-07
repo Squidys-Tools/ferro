@@ -3,6 +3,7 @@ pub mod auth;
 pub mod content;
 pub mod core;
 pub mod demo;
+pub mod diagnostics;
 pub mod download;
 pub mod duplicate;
 mod fs;

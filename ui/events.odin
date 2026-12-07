@@ -103,6 +103,7 @@ Dialog_Kind :: enum {
 	Rename_Skin, // rename the skin whose id is `project_id`
 	Delete_Skin, // confirm deleting the skin whose id is `project_id`
 	Export, // export options for `instance`
+	Report_Problem, // redacted diagnostics preview, zip export, and GitCafe issue link
 }
 
 Dialog :: struct {
@@ -140,6 +141,8 @@ open_dialog :: proc(kind: Dialog_Kind, title: string, instance := "", project_id
 close_dialog :: proc() {
 	app.dialog.kind = .None
 	app.dialog.request = 0
+	app.diag.request = 0
+	app.diag.loading = false
 }
 
 format_bytes :: proc(n: u64) -> string {
@@ -472,6 +475,12 @@ handle_event :: proc(e: json.Object) {
 		on_logs(e)
 	case "log_chunk":
 		on_log_chunk(e, request)
+	case "diagnostics":
+		on_diagnostics(e, request)
+	case "diagnostics_saved":
+		on_diagnostics_saved(e, request)
+	case "diagnostics_issue_url":
+		on_diagnostics_issue_url(e, request)
 	case "saves":
 		on_saves(e, request)
 	case "servers":
@@ -645,6 +654,9 @@ handle_event :: proc(e: json.Object) {
 		if request == app.search_req {app.search_loading = false}
 		if request == app.dialog.request {app.dialog.loading = false}
 		if request == app.import_request {app.import_request = 0; app.import_loading = false}
+		if request == app.diag.request {app.diag.request = 0; app.diag.loading = false}
+		if request == app.diag.save_request {app.diag.save_request = 0; app.diag.saving = false}
+		if request == app.diag.url_request {app.diag.url_request = 0; app.diag.opening = false}
 		if request == app.form.request {app.form.saving = false}
 		if request == app.msa_request {
 			app.msa_request = 0

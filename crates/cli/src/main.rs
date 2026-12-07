@@ -176,6 +176,27 @@ enum Cmd {
         #[command(subcommand)]
         command: ModpackCmd,
     },
+    /// Collect redacted diagnostics (preview markdown/JSON, save a zip bundle, or build a GitCafe issue URL).
+    Diagnostics {
+        /// Instance id or name to include (config, loader, mods, logs, newest crash report).
+        #[arg(long)]
+        instance: Option<String>,
+        /// Write a redacted `.zip` bundle to this path.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Custom issue title (defaults to a suggested title from analysis/context).
+        #[arg(long)]
+        title: Option<String>,
+        /// Short description of what happened.
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Print structured JSON instead of markdown.
+        #[arg(long)]
+        json: bool,
+        /// Print the prefilled GitCafe new-issue URL (bounded for browser URL limits).
+        #[arg(long)]
+        url: bool,
+    },
     /// Drive a running ferro-ui window by widget name (list widgets, click, type, press keys, read state).
     Ui {
         /// The ferro-ui process; optional when only one window is running.
@@ -653,6 +674,31 @@ created `{}` at {}", i.id, i.dir.display());
                 }
             }
         },
+        Cmd::Diagnostics { instance, out, title, description, json, url } => {
+            let report = core.collect_diagnostics(instance.as_deref(), &[]).await?;
+            let effective_title = title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| ferro_core::diagnostics::suggested_title(&report));
+            if let Some(path) = out {
+                let bytes = ferro_core::diagnostics::write_bundle_zip(&report, &effective_title, &description, &path)?;
+                eprintln!("wrote {} ({})", path.display(), human(bytes));
+            }
+            if json {
+                println!("{}", ferro_core::diagnostics::summary_json(&report)?);
+            } else if url {
+                let issue = ferro_core::diagnostics::build_issue_url(&effective_title, &description, &report);
+                println!("{}", issue.url);
+                if issue.truncated {
+                    eprintln!("note: report exceeded URL length limit; short summary used (save with --out and attach the zip)");
+                }
+            } else {
+                let body = ferro_core::diagnostics::render_issue_markdown(&report, &description);
+                println!("# {effective_title}\n\n{body}");
+            }
+        }
     }
     Ok(())
 }

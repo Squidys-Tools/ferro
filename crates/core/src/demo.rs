@@ -1658,7 +1658,11 @@ fn crash_report(instance: &Instance, kind: &str) -> Vec<String> {
         _ => (
             "Rendering overlay",
             "java.lang.NullPointerException: Cannot invoke \"net.minecraft.client.renderer.texture.TextureAtlasSprite.contents()\" because \"sprite\" is null",
-            vec!["\tat com.example.oreglow.render.GlowRenderer.render(GlowRenderer.java:88)", "\tat net.minecraft.client.renderer.LevelRenderer.renderLevel(LevelRenderer.java:1312)"],
+            vec![
+                "\tat com.example.oreglow.render.GlowRenderer.render(GlowRenderer.java:88)",
+                "\tat net.minecraft.client.renderer.LevelRenderer.renderLevel(LevelRenderer.java:1312)",
+                "\tat com.mojang.authlib.yggdrasil.YggdrasilMinecraftSessionService.fillProfileProperties(YggdrasilMinecraftSessionService.java:214)",
+            ],
         ),
     };
     let mut out = vec![

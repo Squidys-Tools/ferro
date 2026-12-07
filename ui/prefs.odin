@@ -111,6 +111,15 @@ page_settings :: proc(r: Rect) {
 		if ms != app.animation_ms {set_animation(ms)}
 		next(&ry, row_h)
 		ry += 18 * s
+		section_label("TROUBLESHOOTING", body.x + 2 * s, ry)
+		ry += fonts.strong.height + 10 * s
+		ctl = setting_row({body.x, ry, w, row_h}, "Report a problem", "Preview redacted logs and system info, save a zip bundle, or open a GitCafe issue.", 180 * s, Icon.Warning)
+		if button(g, fonts, t, "Report a problem", ctl, .Secondary) {
+			inst, ok := selected_instance()
+			open_report_problem(inst.id if ok else "")
+		}
+		next(&ry, row_h)
+		ry += 18 * s
 		section_label("ABOUT", body.x + 2 * s, ry)
 		ry += fonts.strong.height + 10 * s
 		version := app.version if app.version != "" else "unknown"
