@@ -6,6 +6,7 @@ pub mod manifest;
 pub mod paths;
 pub mod processes;
 pub mod registry;
+mod restart_manager;
 pub mod shortcuts;
 pub mod ui;
 pub mod util;

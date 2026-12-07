@@ -193,6 +193,44 @@ impl SecureDir {
         }
     }
 
+    /// Returns true only for an existing non-directory, non-reparse file. Callers that need the
+    /// object at `relative` to be usable as a plain file can skip directories and links without
+    /// following them.
+    pub fn plain_file_exists(&self, relative: &str) -> Result<bool> {
+        let parts = archive_parts(relative)?;
+        let (parents, leaf) = parts.split_at(parts.len() - 1);
+        let parent = match self.open_parent_chain(parents, false) {
+            Ok(parent) => parent,
+            Err(error) if is_not_found(&error) => return Ok(false),
+            Err(error) => {
+                return Err(anyhow::Error::from(error))
+                    .with_context(|| format!("couldn't open the parent folders for {relative}"));
+            }
+        };
+        let file = match nt_create_file(
+            parent.handle,
+            leaf[0],
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT,
+        ) {
+            Ok(file) => file,
+            Err(error) if is_not_found(&error) => return Ok(false),
+            Err(error) => {
+                return Err(anyhow::Error::from(error))
+                    .with_context(|| format!("couldn't inspect {relative}"));
+            }
+        };
+        let attributes = attribute_tag(&file)
+            .map_err(anyhow::Error::from)
+            .with_context(|| format!("couldn't inspect {relative}"))?;
+        Ok(
+            attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+                == 0,
+        )
+    }
+
     /// Opens a file with the access a replacement needs. This preflight catches ordinary handles
     /// that were opened without delete sharing. It is not a running-image check: Windows generally
     /// permits renaming a running executable or loaded DLL aside, so those files can pass here even
@@ -224,6 +262,67 @@ impl SecureDir {
             }
         };
         refuse_reparse_file(&file, relative)
+    }
+
+    /// Lists installer backup files inside the install root without following reparse points.
+    /// A running executable or loaded DLL can still be using one of these files after setup moved
+    /// it aside, so Restart Manager needs their current paths as well as the live manifest paths.
+    pub fn installer_backup_files(&self) -> Result<Vec<String>> {
+        let root = nt_create_file(
+            self.root.as_raw_handle(),
+            "",
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE
+                | FILE_OPEN_FOR_BACKUP_INTENT
+                | FILE_OPEN_REPARSE_POINT
+                | FILE_SYNCHRONOUS_IO_NONALERT,
+        )
+        .map_err(anyhow::Error::from)
+        .context("couldn't open the install folder to look for backup files")?;
+
+        let mut backups = Vec::new();
+        let mut stack = vec![(root, String::new())];
+        while let Some((directory, prefix)) = stack.pop() {
+            let entries = list_directory(&directory)
+                .map_err(anyhow::Error::from)
+                .context("couldn't list the install folder while looking for backup files")?;
+            for entry in entries {
+                let is_directory = entry.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+                let is_reparse = entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+                let relative = if prefix.is_empty() {
+                    entry.name.clone()
+                } else {
+                    format!("{prefix}/{}", entry.name)
+                };
+                if !is_directory && !is_reparse && is_backup_file_name(&entry.name) {
+                    backups.push(relative);
+                } else if is_directory && !is_reparse {
+                    let child = match open_directory_relative(
+                        directory.as_raw_handle(),
+                        &entry.name,
+                        false,
+                    ) {
+                        Ok(child) => child,
+                        Err(error) if is_not_found(&error) => continue,
+                        Err(error) => {
+                            return Err(anyhow::Error::from(error)).with_context(|| {
+                                format!("couldn't open install subfolder {} while looking for backup files", entry.name)
+                            });
+                        }
+                    };
+                    verify_directory(&child, Path::new(&entry.name))
+                        .map_err(anyhow::Error::from)
+                        .with_context(|| {
+                            format!("couldn't verify install subfolder {}", entry.name)
+                        })?;
+                    stack.push((child, relative));
+                }
+            }
+        }
+        backups.sort();
+        Ok(backups)
     }
 
     /// Removes crash leftovers matching the installer's own `.ferro-write-<pid>-<n>.tmp` and

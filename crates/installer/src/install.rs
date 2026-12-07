@@ -15,8 +15,9 @@ use crate::manifest::{
 use crate::paths::{
     data_root, is_plausible_ferro_data_root, same_process_path, validate_install_dir,
 };
-use crate::processes::running_processes_under;
+use crate::processes::{ProcessEntry, scan_processes};
 use crate::registry;
+use crate::restart_manager::{RESTART_MANAGER_MAX_PATH, processes_using_files};
 use crate::shortcuts;
 use crate::util::{string_from_wide, wide, wide_path};
 use crate::winfs::{SecureDir, is_backup_file_name, is_write_temp_file_name};
@@ -178,20 +179,99 @@ fn backup_path(target: &str, id: &str, index: usize) -> String {
     }
 }
 
-/// Refuses process images running from the install tree. Windows can report a renamed running
-/// image by either its original target path or its moved-aside `.ferro-backup-*` path; both are
-/// inside the install tree, so this prefix check catches either form. A process can still start
-/// after this preflight, and a DLL can be loaded by a host executable outside the install tree;
-/// Windows permits those images to be renamed aside, so setup accepts that replace-while-running
-/// race and treats their undeletable backups as deferred cleanup rather than failing the committed
-/// upgrade. Setup never terminates another process.
-fn refuse_running_from_target(target: &Path) -> Result<()> {
-    let current = std::process::id();
-    let running = running_processes_under(target)?
-        .into_iter()
-        .filter(|(pid, _)| *pid != current)
-        .map(|(pid, image)| format!("{} (pid {pid})", image.display()))
-        .collect::<Vec<_>>();
+fn utf16_units_text(text: &str) -> usize {
+    wide(text).len() - 1
+}
+
+fn utf16_units_path(path: &Path) -> usize {
+    wide_path(path).len() - 1
+}
+
+fn decimal_digits(mut value: usize) -> usize {
+    let mut digits = 1;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+const TRANSACTION_ID_UNITS: usize = 10 + 1 + 16;
+
+fn backup_leaf_units(index_digits: usize) -> usize {
+    ".ferro-backup-".len() + TRANSACTION_ID_UNITS + 1 + index_digits + ".tmp".len()
+}
+
+fn restart_manager_backup_path_units(target: &Path, relative: &str, index_digits: usize) -> usize {
+    let relative_units = utf16_units_text(relative);
+    let leaf = relative.rsplit('/').next().unwrap_or(relative);
+    let parent_units = relative_units - utf16_units_text(leaf);
+    utf16_units_path(target) + 1 + parent_units + backup_leaf_units(index_digits)
+}
+
+fn longest_restart_manager_backup_path_units(target: &Path, files: &[String]) -> usize {
+    let index_digits = decimal_digits(files.len().saturating_sub(1));
+    files
+        .iter()
+        .map(|file| restart_manager_backup_path_units(target, file, index_digits))
+        .max()
+        .unwrap_or(0)
+}
+
+fn has_existing_install_file(target: &Path, files: &[String]) -> bool {
+    target.join(MANIFEST_NAME).is_file()
+        || files
+            .iter()
+            .any(|file| install_relative_path(target, file).is_file())
+}
+
+/// Restart Manager cannot inspect paths past the legacy Win32 limit, even in verbatim form. A
+/// fresh long install appears to succeed because there are no files to register yet, then every
+/// later upgrade and uninstall fails permanently. Reject that target before creating the install
+/// folder or writing a single payload file. Existing installs are not rejected here: they are
+/// inspected through 8.3 aliases when possible, and otherwise fail with remediation before any
+/// file transaction starts.
+fn ensure_fresh_install_restart_manager_compatible(target: &Path, files: &[String]) -> Result<()> {
+    if has_existing_install_file(target, files) {
+        return Ok(());
+    }
+    let required = longest_restart_manager_backup_path_units(target, files);
+    if required <= RESTART_MANAGER_MAX_PATH {
+        return Ok(());
+    }
+    bail!(
+        "install location {} is too long for Windows Restart Manager: upgrade backup paths there can be {} characters long, but Restart Manager accepts at most {} characters (MAX_PATH - 1). Choose a shorter install folder.",
+        target.display(),
+        required,
+        RESTART_MANAGER_MAX_PATH
+    )
+}
+
+fn new_transaction_id() -> String {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let id = format!("{:010}-{timestamp:016x}", std::process::id());
+    debug_assert_eq!(id.len(), TRANSACTION_ID_UNITS);
+    id
+}
+
+/// Refuses processes that Restart Manager reports as using files setup is about to replace or
+/// remove. The registered file set contains the live transaction/manifest paths and every
+/// `.ferro-backup-*.tmp` currently inside the install root, so an executable whose image was moved
+/// aside is still resolved to the real process ID. This deliberately does not infer owners from
+/// executable basenames or sharing-mode probes: either Restart Manager names the process or setup
+/// fails closed with its error. A process can still start after this preflight; Windows permits
+/// late-running images to be renamed aside, so setup treats their undeletable backups as deferred
+/// cleanup rather than failing the committed upgrade. Setup never terminates another process.
+fn refuse_running_from_target(
+    secure: &SecureDir,
+    file_candidates: &BTreeSet<String>,
+) -> Result<()> {
+    let entries = scan_processes()?;
+    let excluded = process_exclusions(&entries, secure.path(), std::process::id());
+    let running = running_install_processes(secure, file_candidates, &entries, &excluded)?;
     if running.is_empty() {
         return Ok(());
     }
@@ -199,6 +279,84 @@ fn refuse_running_from_target(target: &Path) -> Result<()> {
         "Ferro is currently running from this installation: {}. Close it, then run setup again.",
         running.join("; ")
     )
+}
+
+/// The temporary uninstaller copy is a child of the real uninstall.exe it replaces. That parent
+/// can still be inside the install tree for a few moments after spawning the copy, so exclude it
+/// by PID. Do not exclude arbitrary parents: if Ferro ever starts setup itself, a ferro-ui.exe
+/// parent must still block the upgrade.
+fn process_exclusions(entries: &[ProcessEntry], target: &Path, current_pid: u32) -> BTreeSet<u32> {
+    let mut excluded = BTreeSet::from([current_pid]);
+    let Some(current) = entries.iter().find(|entry| entry.pid == current_pid) else {
+        return excluded;
+    };
+    let parent_pid = current.parent_pid;
+    let parent_is_uninstaller = entries
+        .iter()
+        .find(|entry| entry.pid == parent_pid)
+        .and_then(|entry| entry.image.as_deref())
+        .is_some_and(|image| same_process_path(image, &target.join(UNINSTALLER_NAME)));
+    if parent_is_uninstaller {
+        excluded.insert(parent_pid);
+    }
+    excluded
+}
+
+fn running_install_processes(
+    secure: &SecureDir,
+    file_candidates: &BTreeSet<String>,
+    entries: &[ProcessEntry],
+    excluded: &BTreeSet<u32>,
+) -> Result<Vec<String>> {
+    let resources = restart_manager_resources(secure, file_candidates)?;
+    let users = processes_using_files(&resources)?;
+    let mut running = Vec::new();
+    for process in users {
+        if excluded.contains(&process.pid) {
+            continue;
+        }
+        let label = entries
+            .iter()
+            .find(|entry| entry.pid == process.pid)
+            .and_then(|entry| entry.image.as_ref())
+            .map(|image| image.display().to_string())
+            .unwrap_or_else(|| {
+                if process.app_name.is_empty() {
+                    "an inaccessible process".to_string()
+                } else {
+                    process.app_name.clone()
+                }
+            });
+        running.push(format!("{label} (pid {})", process.pid));
+    }
+    running.sort();
+    running.dedup();
+    Ok(running)
+}
+
+fn restart_manager_resources(
+    secure: &SecureDir,
+    file_candidates: &BTreeSet<String>,
+) -> Result<Vec<PathBuf>> {
+    let mut relative = BTreeSet::new();
+    for file in file_candidates {
+        if secure.plain_file_exists(file)? {
+            relative.insert(file.clone());
+        }
+    }
+    relative.extend(secure.installer_backup_files()?);
+    Ok(relative
+        .into_iter()
+        .map(|file| install_relative_path(secure.path(), &file))
+        .collect())
+}
+
+fn install_relative_path(root: &Path, relative: &str) -> PathBuf {
+    let mut path = root.to_path_buf();
+    for part in relative.split('/') {
+        path.push(part);
+    }
+    path
 }
 
 fn ensure_files_replaceable(secure: &SecureDir, targets: &BTreeSet<String>) -> Result<()> {
@@ -587,6 +745,13 @@ fn install_files_transaction(
     if payload.is_empty() {
         bail!("this setup executable contains no payload; build it with scripts/release.ps1");
     }
+    let mut files: Vec<String> = payload.iter().map(|entry| entry.path.clone()).collect();
+    files.push(UNINSTALLER_NAME.to_string());
+    files.sort();
+    files.dedup();
+    ensure_fresh_install_restart_manager_compatible(target, &files)?;
+    let transaction_id = new_transaction_id();
+
     let secure = SecureDir::create_or_open(target)?;
     let target = secure.path().to_path_buf();
 
@@ -602,10 +767,6 @@ fn install_files_transaction(
 
     let old = read_manifest_secure(&secure)?;
     let upgraded_from = old.as_ref().map(|manifest| manifest.version.clone());
-    let mut files: Vec<String> = payload.iter().map(|entry| entry.path.clone()).collect();
-    files.push(UNINSTALLER_NAME.to_string());
-    files.sort();
-    files.dedup();
 
     let mut inputs: BTreeMap<String, &[u8]> = payload
         .iter()
@@ -639,8 +800,8 @@ fn install_files_transaction(
         transaction_targets.remove(UNINSTALLER_NAME);
     }
 
-    refuse_running_from_target(&target)?;
     ensure_files_replaceable(&secure, &transaction_targets)?;
+    refuse_running_from_target(&secure, &transaction_targets)?;
 
     let total = inputs.len() + 2;
     let mut done = 0usize;
@@ -659,21 +820,13 @@ fn install_files_transaction(
         }
     }
 
-    if let Err(error) = refuse_running_from_target(&target)
-        .and_then(|()| ensure_files_replaceable(&secure, &transaction_targets))
+    if let Err(error) = ensure_files_replaceable(&secure, &transaction_targets)
+        .and_then(|()| refuse_running_from_target(&secure, &transaction_targets))
     {
         cleanup_staged_paths(&secure, &staged, &transaction_targets);
         return Err(error);
     }
 
-    let transaction_id = format!(
-        "{}-{:x}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    );
     let mut entries = Vec::new();
     for (index, target_file) in transaction_targets.iter().enumerate() {
         let had_target = match secure.file_exists(target_file) {
@@ -871,12 +1024,27 @@ fn files_for_uninstall(secure: &SecureDir, target: &Path) -> Result<Vec<String>>
     }
 }
 
+fn uninstall_file_candidates(secure: &SecureDir, target: &Path) -> BTreeSet<String> {
+    let mut candidates = BTreeSet::from([
+        "ferro.exe".to_string(),
+        "ferro-ui.exe".to_string(),
+        UNINSTALLER_NAME.to_string(),
+    ]);
+    // files_for_uninstall also covers the registered-install fallback, where a missing or broken
+    // manifest means the embedded payload list is the authoritative set of installed files.
+    if let Ok(files) = files_for_uninstall(secure, target) {
+        candidates.extend(files);
+    }
+    candidates
+}
+
 pub fn uninstall_now(target: &Path, delete_data: bool, progress: &mut Progress<'_>) -> Result<()> {
     let target = validate_install_dir(target)?;
     let _lock = InstallLock::acquire(&target)?;
     let secure = SecureDir::open_for_removal(&target)?;
     let target = secure.path().to_path_buf();
-    refuse_running_from_target(&target)?;
+    let file_candidates = uninstall_file_candidates(&secure, &target);
+    refuse_running_from_target(&secure, &file_candidates)?;
     recover_interrupted_upgrade(&secure)?;
     let cleanup = secure
         .cleanup_installer_temps()
@@ -926,7 +1094,8 @@ pub fn uninstall_now(target: &Path, delete_data: bool, progress: &mut Progress<'
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::temp_test_dir;
+    use crate::install_lock::with_lock_base_override_for_tests;
+    use crate::util::{create_junction, temp_test_dir};
 
     fn entry(path: &str, data: &str) -> PayloadEntry {
         PayloadEntry {
@@ -940,25 +1109,6 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"tiny uninstaller").unwrap();
         path
-    }
-
-    fn create_junction(link: &Path, target: &Path) {
-        let output = std::process::Command::new("cmd.exe")
-            .args([
-                "/C",
-                "mklink",
-                "/J",
-                &link.to_string_lossy(),
-                &target.to_string_lossy(),
-            ])
-            .output()
-            .expect("run mklink");
-        assert!(
-            output.status.success(),
-            "mklink failed: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
     }
 
     fn short_path_name(path: &Path) -> Option<PathBuf> {
@@ -986,6 +1136,339 @@ mod tests {
         if path.exists() {
             std::fs::remove_dir_all(path).unwrap();
         }
+    }
+
+    struct ChildGuard(std::process::Child);
+
+    impl ChildGuard {
+        fn id(&self) -> u32 {
+            self.0.id()
+        }
+
+        fn stop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn spawn_test_image(image: &Path) -> ChildGuard {
+        let child = std::process::Command::new(image)
+            .args(["127.0.0.1", "-n", "30"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        ChildGuard(child)
+    }
+
+    fn copy_ping_as(path: &Path) {
+        let ping = PathBuf::from(std::env::var_os("windir").unwrap())
+            .join("System32")
+            .join("ping.exe");
+        std::fs::copy(&ping, path).unwrap();
+    }
+
+    fn test_lock_base(root: &Path) -> PathBuf {
+        root.join("locks root").join("Ferro Setup").join("locks")
+    }
+
+    fn verbatim_path(path: &Path) -> PathBuf {
+        let mut text = String::new();
+        for unit in [92u8, 92, 63, 92] {
+            text.push(char::from(unit));
+        }
+        text.push_str(&path.as_os_str().to_string_lossy());
+        PathBuf::from(text)
+    }
+
+    fn long_test_target(root: &Path) -> PathBuf {
+        verbatim_path(&root.join("a".repeat(190)).join("Ferro"))
+    }
+
+    fn cleanup_long_test_target(root: &Path, target: &Path) {
+        let _ = std::fs::remove_dir_all(target);
+        if let Some(parent) = target.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn restart_manager_length_boundary_uses_fixed_width_transaction_overhead() {
+        let files = vec!["ferro-ui.exe".to_string(), UNINSTALLER_NAME.to_string()];
+        let index_digits = decimal_digits(files.len().saturating_sub(1));
+        let transaction_id = new_transaction_id();
+        assert_eq!(transaction_id.len(), TRANSACTION_ID_UNITS);
+        assert!(
+            transaction_id[..10]
+                .bytes()
+                .all(|unit| unit.is_ascii_digit()),
+            "the process id portion must be fixed-width decimal: {transaction_id}"
+        );
+        assert_eq!(transaction_id.as_bytes()[10], b'-');
+        assert!(
+            transaction_id[11..]
+                .bytes()
+                .all(|unit| unit.is_ascii_hexdigit()),
+            "the timestamp portion must be fixed-width hexadecimal: {transaction_id}"
+        );
+        let widest_leaf = backup_path("ferro-ui.exe", &transaction_id, files.len() - 1);
+        assert_eq!(
+            utf16_units_text(&widest_leaf),
+            backup_leaf_units(index_digits),
+            "the budget must match the real widest backup leaf"
+        );
+
+        let target_units = RESTART_MANAGER_MAX_PATH - 1 - backup_leaf_units(index_digits);
+        let accepted = PathBuf::from(format!(r"C:\{}", "a".repeat(target_units - 3)));
+        assert_eq!(utf16_units_path(&accepted), target_units);
+        assert_eq!(
+            longest_restart_manager_backup_path_units(&accepted, &files),
+            RESTART_MANAGER_MAX_PATH
+        );
+        assert!(ensure_fresh_install_restart_manager_compatible(&accepted, &files).is_ok());
+
+        let rejected = PathBuf::from(format!(r"C:\{}", "a".repeat(target_units - 2)));
+        assert_eq!(
+            longest_restart_manager_backup_path_units(&rejected, &files),
+            RESTART_MANAGER_MAX_PATH + 1
+        );
+        let error = ensure_fresh_install_restart_manager_compatible(&rejected, &files).unwrap_err();
+        assert!(format!("{error:#}").contains("260"), "{error:#}");
+    }
+
+    #[test]
+    fn too_long_fresh_install_target_is_rejected_before_anything_is_written() {
+        let root = temp_test_dir("fresh-long-target");
+        let target = long_test_target(&root);
+        let lock_base = test_lock_base(&root);
+        let source = test_uninstaller();
+        let mut progress = |_: &str, _: usize, _: usize| {};
+        let payload = vec![entry("ferro-ui.exe", "ui")];
+
+        let result = with_lock_base_override_for_tests(&lock_base, || {
+            install_files(&payload, &target, &source, "0.1.0", &mut progress)
+        });
+        let error = match result {
+            Ok(_) => panic!("a too-long fresh install target must be rejected"),
+            Err(error) => error,
+        };
+        let message = format!("{error:#}");
+        assert!(message.contains("259"), "{message}");
+        assert!(message.contains("MAX_PATH - 1"), "{message}");
+        assert!(message.contains("shorter install folder"), "{message}");
+        assert!(
+            !target.exists(),
+            "the rejected fresh install must not create its target"
+        );
+        assert!(
+            target.parent().is_some_and(|parent| !parent.exists()),
+            "the rejected fresh install must not create target parents"
+        );
+        assert!(
+            !lock_base.exists(),
+            "the temporary test lock tree should be empty after the lock is released"
+        );
+
+        cleanup_long_test_target(&root, &target);
+        std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn short_junction_to_a_too_long_real_target_is_rejected_before_creation() {
+        let root = temp_test_dir("junction-long-target");
+        let real_parent_plain = root.join("a".repeat(190));
+        let real_parent_verbatim = verbatim_path(&real_parent_plain);
+        std::fs::create_dir_all(&real_parent_verbatim).unwrap();
+        let link = root.join("link");
+        create_junction(&link, &real_parent_plain);
+        let link_target = link.join("Ferro");
+        let real_target_verbatim = real_parent_verbatim.join("Ferro");
+        let files = vec!["ferro-ui.exe".to_string(), UNINSTALLER_NAME.to_string()];
+        assert!(
+            longest_restart_manager_backup_path_units(&real_target_verbatim, &files)
+                > RESTART_MANAGER_MAX_PATH,
+            "the junction target must really exceed Restart Manager's limit"
+        );
+        let lock_base = test_lock_base(&root);
+        let source = test_uninstaller();
+        let mut progress = |_: &str, _: usize, _: usize| {};
+        let payload = vec![entry("ferro-ui.exe", "ui")];
+
+        let result = with_lock_base_override_for_tests(&lock_base, || {
+            install_files(&payload, &link_target, &source, "0.1.0", &mut progress)
+        });
+        let error = match result {
+            Ok(_) => panic!("a short junction must not hide a too-long real install target"),
+            Err(error) => error,
+        };
+        let message = format!("{error:#}");
+        assert!(message.contains("259"), "{message}");
+        assert!(message.contains("MAX_PATH - 1"), "{message}");
+        assert!(
+            !link_target.exists(),
+            "the rejected install must not create the target through the junction"
+        );
+
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(&real_parent_verbatim).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn existing_long_install_uses_short_names_or_fails_closed_with_remediation() {
+        let root = temp_test_dir("existing-long-install");
+        let target = long_test_target(&root);
+        let lock_base = test_lock_base(&root);
+        std::fs::create_dir_all(&target).unwrap();
+        let installed_files = vec!["ferro-ui.exe".to_string(), UNINSTALLER_NAME.to_string()];
+        std::fs::write(target.join("ferro-ui.exe"), b"ui-v1").unwrap();
+        std::fs::write(target.join(UNINSTALLER_NAME), b"uninstaller").unwrap();
+        let manifest = manifest_text("0.1.0", &installed_files).unwrap();
+        std::fs::write(target.join(MANIFEST_NAME), manifest).unwrap();
+        let probe = target.join("ferro-ui.exe");
+        assert!(
+            crate::restart_manager::path_units(&probe) > RESTART_MANAGER_MAX_PATH,
+            "test install must exceed Restart Manager's limit"
+        );
+        let usable_short = short_path_name(&probe)
+            .filter(|short| crate::restart_manager::path_units(short) <= RESTART_MANAGER_MAX_PATH);
+
+        let source = test_uninstaller();
+        let mut progress = |_: &str, _: usize, _: usize| {};
+        let payload = vec![entry("ferro-ui.exe", "ui-v2")];
+        let result = with_lock_base_override_for_tests(&lock_base, || {
+            install_files(&payload, &target, &source, "0.2.0", &mut progress)
+        });
+
+        match usable_short {
+            Some(short) => {
+                assert_ne!(short, probe);
+                assert!(
+                    result.is_ok(),
+                    "an existing long install with 8.3 aliases should upgrade: {:?}",
+                    result.err()
+                );
+                assert_eq!(
+                    std::fs::read(target.join("ferro-ui.exe")).unwrap(),
+                    b"ui-v2"
+                );
+            }
+            None => {
+                let error = match result {
+                    Ok(_) => panic!(
+                        "an existing long install without 8.3 aliases must not skip detection"
+                    ),
+                    Err(error) => error,
+                };
+                let message = format!("{error:#}");
+                assert!(message.contains("259"), "{message}");
+                assert!(message.contains("short 8.3"), "{message}");
+                assert!(message.contains("Move the installation"), "{message}");
+                assert!(message.contains("uninstall"), "{message}");
+                assert_eq!(
+                    std::fs::read(target.join("ferro-ui.exe")).unwrap(),
+                    b"ui-v1"
+                );
+            }
+        }
+
+        cleanup_long_test_target(&root, &target);
+        std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+
+    struct DenyWriteGuard {
+        path: PathBuf,
+        user: String,
+    }
+
+    impl Drop for DenyWriteGuard {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("icacls")
+                .arg(&self.path)
+                .arg("/remove:d")
+                .arg(&self.user)
+                .status();
+        }
+    }
+
+    fn deny_write_on_folder(path: &Path) -> Option<DenyWriteGuard> {
+        let output = std::process::Command::new("whoami").output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let user = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if user.is_empty() {
+            return None;
+        }
+        let status = std::process::Command::new("icacls")
+            .arg(path)
+            .arg("/deny")
+            .arg(format!("{user}:(WD,AD)"))
+            .status()
+            .ok()?;
+        if !status.success() {
+            return None;
+        }
+        Some(DenyWriteGuard {
+            path: path.to_path_buf(),
+            user,
+        })
+    }
+
+    #[test]
+    fn upgrade_works_when_the_install_parent_is_read_only() {
+        let root = temp_test_dir("read-only-parent-upgrade");
+        let parent = root.join("Apps");
+        let target = parent.join("Ferro");
+        let lock_base = test_lock_base(&root);
+        let source = test_uninstaller();
+        let mut progress = |_: &str, _: usize, _: usize| {};
+        let v1 = vec![entry("ferro-ui.exe", "ui-v1")];
+        with_lock_base_override_for_tests(&lock_base, || {
+            install_files(&v1, &target, &source, "0.1.0", &mut progress)
+        })
+        .unwrap();
+
+        let Some(_guard) = deny_write_on_folder(&parent) else {
+            eprintln!("skipping read-only-parent upgrade check: couldn't apply a test-only ACL");
+            remove_tree_if_present(&root);
+            std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+            return;
+        };
+        if std::fs::File::create(parent.join("acl-probe")).is_ok() {
+            let _ = std::fs::remove_file(parent.join("acl-probe"));
+            eprintln!("skipping read-only-parent upgrade check: the deny ACL did not block writes");
+            remove_tree_if_present(&root);
+            std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+            return;
+        }
+
+        let v2 = vec![entry("ferro-ui.exe", "ui-v2")];
+        let result = with_lock_base_override_for_tests(&lock_base, || {
+            install_files(&v2, &target, &source, "0.2.0", &mut progress)
+        });
+        assert!(
+            result.is_ok(),
+            "locking must not need write access to the install parent: {:?}",
+            result.err()
+        );
+        assert_eq!(
+            std::fs::read(target.join("ferro-ui.exe")).unwrap(),
+            b"ui-v2"
+        );
+
+        remove_tree_if_present(&root);
+        std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -1769,6 +2252,57 @@ mod tests {
     }
 
     #[test]
+    fn install_lock_rejects_a_concurrent_setup_through_a_junction() {
+        let root = temp_test_dir("junction-install-lock");
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = root.join("link");
+        create_junction(&link, &real);
+        let link_target = link.join("missing");
+        let real_target = real.join("missing");
+        let lock_base = test_lock_base(&root);
+        let source = test_uninstaller();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let holder_lock_base = lock_base.clone();
+        let holder = std::thread::spawn(move || {
+            with_lock_base_override_for_tests(&holder_lock_base, || {
+                let canonical = validate_install_dir(&link_target).unwrap();
+                let lock = InstallLock::acquire(&canonical);
+                ready_tx.send(lock.is_ok()).unwrap();
+                let Ok(_lock) = lock else {
+                    return;
+                };
+                let _ = stop_rx.recv();
+            });
+        });
+        assert!(
+            ready_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            "the first setup thread should acquire the install lock"
+        );
+
+        let payload = vec![entry("ferro-ui.exe", "ui")];
+        let mut progress = |_: &str, _: usize, _: usize| {};
+        let result = with_lock_base_override_for_tests(&lock_base, || {
+            install_files(&payload, &real_target, &source, "0.1.0", &mut progress)
+        });
+        stop_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let error = result.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("another Ferro setup operation is already running"),
+            "{error:#}"
+        );
+        assert!(!real_target.join("ferro-ui.exe").exists());
+
+        std::fs::remove_dir(&link).unwrap();
+        remove_tree_if_present(&root);
+        std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn rollback_uses_the_actual_backup_rename_result() {
         let target = temp_test_dir("rename-result-rollback");
         std::fs::create_dir_all(&target).unwrap();
@@ -1809,35 +2343,114 @@ mod tests {
     }
 
     #[test]
+    fn uninstall_relaunch_excludes_only_an_uninstaller_parent() {
+        let target = Path::new("C:/Apps/Ferro");
+        let copied = ProcessEntry {
+            pid: 200,
+            parent_pid: 100,
+            image: Some(PathBuf::from("C:/Temp/ferro-uninstall-copy.exe")),
+        };
+        let parent_uninstaller = ProcessEntry {
+            pid: 100,
+            parent_pid: 50,
+            image: Some(target.join(UNINSTALLER_NAME)),
+        };
+        let excluded = process_exclusions(&[copied.clone(), parent_uninstaller], target, 200);
+        assert!(excluded.contains(&200));
+        assert!(excluded.contains(&100));
+
+        let parent_ferro = ProcessEntry {
+            pid: 100,
+            parent_pid: 50,
+            image: Some(target.join("ferro-ui.exe")),
+        };
+        let excluded = process_exclusions(&[copied, parent_ferro], target, 200);
+        assert!(excluded.contains(&200));
+        assert!(
+            !excluded.contains(&100),
+            "a ferro-ui.exe parent must keep blocking setup"
+        );
+    }
+
+    #[test]
+    fn excluded_uninstaller_parent_holding_uninstall_exe_does_not_block() {
+        let target = temp_test_dir("excluded-uninstaller-owner");
+        std::fs::create_dir_all(&target).unwrap();
+        let helper = target.join(UNINSTALLER_NAME);
+        copy_ping_as(&helper);
+        let mut child = spawn_test_image(&helper);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        let secure = SecureDir::create_or_open(&target).unwrap();
+        let candidates = BTreeSet::from([UNINSTALLER_NAME.to_string()]);
+        let copied = ProcessEntry {
+            pid: 200,
+            parent_pid: child.id(),
+            image: Some(PathBuf::from("C:/Temp/ferro-uninstall-copy.exe")),
+        };
+        let parent = ProcessEntry {
+            pid: child.id(),
+            parent_pid: 50,
+            image: Some(secure.path().join(UNINSTALLER_NAME)),
+        };
+        let entries = vec![copied, parent];
+        let excluded = process_exclusions(&entries, secure.path(), 200);
+        assert!(excluded.contains(&child.id()));
+
+        let running = running_install_processes(&secure, &candidates, &entries, &excluded).unwrap();
+        assert!(
+            running.is_empty(),
+            "the verified uninstaller parent should be excluded: {running:?}"
+        );
+        let unexcluded =
+            running_install_processes(&secure, &candidates, &entries, &BTreeSet::new()).unwrap();
+        assert!(
+            unexcluded
+                .iter()
+                .any(|process| process.contains(&child.id().to_string())),
+            "the same helper must really be detected without the exclusion: {unexcluded:?}"
+        );
+
+        child.stop();
+        drop(secure);
+        std::fs::remove_dir_all(target).unwrap();
+    }
+
+    #[test]
     fn running_process_is_detected_after_its_image_is_renamed() {
         let target = temp_test_dir("running-renamed-image");
         std::fs::create_dir_all(&target).unwrap();
-        let ping = PathBuf::from(std::env::var_os("windir").unwrap())
-            .join("System32")
-            .join("ping.exe");
         let helper = target.join("ferro-ui.exe");
-        std::fs::copy(&ping, &helper).unwrap();
-        let mut child = std::process::Command::new(&helper)
-            .args(["127.0.0.1", "-n", "4"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        copy_ping_as(&helper);
+        let mut child = spawn_test_image(&helper);
+        std::thread::sleep(std::time::Duration::from_millis(100));
 
-        let error = refuse_running_from_target(&target).unwrap_err();
+        let secure = SecureDir::create_or_open(&target).unwrap();
+        let candidates = BTreeSet::from(["ferro-ui.exe".to_string()]);
+        let error = refuse_running_from_target(&secure, &candidates).unwrap_err();
         assert!(
             format!("{error:#}").contains("currently running from this installation"),
             "{error:#}"
         );
+        assert!(
+            format!("{error:#}").contains(&child.id().to_string()),
+            "Restart Manager should identify the real pid: {error:#}"
+        );
+
         std::fs::rename(&helper, target.join(".ferro-backup-running-0.tmp")).unwrap();
-        let error = refuse_running_from_target(&target).unwrap_err();
+        let error = refuse_running_from_target(&secure, &candidates).unwrap_err();
         assert!(
             format!("{error:#}").contains("currently running from this installation"),
             "{error:#}"
         );
+        assert!(
+            format!("{error:#}").contains(&child.id().to_string()),
+            "the moved-aside image should identify the same real pid: {error:#}"
+        );
 
-        child.wait().unwrap();
+        child.stop();
+        refuse_running_from_target(&secure, &candidates).unwrap();
+        drop(secure);
         std::fs::remove_dir_all(target).unwrap();
     }
 }
