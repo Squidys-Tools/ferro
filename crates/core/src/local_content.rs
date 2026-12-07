@@ -19,15 +19,15 @@ pub struct LocalInstall {
 /// What the archive is, from its contents: loader metadata makes it a mod, a top-level `shaders/` folder a
 /// shader pack, and `pack.mcmeta` a resource pack. Mod markers win because shader and resource pack metadata can
 /// both appear inside a mod jar; `shaders/` beats `pack.mcmeta` because shader packs often carry one too.
-pub fn detect_kind(path: &Path) -> Result<ContentKind> {
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?)?;
+pub(crate) fn detect_kind_reader<R: std::io::Read + std::io::Seek>(reader: R, path: &Path) -> Result<ContentKind> {
+    let mut zip = zip::ZipArchive::new(reader)?;
     let mut is_mod = false;
     let mut is_resourcepack = false;
     let mut is_shader = false;
     for i in 0..zip.len() {
         let entry = zip.by_index(i)?;
         let name = entry.name()?.replace('\\', "/").to_ascii_lowercase();
-        if matches!(name.as_str(), "fabric.mod.json" | "quilt.mod.json" | "meta-inf/mods.toml" | "meta-inf/neoforge.mods.toml") {
+        if matches!(name.as_str(), "fabric.mod.json" | "quilt.mod.json" | "mcmod.info" | "meta-inf/mods.toml" | "meta-inf/neoforge.mods.toml") {
             is_mod = true;
         } else if name == "pack.mcmeta" {
             is_resourcepack = true;
@@ -44,6 +44,11 @@ pub fn detect_kind(path: &Path) -> Result<ContentKind> {
     } else {
         bail!("{} is not a mod, resource pack or shader pack (no loader metadata, pack.mcmeta or shaders folder)", path.display())
     }
+}
+
+pub fn detect_kind(path: &Path) -> Result<ContentKind> {
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    detect_kind_reader(file, path)
 }
 
 /// Copies `source` into the instance and records it as an explicitly installed local file. Installing the same
@@ -125,9 +130,10 @@ mod tests {
     fn detects_content_kinds_from_archive_entries() {
         let dir = std::env::temp_dir().join(format!("ferro-local-detect-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
-        let cases: [(&str, &[&str], Option<ContentKind>); 6] = [
+        let cases: [(&str, &[&str], Option<ContentKind>); 7] = [
             ("mod.jar", &["fabric.mod.json"], Some(ContentKind::Mod)),
             ("forge.jar", &["META-INF/mods.toml"], Some(ContentKind::Mod)),
+            ("legacy-forge.jar", &["mcmod.info"], Some(ContentKind::Mod)),
             ("pack.zip", &["pack.mcmeta"], Some(ContentKind::Resourcepack)),
             ("shader.zip", &["shaders/program.fsh"], Some(ContentKind::Shader)),
             ("shader-meta.zip", &["pack.mcmeta", "shaders/program.fsh"], Some(ContentKind::Shader)),

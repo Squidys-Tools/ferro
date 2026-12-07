@@ -433,7 +433,7 @@ fn version_order(v: &str) -> (Vec<u64>, bool, Vec<u64>) {
 
 
 /// The NeoForge version series for a Minecraft version: 1.21.1 -> 21.1, 26.3 -> 26.3.0.
-fn neoforge_series(minecraft: &str) -> Option<String> {
+pub(crate) fn neoforge_series(minecraft: &str) -> Option<String> {
     let parts: Vec<&str> = minecraft.split('.').collect();
     if parts.len() < 2 || !parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit())) {
         return None;

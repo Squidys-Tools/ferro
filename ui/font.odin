@@ -188,6 +188,32 @@ fit_text :: proc(font: ^Font, text: string, max_width: f32) -> string {
 	return text
 }
 
+// `text`, cut from the left with "..." so its tail fits in `max_width`.
+fit_text_left :: proc(font: ^Font, text: string, max_width: f32) -> string {
+	total := text_width(font, text)
+	if total <= max_width {
+		return text
+	}
+	dots := text_width(font, "...")
+	starts := make([dynamic]int, context.temp_allocator)
+	widths := make([dynamic]f32, context.temp_allocator)
+	for r, i in text {
+		append(&starts, i)
+		append(&widths, font.chars[glyph_index(font, r)].xadvance)
+	}
+	cumulative := make([dynamic]f32, context.temp_allocator)
+	append(&cumulative, f32(0))
+	for w in widths {
+		append(&cumulative, cumulative[len(cumulative) - 1] + w)
+	}
+	for i in 0 ..< len(widths) {
+		if total - cumulative[i] + dots <= max_width {
+			return concat({"...", text[starts[i]:]})
+		}
+	}
+	return "..."
+}
+
 // Word-wraps `text` into at most `max_lines` lines of `width`; the last line is cut with "...".
 wrap_text :: proc(font: ^Font, text: string, width: f32, max_lines: int) -> []string {
 	lines := make([dynamic]string, context.temp_allocator)

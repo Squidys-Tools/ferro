@@ -39,6 +39,11 @@ pub struct LoaderChoice {
 
 pub const MIN_MEMORY_MB: u32 = 512;
 
+/// Highest allocation the settings UI accepts: physical memory minus room for the OS and launcher.
+pub(crate) fn memory_ceiling(total_memory_mb: u32) -> u32 {
+    total_memory_mb.saturating_sub(1024).max(MIN_MEMORY_MB)
+}
+
 /// Applies the parts of `changes` that need no network lookups (Minecraft and loader versions are resolved by
 /// the caller and already applied to `config`).
 pub fn apply_local(mut config: InstanceConfig, changes: &InstanceChanges, total_memory_mb: u32) -> Result<InstanceConfig> {
@@ -62,7 +67,7 @@ pub fn apply_local(mut config: InstanceConfig, changes: &InstanceChanges, total_
         java.memory_min_mb = min;
     }
     // Leave the OS and the launcher some room.
-    let ceiling = total_memory_mb.saturating_sub(1024).max(MIN_MEMORY_MB);
+    let ceiling = memory_ceiling(total_memory_mb);
     if java.memory_max_mb < MIN_MEMORY_MB || java.memory_max_mb > ceiling {
         bail!("maximum memory must be between {MIN_MEMORY_MB} MB and {ceiling} MB");
     }

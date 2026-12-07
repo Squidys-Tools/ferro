@@ -261,20 +261,45 @@ pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
-pub fn create(paths: &Paths, mut config: InstanceConfig) -> Result<Instance> {
+pub fn create(paths: &Paths, config: InstanceConfig) -> Result<Instance> {
+    create_with_id_fallback(paths, config, None)
+}
+
+fn import_slug_unusable(slug: &str) -> bool {
+    slug.is_empty() || slug.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Creates an instance, using `fallback` only to derive the directory name when the display name has no usable
+/// letters or digits. The display name itself is never rewritten.
+pub(crate) fn create_with_id_fallback(paths: &Paths, mut config: InstanceConfig, fallback: Option<&str>) -> Result<Instance> {
     validate_versions(&config)?;
     if config.created == 0 {
         config.created = unix_now();
     }
-    let base = slug(&config.name);
+    let mut base = slug(&config.name);
+    if fallback.is_some() && import_slug_unusable(&base)
+        && let Some(fallback) = fallback {
+            base = slug(fallback);
+        }
+    let numbered_import_fallback = fallback.is_some() && import_slug_unusable(&base);
+    if numbered_import_fallback {
+        base = "imported".into();
+    }
     if base.is_empty() {
         bail!("instance name must contain a letter or digit");
     }
     let root = paths.instances();
-    let id = (1..)
-        .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })
-        .find(|id| !root.join(id).exists())
-        .expect("unbounded");
+    let id = if numbered_import_fallback {
+        (1..)
+            .map(|n| format!("{base}-{n}"))
+            .find(|id| !root.join(id).exists())
+            .expect("unbounded")
+    } else {
+        (1..)
+            .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })
+            .find(|id| !root.join(id).exists())
+            .expect("unbounded")
+    };
     let instance = Instance { dir: root.join(&id), id, config };
     instance.save()?;
     std::fs::create_dir_all(instance.game_dir())?;
@@ -286,7 +311,7 @@ fn slug(name: &str) -> String {
     for c in name.chars() {
         if c.is_ascii_alphanumeric() {
             out.push(c.to_ascii_lowercase());
-        } else if !out.ends_with('-') && !out.is_empty() {
+        } else if c.is_ascii() && !out.ends_with('-') && !out.is_empty() {
             out.push('-');
         }
     }
@@ -435,8 +460,52 @@ version = 'x\..\..\..\instances\seed\minecraft\seed'
     }
 
     #[test]
+    fn non_import_ids_keep_the_original_ascii_slugs() {
+        let root = std::env::temp_dir().join(format!("ferro-unicode-slug-{}", uuid::Uuid::new_v4().simple()));
+        let paths = Paths { root: root.clone() };
+        let config = InstanceConfig {
+            name: "Ünïcödé Wörld ✨".into(),
+            minecraft: "1.21.1".into(),
+            loader: Loader::Vanilla,
+            java: JavaSettings::default(),
+            window: None,
+            modpack: None,
+            group: None,
+            created: 0,
+        };
+        let instance = create(&paths, config).unwrap();
+        assert_eq!(instance.id, "ncd-wrld");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn import_fallback_slugs_prefer_the_folder_name_and_keep_single_letters() {
+        let root = std::env::temp_dir().join(format!("ferro-import-slug-{}", uuid::Uuid::new_v4().simple()));
+        let paths = Paths { root: root.clone() };
+        let config = |name: &str| InstanceConfig {
+            name: name.into(),
+            minecraft: "1.21.1".into(),
+            loader: Loader::Vanilla,
+            java: JavaSettings::default(),
+            window: None,
+            modpack: None,
+            group: None,
+            created: 0,
+        };
+        let cyrillic = create_with_id_fallback(&paths, config("Сервер2"), Some("ModPack")).unwrap();
+        assert_eq!(cyrillic.id, "modpack");
+        let one_letter = create_with_id_fallback(&paths, config("X"), Some("OtherFolder")).unwrap();
+        assert_eq!(one_letter.id, "x");
+        let numeric = create_with_id_fallback(&paths, config("123"), Some("2024")).unwrap();
+        assert_eq!(numeric.id, "imported-1");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn slugs() {
         assert_eq!(slug("Fabric 26.3 (perf)"), "fabric-26-3-perf");
+        assert_eq!(slug("Ünïcödé Wörld ✨"), "ncd-wrld");
+        assert_eq!(slug("Мой сервер"), "");
         assert_eq!(slug("  !!"), "");
     }
 }
