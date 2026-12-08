@@ -50,6 +50,13 @@ pub struct InstallerTempCleanup {
     pub removed_files: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteFileOutcome {
+    Deleted,
+    Missing,
+    NotDeletable,
+}
+
 struct ParentChain {
     handle: RawHandle,
     _guards: Vec<File>,
@@ -96,6 +103,22 @@ impl SecureDir {
             .with_context(|| format!("couldn't create the parent folders for {relative}"))?;
         refuse_existing_reparse(parent.handle, leaf[0], relative)?;
         write_replacement_file(parent.handle, leaf[0], data)
+            .map_err(anyhow::Error::from)
+            .with_context(|| format!("couldn't write {relative}"))
+    }
+
+    /// Atomically publishes a file that must not already exist. The temporary file is written
+    /// through and flushed before a no-replace rename publishes it, so a partially written file is
+    /// never visible at `relative` and an existing file is never replaced.
+    pub fn write_new_file(&self, relative: &str, data: &[u8]) -> Result<()> {
+        let parts = archive_parts(relative)?;
+        let (parents, leaf) = parts.split_at(parts.len() - 1);
+        let parent = self
+            .open_parent_chain(parents, true)
+            .map_err(anyhow::Error::from)
+            .with_context(|| format!("couldn't create the parent folders for {relative}"))?;
+        refuse_existing_reparse(parent.handle, leaf[0], relative)?;
+        write_no_replace_file(parent.handle, leaf[0], data)
             .map_err(anyhow::Error::from)
             .with_context(|| format!("couldn't write {relative}"))
     }
@@ -325,6 +348,29 @@ impl SecureDir {
         Ok(backups)
     }
 
+    /// Lists the leaf names directly inside the install root without following reparse points.
+    /// Callers decide which names are meaningful; even directories are returned so a malformed
+    /// entry cannot silently impersonate a missing file.
+    pub fn root_entry_names(&self) -> Result<Vec<String>> {
+        let root = nt_create_file(
+            self.root.as_raw_handle(),
+            "",
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE
+                | FILE_OPEN_FOR_BACKUP_INTENT
+                | FILE_OPEN_REPARSE_POINT
+                | FILE_SYNCHRONOUS_IO_NONALERT,
+        )
+        .map_err(anyhow::Error::from)
+        .context("couldn't open the install folder to list its files")?;
+        let entries = list_directory(&root)
+            .map_err(anyhow::Error::from)
+            .context("couldn't list the install folder")?;
+        Ok(entries.into_iter().map(|entry| entry.name).collect())
+    }
+
     /// Removes crash leftovers matching the installer's own `.ferro-write-<pid>-<n>.tmp` and
     /// `.ferro-backup-*.tmp` patterns. Backup deletion failures are warnings because a backup can
     /// still be the image of a running executable or a loaded DLL; a later setup run removes it.
@@ -443,12 +489,12 @@ impl SecureDir {
         Ok(Some(data))
     }
 
-    pub fn delete_file_or_link(&self, relative: &str) -> Result<bool> {
+    pub fn delete_file_or_link(&self, relative: &str) -> Result<DeleteFileOutcome> {
         let parts = archive_parts(relative)?;
         let (parents, leaf) = parts.split_at(parts.len() - 1);
         let parent = match self.open_parent_chain(parents, false) {
             Ok(parent) => parent,
-            Err(error) if is_not_found(&error) => return Ok(false),
+            Err(error) if is_not_found(&error) => return Ok(DeleteFileOutcome::Missing),
             Err(error) => {
                 return Err(anyhow::Error::from(error))
                     .with_context(|| format!("couldn't open the parent folders for {relative}"));
@@ -463,7 +509,7 @@ impl SecureDir {
             FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT,
         ) {
             Ok(file) => file,
-            Err(error) if is_not_found(&error) => return Ok(false),
+            Err(error) if is_not_found(&error) => return Ok(DeleteFileOutcome::Missing),
             Err(error) => {
                 return Err(anyhow::Error::from(error))
                     .with_context(|| format!("couldn't open {relative} for deletion"));
@@ -475,13 +521,13 @@ impl SecureDir {
         let is_reparse = attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
         let is_directory = attributes.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
         if is_directory && !is_reparse {
-            return Ok(false);
+            return Ok(DeleteFileOutcome::NotDeletable);
         }
         delete_by_handle(&file)
             .map_err(anyhow::Error::from)
             .with_context(|| format!("couldn't delete {relative}"))?;
         drop(file);
-        Ok(true)
+        Ok(DeleteFileOutcome::Deleted)
     }
 
     pub fn remove_empty_dir(&self, relative: &str) -> Result<bool> {
@@ -689,7 +735,12 @@ fn write_new_temp_file(parent: RawHandle, data: &[u8]) -> io::Result<String> {
 
 fn write_replacement_file(parent: RawHandle, leaf: &str, data: &[u8]) -> io::Result<()> {
     let (_, temp) = create_temp_file(parent)?;
-    write_temp_and_rename(temp, parent, leaf, data)
+    write_temp_and_rename(temp, parent, leaf, data, true)
+}
+
+fn write_no_replace_file(parent: RawHandle, leaf: &str, data: &[u8]) -> io::Result<()> {
+    let (_, temp) = create_temp_file(parent)?;
+    write_temp_and_rename(temp, parent, leaf, data, false)
 }
 
 fn write_temp_and_rename(
@@ -697,12 +748,13 @@ fn write_temp_and_rename(
     parent: RawHandle,
     leaf: &str,
     data: &[u8],
+    replace: bool,
 ) -> io::Result<()> {
     if let Err(error) = write_temp_contents(&mut temp, data) {
         let _ = delete_by_handle(&temp);
         return Err(error);
     }
-    if let Err(error) = retry_transient(|| rename_by_handle(&temp, parent, leaf, true)) {
+    if let Err(error) = retry_transient(|| rename_by_handle(&temp, parent, leaf, replace)) {
         let _ = delete_by_handle(&temp);
         return Err(error);
     }

@@ -495,12 +495,14 @@ unsafe fn install_clicked(hwnd: HWND, state: *mut WindowState) {
     let progress_control = state_ref.progress;
     let status_control = state_ref.status;
     let mut progress = |label: &str, done: usize, total: usize| unsafe {
-        SendMessageW(
-            progress_control,
-            PBM_SETPOS,
-            (done * 100).checked_div(total).unwrap_or(0),
-            0,
-        );
+        if total != 0 {
+            SendMessageW(
+                progress_control,
+                PBM_SETPOS,
+                (done * 100).checked_div(total).unwrap_or(0),
+                0,
+            );
+        }
         let text = wide(label);
         SetWindowTextW(status_control, text.as_ptr());
         UpdateWindow(progress_control);
@@ -554,12 +556,14 @@ unsafe fn uninstall_clicked(hwnd: HWND, state: *mut WindowState) {
     let progress_control = state_ref.progress;
     let status_control = state_ref.status;
     let mut progress = |label: &str, done: usize, total: usize| unsafe {
-        SendMessageW(
-            progress_control,
-            PBM_SETPOS,
-            (done * 100).checked_div(total).unwrap_or(0),
-            0,
-        );
+        if total != 0 {
+            SendMessageW(
+                progress_control,
+                PBM_SETPOS,
+                (done * 100).checked_div(total).unwrap_or(0),
+                0,
+            );
+        }
         let text = wide(label);
         SetWindowTextW(status_control, text.as_ptr());
         UpdateWindow(progress_control);

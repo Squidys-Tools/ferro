@@ -57,13 +57,18 @@ pub fn create_junction(link: &Path, target: &Path) {
 
 #[cfg(test)]
 pub fn temp_test_dir(name: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_UNIQUE_SUFFIX: AtomicU64 = AtomicU64::new(0);
+
     let unique = format!(
-        "ferro-installer-{name}-{}-{}",
+        "ferro-installer-{name}-{}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        NEXT_UNIQUE_SUFFIX.fetch_add(1, Ordering::Relaxed)
     );
     std::env::temp_dir().join(unique)
 }

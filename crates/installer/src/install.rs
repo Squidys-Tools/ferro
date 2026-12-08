@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -20,9 +21,14 @@ use crate::registry;
 use crate::restart_manager::{RESTART_MANAGER_MAX_PATH, processes_using_files};
 use crate::shortcuts;
 use crate::util::{string_from_wide, wide, wide_path};
-use crate::winfs::{SecureDir, is_backup_file_name, is_write_temp_file_name};
+use crate::winfs::{DeleteFileOutcome, SecureDir, is_backup_file_name, is_write_temp_file_name};
 
+/// Progress callbacks receive a label plus completed/total units. A zero total is a status-only
+/// update: progress bars should not move for it.
 pub type Progress<'a> = dyn FnMut(&str, usize, usize) + 'a;
+
+pub const UPGRADE_JOURNAL_WAIT_MESSAGE: &str =
+    "Waiting for a scanner to release upgrade journal files";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileInstallOutcome {
@@ -60,8 +66,87 @@ fn write_manifest_value_secure(secure: &SecureDir, manifest: &InstallManifest) -
     write_manifest_secure(secure, &manifest.version, &manifest.files)
 }
 
+fn write_manifest_value_secure_with_retry(
+    secure: &SecureDir,
+    manifest: &InstallManifest,
+    budget: TransientRetryBudget,
+) -> Result<()> {
+    retry_transient_sharing(budget, || write_manifest_value_secure(secure, manifest))
+}
+
 const UPGRADE_JOURNAL_NAME: &str = ".ferro-upgrade.json";
+const UPGRADE_JOURNAL_GENERATION_PREFIX: &str = ".ferro-upgrade-";
+const UPGRADE_JOURNAL_GENERATION_SUFFIX: &str = ".json";
+const UPGRADE_JOURNAL_GENERATION_WIDTH: usize = 6;
 const UPGRADE_JOURNAL_FORMAT: u32 = 1;
+
+const TRANSIENT_RETRY_TIMEOUT: Duration = Duration::from_secs(15);
+const TRANSIENT_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(100);
+const TRANSIENT_RETRY_MAX_DELAY: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TransientRetryBudget {
+    timeout: Duration,
+}
+
+impl TransientRetryBudget {
+    fn production() -> Self {
+        Self {
+            timeout: TRANSIENT_RETRY_TIMEOUT,
+        }
+    }
+}
+
+struct TransientRetry {
+    deadline: Instant,
+    delay: Duration,
+}
+
+impl TransientRetry {
+    fn start(budget: TransientRetryBudget) -> Self {
+        Self {
+            deadline: Instant::now() + budget.timeout,
+            delay: TRANSIENT_RETRY_INITIAL_DELAY,
+        }
+    }
+
+    fn wait(&mut self) -> bool {
+        let now = Instant::now();
+        if now >= self.deadline {
+            return false;
+        }
+        let remaining = self.deadline.saturating_duration_since(now);
+        std::thread::sleep(self.delay.min(remaining));
+        self.delay = (self.delay * 2).min(TRANSIENT_RETRY_MAX_DELAY);
+        true
+    }
+}
+
+fn is_transient_sharing_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| matches!(error.raw_os_error(), Some(5 | 32 | 33)))
+    })
+}
+
+fn retry_transient_sharing<T>(
+    budget: TransientRetryBudget,
+    mut operation: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let mut retry = TransientRetry::start(budget);
+    loop {
+        match operation() {
+            Err(error) if is_transient_sharing_failure(&error) => {
+                if retry.wait() {
+                    continue;
+                }
+                return Err(error);
+            }
+            result => return result,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -152,22 +237,196 @@ fn archive_leaf(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-fn read_upgrade_journal(secure: &SecureDir) -> Result<Option<UpgradeJournal>> {
-    let Some(bytes) = secure.read_file(UPGRADE_JOURNAL_NAME)? else {
-        return Ok(None);
-    };
-    let text = String::from_utf8(bytes)
-        .with_context(|| format!("upgrade journal {UPGRADE_JOURNAL_NAME} is not UTF-8"))?;
-    let journal: UpgradeJournal = serde_json::from_str(&text)
-        .with_context(|| format!("upgrade journal {UPGRADE_JOURNAL_NAME} is invalid"))?;
-    validate_upgrade_journal(&journal)?;
-    Ok(Some(journal))
+fn upgrade_journal_generation_name(generation: u64) -> String {
+    if generation == 0 {
+        return UPGRADE_JOURNAL_NAME.to_string();
+    }
+    format!(
+        "{UPGRADE_JOURNAL_GENERATION_PREFIX}{generation:0UPGRADE_JOURNAL_GENERATION_WIDTH$}{UPGRADE_JOURNAL_GENERATION_SUFFIX}"
+    )
 }
 
+fn parse_upgrade_journal_name(name: &str) -> Option<u64> {
+    if name == UPGRADE_JOURNAL_NAME {
+        return Some(0);
+    }
+    let digits = name
+        .strip_prefix(UPGRADE_JOURNAL_GENERATION_PREFIX)?
+        .strip_suffix(UPGRADE_JOURNAL_GENERATION_SUFFIX)?;
+    if digits.is_empty() || !digits.bytes().all(|unit| unit.is_ascii_digit()) {
+        return None;
+    }
+    let generation = digits.parse::<u64>().ok()?;
+    if generation == 0 || upgrade_journal_generation_name(generation) != name {
+        return None;
+    }
+    Some(generation)
+}
+
+fn upgrade_journal_generations(secure: &SecureDir) -> Result<Vec<u64>> {
+    let mut generations: Vec<u64> = secure
+        .root_entry_names()?
+        .into_iter()
+        .filter_map(|name| parse_upgrade_journal_name(&name))
+        .collect();
+    generations.sort_unstable();
+    Ok(generations)
+}
+
+fn read_upgrade_journal_with_generation(
+    secure: &SecureDir,
+) -> Result<Option<(u64, UpgradeJournal)>> {
+    let generations = upgrade_journal_generations(secure)?;
+    let Some(generation) = generations.last().copied() else {
+        return Ok(None);
+    };
+    let name = upgrade_journal_generation_name(generation);
+    let Some(bytes) = secure.read_file(&name)? else {
+        bail!("upgrade journal {name} disappeared while setup was reading it");
+    };
+    let text =
+        String::from_utf8(bytes).with_context(|| format!("upgrade journal {name} is not UTF-8"))?;
+    let journal: UpgradeJournal = serde_json::from_str(&text)
+        .with_context(|| format!("upgrade journal {name} is invalid"))?;
+    validate_upgrade_journal(&journal)?;
+    Ok(Some((generation, journal)))
+}
+
+#[cfg(test)]
+fn read_upgrade_journal(secure: &SecureDir) -> Result<Option<UpgradeJournal>> {
+    Ok(read_upgrade_journal_with_generation(secure)?.map(|(_, journal)| journal))
+}
+
+/// Publishes the next journal generation without replacing any existing file.
+///
+/// Generations are the ordering mechanism for crash recovery: the legacy `.ferro-upgrade.json`
+/// file written by older installers is generation zero, and every write by this installer creates
+/// the next numbered file. Each generation is fully written and flushed under a temporary name and
+/// then published with a no-replace rename. A crash can therefore leave an incomplete temporary
+/// file, but never a partially written generation. Because the newest visible generation is always
+/// complete, an invalid newest generation is corruption and reading fails closed instead of
+/// falling back to an older state that could resurrect superseded recovery decisions.
 fn write_upgrade_journal(secure: &SecureDir, journal: &UpgradeJournal) -> Result<()> {
     let text =
         serde_json::to_string_pretty(journal).context("couldn't serialize the upgrade journal")?;
-    secure.write_file(UPGRADE_JOURNAL_NAME, text.as_bytes())
+    let generations = upgrade_journal_generations(secure)?;
+    let generation = generations
+        .last()
+        .copied()
+        .unwrap_or(0)
+        .checked_add(1)
+        .context("upgrade journal generation counter overflowed")?;
+    let name = upgrade_journal_generation_name(generation);
+    secure.write_new_file(&name, text.as_bytes())
+}
+
+#[derive(Debug)]
+struct UpgradeJournalCleanupStop {
+    message: String,
+    transient: bool,
+    not_deletable: bool,
+}
+
+#[derive(Debug)]
+struct UpgradeJournalCleanupOutcome {
+    warnings: Vec<String>,
+    stop: Option<UpgradeJournalCleanupStop>,
+}
+
+impl UpgradeJournalCleanupOutcome {
+    fn transiently_stopped(&self) -> bool {
+        self.stop.as_ref().is_some_and(|stop| stop.transient)
+    }
+}
+
+/// Deletes journal generations oldest-first and stops at the first failure. This ordering is the
+/// invariant that makes leftovers safe: whenever any generation cannot be removed, every newer
+/// generation is left in place too, so the highest-numbered survivor still describes the latest
+/// recovery decision. A leftover can repeat an idempotent rollback or roll-forward on the next
+/// setup run, but it can never resurrect an older decision after a newer one was deleted.
+fn cleanup_upgrade_journals_once(secure: &SecureDir) -> UpgradeJournalCleanupOutcome {
+    let generations = match upgrade_journal_generations(secure) {
+        Ok(generations) => generations,
+        Err(error) => {
+            let message = format!("couldn't list upgrade journal generations: {error:#}");
+            return UpgradeJournalCleanupOutcome {
+                warnings: vec![format!("{message}; setup will finish cleanup later")],
+                stop: Some(UpgradeJournalCleanupStop {
+                    transient: is_transient_sharing_failure(&error),
+                    message,
+                    not_deletable: false,
+                }),
+            };
+        }
+    };
+    cleanup_upgrade_journal_generations_once(secure, &generations)
+}
+
+fn cleanup_upgrade_journal_generations_once(
+    secure: &SecureDir,
+    generations: &[u64],
+) -> UpgradeJournalCleanupOutcome {
+    let mut outcome = UpgradeJournalCleanupOutcome {
+        warnings: Vec::new(),
+        stop: None,
+    };
+    for generation in generations {
+        let name = upgrade_journal_generation_name(*generation);
+        match secure.delete_file_or_link(&name) {
+            Ok(DeleteFileOutcome::Deleted | DeleteFileOutcome::Missing) => {}
+            Ok(DeleteFileOutcome::NotDeletable) => {
+                let message = format!("upgrade journal {name} is not a deletable file");
+                outcome.warnings.push(format!(
+                    "{message}; cleanup stopped so newer journal state stays visible"
+                ));
+                outcome.stop = Some(UpgradeJournalCleanupStop {
+                    message,
+                    transient: false,
+                    not_deletable: true,
+                });
+                break;
+            }
+            Err(error) => {
+                let transient = is_transient_sharing_failure(&error);
+                let message = format!("couldn't remove upgrade journal {name}: {error:#}");
+                outcome
+                    .warnings
+                    .push(format!("{message}; setup will finish cleanup later"));
+                outcome.stop = Some(UpgradeJournalCleanupStop {
+                    message,
+                    transient,
+                    not_deletable: false,
+                });
+                break;
+            }
+        }
+    }
+    outcome
+}
+
+fn cleanup_upgrade_journals(secure: &SecureDir) -> Vec<String> {
+    cleanup_upgrade_journals_once(secure).warnings
+}
+
+fn cleanup_upgrade_journals_with_retry(
+    secure: &SecureDir,
+    budget: TransientRetryBudget,
+    progress: &mut Progress<'_>,
+) -> UpgradeJournalCleanupOutcome {
+    let mut outcome = cleanup_upgrade_journals_once(secure);
+    if !outcome.transiently_stopped() {
+        return outcome;
+    }
+
+    progress(UPGRADE_JOURNAL_WAIT_MESSAGE, 0, 0);
+    let mut retry = TransientRetry::start(budget);
+    while outcome.transiently_stopped() && retry.wait() {
+        outcome = cleanup_upgrade_journals_once(secure);
+    }
+    if outcome.stop.is_none() {
+        progress("Upgrade journal files removed", 0, 0);
+    }
+    outcome
 }
 
 fn backup_path(target: &str, id: &str, index: usize) -> String {
@@ -360,11 +619,7 @@ fn install_relative_path(root: &Path, relative: &str) -> PathBuf {
 }
 
 fn ensure_files_replaceable(secure: &SecureDir, targets: &BTreeSet<String>) -> Result<()> {
-    for file in targets
-        .iter()
-        .map(String::as_str)
-        .chain([MANIFEST_NAME, UPGRADE_JOURNAL_NAME])
-    {
+    for file in targets.iter().map(String::as_str).chain([MANIFEST_NAME]) {
         secure.ensure_replaceable(file).with_context(|| {
             format!(
                 "{file} is locked or cannot be replaced; close every running Ferro process, then run setup again"
@@ -399,7 +654,7 @@ fn restore_journal_manifest(secure: &SecureDir, journal: &UpgradeJournal) -> Res
     }
 }
 
-fn rollback_journal(secure: &SecureDir, journal: &UpgradeJournal) -> Result<()> {
+fn rollback_journal(secure: &SecureDir, journal: &UpgradeJournal) -> Result<Vec<String>> {
     rollback_journal_impl(secure, journal, None)
 }
 
@@ -407,7 +662,7 @@ fn rollback_journal_impl(
     secure: &SecureDir,
     journal: &UpgradeJournal,
     failure: Option<FailureInjection>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let mut errors = Vec::new();
     for (rollback_index, entry) in journal.entries.iter().rev().enumerate() {
         if failure.and_then(|failure| failure.crash_rollback) == Some(rollback_index) {
@@ -450,10 +705,7 @@ fn rollback_journal_impl(
     if !errors.is_empty() {
         bail!(errors.join("\n"));
     }
-    secure
-        .delete_file_or_link(UPGRADE_JOURNAL_NAME)
-        .context("couldn't remove the upgrade journal after rollback")?;
-    Ok(())
+    Ok(cleanup_upgrade_journals(secure))
 }
 
 fn cleanup_committed_journal(secure: &SecureDir, journal: &UpgradeJournal) -> Vec<String> {
@@ -473,11 +725,7 @@ fn cleanup_committed_journal(secure: &SecureDir, journal: &UpgradeJournal) -> Ve
             ));
         }
     }
-    if let Err(error) = secure.delete_file_or_link(UPGRADE_JOURNAL_NAME) {
-        warnings.push(format!(
-            "couldn't remove the upgrade journal: {error:#}; setup will finish cleanup later"
-        ));
-    }
+    warnings.extend(cleanup_upgrade_journals(secure));
     cleanup_empty_dirs(
         secure,
         journal.entries.iter().map(|entry| entry.target.as_str()),
@@ -485,19 +733,111 @@ fn cleanup_committed_journal(secure: &SecureDir, journal: &UpgradeJournal) -> Ve
     warnings
 }
 
+fn canonical_manifest(manifest: &InstallManifest) -> InstallManifest {
+    let mut canonical = manifest.clone();
+    canonical.files.sort();
+    canonical.files.dedup();
+    canonical
+}
+
+fn same_manifest(left: Option<&InstallManifest>, right: Option<&InstallManifest>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => canonical_manifest(left) == canonical_manifest(right),
+        _ => false,
+    }
+}
+
+const MANIFEST_CONFLICT_MESSAGE: &str = "the installation was changed by another installer; uninstall Ferro (Settings > Apps, or `ferro-setup.exe /uninstall`) and install again — your data folder is kept";
+
+#[derive(Debug)]
+struct UpgradeJournalManifestConflict {
+    live_manifest: Option<InstallManifest>,
+    old_manifest: Option<InstallManifest>,
+    new_manifest: InstallManifest,
+}
+
+impl UpgradeJournalManifestConflict {
+    fn removal_files(&self) -> Vec<String> {
+        let mut files = BTreeSet::new();
+        for manifest in [self.live_manifest.as_ref(), self.old_manifest.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            files.extend(manifest.files.iter().cloned());
+        }
+        files.extend(self.new_manifest.files.iter().cloned());
+        files.into_iter().collect()
+    }
+}
+
+impl std::fmt::Display for UpgradeJournalManifestConflict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(MANIFEST_CONFLICT_MESSAGE)
+    }
+}
+
+impl std::error::Error for UpgradeJournalManifestConflict {}
+
+fn upgrade_journal_manifest_conflict(
+    error: &anyhow::Error,
+) -> Option<&UpgradeJournalManifestConflict> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<UpgradeJournalManifestConflict>())
+}
+
+// Manifest equality is the consistency check; an older pre-generations installer interleaving is
+// out of scope because no pre-generations Ferro installer was ever released. If the live manifest
+// is not one the newest journal state can explain, recovery cannot prove whether rolling back or
+// rolling forward is correct, so it refuses and leaves the journal in place instead of guessing or
+// discarding it.
+fn ensure_journal_manifest_consistent(
+    live: &Option<InstallManifest>,
+    journal: &UpgradeJournal,
+) -> Result<()> {
+    let live_is_old = same_manifest(live.as_ref(), journal.old_manifest.as_ref());
+    let live_is_new = same_manifest(live.as_ref(), Some(&journal.new_manifest));
+    let consistent = match journal.state {
+        UpgradeJournalState::Switching | UpgradeJournalState::RollingBack => live_is_old,
+        UpgradeJournalState::FilesSwitched => live_is_old || live_is_new,
+    };
+    if consistent {
+        return Ok(());
+    }
+
+    Err(UpgradeJournalManifestConflict {
+        live_manifest: live.clone(),
+        old_manifest: journal.old_manifest.clone(),
+        new_manifest: journal.new_manifest.clone(),
+    }
+    .into())
+}
+
 fn recover_interrupted_upgrade(secure: &SecureDir) -> Result<Vec<String>> {
-    let Some(journal) = read_upgrade_journal(secure)? else {
+    recover_interrupted_upgrade_with_retry(secure, TransientRetryBudget::production())
+}
+
+fn recover_interrupted_upgrade_with_retry(
+    secure: &SecureDir,
+    retry_budget: TransientRetryBudget,
+) -> Result<Vec<String>> {
+    let Some((_generation, journal)) = read_upgrade_journal_with_generation(secure)? else {
         return Ok(Vec::new());
     };
+    let live = read_manifest_secure(secure)
+        .context("couldn't verify the live install manifest before journal recovery")?;
+    ensure_journal_manifest_consistent(&live, &journal)?;
     match journal.state {
         UpgradeJournalState::Switching | UpgradeJournalState::RollingBack => {
             rollback_journal(secure, &journal)
-                .context("couldn't finish restoring the previous installation")?;
-            Ok(Vec::new())
+                .context("couldn't finish restoring the previous installation")
         }
         UpgradeJournalState::FilesSwitched => {
-            write_manifest_value_secure(secure, &journal.new_manifest)
-                .context("couldn't finish writing the install manifest")?;
+            if !same_manifest(live.as_ref(), Some(&journal.new_manifest)) {
+                write_manifest_value_secure_with_retry(secure, &journal.new_manifest, retry_budget)
+                    .context("couldn't finish writing the install manifest")?;
+            }
             Ok(cleanup_committed_journal(secure, &journal))
         }
     }
@@ -591,7 +931,13 @@ fn rollback_after_failure(
     failure: Option<FailureInjection>,
 ) -> anyhow::Error {
     match rollback_journal_impl(secure, journal, failure) {
-        Ok(()) => anyhow!("{error:#}\nThe previous installation was restored."),
+        Ok(warnings) if warnings.is_empty() => {
+            anyhow!("{error:#}\nThe previous installation was restored.")
+        }
+        Ok(warnings) => anyhow!(
+            "{error:#}\nThe previous installation was restored.\nCleanup warnings: {}",
+            warnings.join("; ")
+        ),
         Err(rollback) => anyhow!(
             "upgrade failed: {error:#}\nrollback failed: {rollback:#}\nRun setup again after closing Ferro; it will finish restoring the previous installation."
         ),
@@ -615,12 +961,12 @@ fn rollback_after_committed_failure(
 }
 
 #[cfg(test)]
-fn hold_backup_for_test(secure: &SecureDir, backup: &str) -> Option<std::fs::File> {
+fn hold_file_for_test(secure: &SecureDir, relative: &str) -> Option<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
     let mut path = secure.path().to_path_buf();
-    for part in backup.split('/') {
+    for part in relative.split('/') {
         path.push(part);
     }
     std::fs::OpenOptions::new()
@@ -628,6 +974,11 @@ fn hold_backup_for_test(secure: &SecureDir, backup: &str) -> Option<std::fs::Fil
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .open(path)
         .ok()
+}
+
+#[cfg(test)]
+fn hold_backup_for_test(secure: &SecureDir, backup: &str) -> Option<std::fs::File> {
+    hold_file_for_test(secure, backup)
 }
 
 #[cfg(not(test))]
@@ -1039,20 +1390,69 @@ fn uninstall_file_candidates(secure: &SecureDir, target: &Path) -> BTreeSet<Stri
 }
 
 pub fn uninstall_now(target: &Path, delete_data: bool, progress: &mut Progress<'_>) -> Result<()> {
+    uninstall_now_impl(
+        target,
+        delete_data,
+        progress,
+        TransientRetryBudget::production(),
+    )
+}
+
+fn uninstall_now_impl(
+    target: &Path,
+    delete_data: bool,
+    progress: &mut Progress<'_>,
+    retry_budget: TransientRetryBudget,
+) -> Result<()> {
     let target = validate_install_dir(target)?;
     let _lock = InstallLock::acquire(&target)?;
     let secure = SecureDir::open_for_removal(&target)?;
     let target = secure.path().to_path_buf();
     let file_candidates = uninstall_file_candidates(&secure, &target);
     refuse_running_from_target(&secure, &file_candidates)?;
-    recover_interrupted_upgrade(&secure)?;
+    let conflicted_files = match recover_interrupted_upgrade_with_retry(&secure, retry_budget) {
+        Ok(_) => None,
+        Err(error) => match upgrade_journal_manifest_conflict(&error) {
+            // Recovery cannot choose between the old and new installation here, but uninstall does
+            // not need to choose: it removes every file either manifest set could have installed.
+            Some(conflict) => Some(conflict.removal_files()),
+            None => return Err(error),
+        },
+    };
     let cleanup = secure
         .cleanup_installer_temps()
         .context("couldn't clean installer temporary files")?;
     cleanup_empty_dirs(&secure, cleanup.removed_files.iter().map(String::as_str));
+    let journal_cleanup = cleanup_upgrade_journals_with_retry(&secure, retry_budget, progress);
+    if !upgrade_journal_generations(&secure)?.is_empty() {
+        match journal_cleanup.stop.as_ref() {
+            Some(stop) if stop.transient => bail!(
+                "{}; a scanner or another program is still holding the file. Wait a few seconds, then run uninstall again. The installation was left in place so a later uninstall can finish cleanup.",
+                stop.message
+            ),
+            Some(stop) if stop.not_deletable => bail!(
+                "{}; the installation was left in place because a journal generation is not a file setup can remove",
+                stop.message
+            ),
+            Some(stop) => bail!(
+                "{}; the installation was left in place because setup cannot safely remove its upgrade journals",
+                stop.message
+            ),
+            None => bail!(
+                "upgrade journal generations reappeared while setup was cleaning them; the installation was left in place so a later uninstall can finish cleanup"
+            ),
+        }
+    }
 
     let remove_registry_entry = registry::registered_install_matches(&target);
-    let files = files_for_uninstall(&secure, &target)?;
+    let files = match conflicted_files {
+        Some(files) => {
+            let candidates: BTreeSet<String> = files.iter().cloned().collect();
+            refuse_running_from_target(&secure, &candidates)?;
+            files
+        }
+        None => files_for_uninstall(&secure, &target)?,
+    };
 
     remove_installed_files_secure(secure, &files, progress)?;
 
@@ -1828,7 +2228,7 @@ mod tests {
                 } else {
                     format!("{prefix}/{name}")
                 };
-                if name == UPGRADE_JOURNAL_NAME
+                if parse_upgrade_journal_name(&name).is_some()
                     || name.starts_with(".ferro-backup-")
                     || is_write_temp_file_name(&name)
                 {
@@ -1859,6 +2259,351 @@ mod tests {
         assert!(target.join(UNINSTALLER_NAME).is_file());
         let manifest = crate::manifest::read_manifest(target).unwrap().unwrap();
         assert_eq!(manifest.version, "0.1.0");
+    }
+
+    fn journal_for_test(id: &str, state: UpgradeJournalState) -> UpgradeJournal {
+        UpgradeJournal {
+            format: UPGRADE_JOURNAL_FORMAT,
+            state,
+            id: id.to_string(),
+            entries: vec![UpgradeJournalEntry {
+                target: "foo.dll".to_string(),
+                staged: None,
+                backup: ".ferro-backup-test-0.tmp".to_string(),
+                had_target: true,
+            }],
+            old_manifest: None,
+            new_manifest: InstallManifest {
+                version: "0.2.0".to_string(),
+                files: vec!["foo.dll".to_string()],
+            },
+        }
+    }
+
+    fn manifest_for_test(version: &str) -> InstallManifest {
+        InstallManifest {
+            version: version.to_string(),
+            files: vec!["foo.dll".to_string()],
+        }
+    }
+
+    fn test_retry_budget(timeout: Duration) -> TransientRetryBudget {
+        TransientRetryBudget { timeout }
+    }
+
+    fn write_journal_generation_for_test(
+        secure: &SecureDir,
+        generation: u64,
+        journal: &UpgradeJournal,
+    ) {
+        let text = serde_json::to_string_pretty(journal).unwrap();
+        secure
+            .write_new_file(
+                &upgrade_journal_generation_name(generation),
+                text.as_bytes(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn upgrade_journal_generation_names_parse_numerically() {
+        let valid = [
+            (0, ".ferro-upgrade.json"),
+            (1, ".ferro-upgrade-000001.json"),
+            (999_999, ".ferro-upgrade-999999.json"),
+            (1_000_000, ".ferro-upgrade-1000000.json"),
+        ];
+        for (generation, name) in valid {
+            assert_eq!(upgrade_journal_generation_name(generation), name);
+            assert_eq!(parse_upgrade_journal_name(name), Some(generation));
+        }
+        for invalid in [
+            ".ferro-upgrade-000000.json",
+            ".ferro-upgrade-1.json",
+            ".ferro-upgrade-0000001.json",
+            ".ferro-upgrade-00000a.json",
+            ".ferro-upgrade-000001.json.extra",
+            ".ferro-upgrade-.json",
+        ] {
+            assert_eq!(parse_upgrade_journal_name(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn journal_writes_use_the_next_numeric_generation() {
+        let target = temp_test_dir("journal-generation-numbering");
+        std::fs::create_dir_all(&target).unwrap();
+        let secure = SecureDir::create_or_open(&target).unwrap();
+        for generation in [1, 2, 10] {
+            write_journal_generation_for_test(
+                &secure,
+                generation,
+                &journal_for_test(
+                    &format!("generation-{generation}"),
+                    UpgradeJournalState::Switching,
+                ),
+            );
+        }
+
+        write_upgrade_journal(
+            &secure,
+            &journal_for_test("next", UpgradeJournalState::FilesSwitched),
+        )
+        .unwrap();
+        assert_eq!(
+            upgrade_journal_generations(&secure).unwrap(),
+            vec![1, 2, 10, 11]
+        );
+        assert!(target.join(".ferro-upgrade-000011.json").is_file());
+        let persisted = read_upgrade_journal(&secure).unwrap().unwrap();
+        assert_eq!(persisted.id, "next");
+        assert_eq!(persisted.state, UpgradeJournalState::FilesSwitched);
+
+        drop(secure);
+        std::fs::remove_dir_all(target).unwrap();
+    }
+
+    #[test]
+    fn newest_journal_generation_wins_and_an_invalid_newest_fails_closed() {
+        let target = temp_test_dir("journal-newest-valid");
+        std::fs::create_dir_all(&target).unwrap();
+        let secure = SecureDir::create_or_open(&target).unwrap();
+        write_journal_generation_for_test(
+            &secure,
+            1,
+            &journal_for_test("older", UpgradeJournalState::Switching),
+        );
+        secure
+            .write_new_file(".ferro-upgrade-000002.json", b"not json")
+            .unwrap();
+        write_journal_generation_for_test(
+            &secure,
+            10,
+            &journal_for_test("newer", UpgradeJournalState::FilesSwitched),
+        );
+
+        let persisted = read_upgrade_journal(&secure).unwrap().unwrap();
+        assert_eq!(persisted.id, "newer");
+
+        secure
+            .write_new_file(".ferro-upgrade-000011.json", b"not json")
+            .unwrap();
+        let error = read_upgrade_journal(&secure).unwrap_err();
+        assert!(
+            format!("{error:#}").contains(".ferro-upgrade-000011.json"),
+            "{error:#}"
+        );
+
+        drop(secure);
+        std::fs::remove_dir_all(target).unwrap();
+    }
+
+    #[test]
+    fn journal_cleanup_stops_when_a_journal_name_is_not_a_deletable_file() {
+        let target = temp_test_dir("journal-cleanup-not-file");
+        std::fs::create_dir_all(&target).unwrap();
+        let secure = SecureDir::create_or_open(&target).unwrap();
+        let first = upgrade_journal_generation_name(1);
+        let second = upgrade_journal_generation_name(2);
+        std::fs::create_dir(target.join(&first)).unwrap();
+        write_journal_generation_for_test(
+            &secure,
+            2,
+            &journal_for_test("newer", UpgradeJournalState::FilesSwitched),
+        );
+
+        let outcome = cleanup_upgrade_journals_once(&secure);
+        let stop = outcome.stop.as_ref().expect("cleanup should stop");
+        assert!(stop.not_deletable);
+        assert!(!outcome.transiently_stopped());
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("not a deletable file")),
+            "expected a not-deletable warning, got {:?}",
+            outcome.warnings
+        );
+        assert!(target.join(&first).is_dir());
+        assert!(target.join(&second).is_file());
+        assert_eq!(upgrade_journal_generations(&secure).unwrap(), vec![1, 2]);
+
+        drop(secure);
+        std::fs::remove_dir_all(target).unwrap();
+    }
+
+    #[test]
+    fn journal_cleanup_continues_when_a_generation_is_already_missing() {
+        let target = temp_test_dir("journal-cleanup-missing");
+        std::fs::create_dir_all(&target).unwrap();
+        let secure = SecureDir::create_or_open(&target).unwrap();
+        let second = upgrade_journal_generation_name(2);
+        write_journal_generation_for_test(
+            &secure,
+            2,
+            &journal_for_test("newer", UpgradeJournalState::FilesSwitched),
+        );
+
+        let outcome = cleanup_upgrade_journal_generations_once(&secure, &[1, 2]);
+        assert!(outcome.stop.is_none(), "{:?}", outcome.stop);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        assert!(!target.join(&second).exists());
+        assert!(upgrade_journal_generations(&secure).unwrap().is_empty());
+
+        drop(secure);
+        std::fs::remove_dir_all(target).unwrap();
+    }
+
+    #[test]
+    fn manifest_consistency_ignores_file_order_and_duplicates() {
+        let live = InstallManifest {
+            version: "0.1.0".to_string(),
+            files: vec![
+                "b.dll".to_string(),
+                "a.dll".to_string(),
+                "a.dll".to_string(),
+            ],
+        };
+        let mut journal = journal_for_test("canonical", UpgradeJournalState::Switching);
+        journal.old_manifest = Some(InstallManifest {
+            version: "0.1.0".to_string(),
+            files: vec!["a.dll".to_string(), "b.dll".to_string()],
+        });
+
+        ensure_journal_manifest_consistent(&Some(live), &journal)
+            .expect("canonically equal manifests must not conflict");
+    }
+
+    #[test]
+    fn recovery_refuses_a_stale_numbered_journal_when_a_legacy_journal_is_newer() {
+        let target = temp_test_dir("journal-conflict-legacy-newer");
+        std::fs::create_dir_all(&target).unwrap();
+        let secure = SecureDir::create_or_open(&target).unwrap();
+        let v1 = manifest_for_test("0.1.0");
+        let v2 = manifest_for_test("0.2.0");
+        let v3 = manifest_for_test("0.3.0");
+        write_manifest_value_secure(&secure, &v3).unwrap();
+
+        let mut numbered = journal_for_test("numbered-stale", UpgradeJournalState::FilesSwitched);
+        numbered.old_manifest = Some(v1);
+        numbered.new_manifest = v2;
+        write_journal_generation_for_test(&secure, 1, &numbered);
+        let mut legacy = journal_for_test("legacy-newer", UpgradeJournalState::Switching);
+        legacy.old_manifest = Some(v3.clone());
+        legacy.new_manifest = manifest_for_test("0.4.0");
+        write_journal_generation_for_test(&secure, 0, &legacy);
+        assert_eq!(upgrade_journal_generations(&secure).unwrap(), vec![0, 1]);
+
+        let error = recover_interrupted_upgrade(&secure).unwrap_err();
+        assert!(upgrade_journal_manifest_conflict(&error).is_some());
+        assert_eq!(format!("{error:#}"), MANIFEST_CONFLICT_MESSAGE);
+        assert_eq!(read_manifest_secure(&secure).unwrap(), Some(v3));
+        assert!(target.join(UPGRADE_JOURNAL_NAME).is_file());
+        assert!(target.join(upgrade_journal_generation_name(1)).is_file());
+
+        drop(secure);
+        std::fs::remove_dir_all(target).unwrap();
+    }
+
+    #[test]
+    fn recovery_refuses_a_stale_numbered_journal_after_an_older_installer_writes_a_newer_manifest()
+    {
+        let target = temp_test_dir("journal-conflict-older-installer");
+        std::fs::create_dir_all(&target).unwrap();
+        let secure = SecureDir::create_or_open(&target).unwrap();
+        let v1 = manifest_for_test("0.1.0");
+        let v2 = manifest_for_test("0.2.0");
+        let v3 = manifest_for_test("0.3.0");
+        write_manifest_value_secure(&secure, &v3).unwrap();
+
+        let mut numbered = journal_for_test("numbered-stale", UpgradeJournalState::FilesSwitched);
+        numbered.old_manifest = Some(v1);
+        numbered.new_manifest = v2;
+        write_journal_generation_for_test(&secure, 1, &numbered);
+
+        let error = recover_interrupted_upgrade(&secure).unwrap_err();
+        assert!(upgrade_journal_manifest_conflict(&error).is_some());
+        assert_eq!(format!("{error:#}"), MANIFEST_CONFLICT_MESSAGE);
+        assert_eq!(read_manifest_secure(&secure).unwrap(), Some(v3));
+        assert!(target.join(upgrade_journal_generation_name(1)).is_file());
+
+        drop(secure);
+        std::fs::remove_dir_all(target).unwrap();
+    }
+
+    #[test]
+    fn recovery_refuses_when_an_existing_install_manifest_is_missing() {
+        let target = temp_test_dir("journal-conflict-missing-manifest");
+        std::fs::create_dir_all(&target).unwrap();
+        let secure = SecureDir::create_or_open(&target).unwrap();
+        let mut journal = journal_for_test("missing-manifest", UpgradeJournalState::Switching);
+        journal.old_manifest = Some(manifest_for_test("0.1.0"));
+        journal.new_manifest = manifest_for_test("0.2.0");
+        write_journal_generation_for_test(&secure, 1, &journal);
+
+        let error = recover_interrupted_upgrade(&secure).unwrap_err();
+        assert!(upgrade_journal_manifest_conflict(&error).is_some());
+        assert_eq!(format!("{error:#}"), MANIFEST_CONFLICT_MESSAGE);
+        assert!(target.join(upgrade_journal_generation_name(1)).is_file());
+
+        drop(secure);
+        std::fs::remove_dir_all(target).unwrap();
+    }
+
+    #[test]
+    fn write_new_file_never_replaces_an_existing_file() {
+        let target = temp_test_dir("write-new-file-no-replace");
+        std::fs::create_dir_all(&target).unwrap();
+        let secure = SecureDir::create_or_open(&target).unwrap();
+        secure.write_new_file("file.txt", b"first").unwrap();
+        let error = secure.write_new_file("file.txt", b"second").unwrap_err();
+        assert!(
+            matches!(
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .map(|error| error.kind()),
+                Some(std::io::ErrorKind::AlreadyExists)
+            ) || format!("{error:#}").contains("exists"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read(target.join("file.txt")).unwrap(), b"first");
+
+        drop(secure);
+        std::fs::remove_dir_all(target).unwrap();
+    }
+
+    #[test]
+    fn journal_write_succeeds_when_replacing_the_previous_generation_is_denied() {
+        let target = temp_test_dir("journal-replace-denied");
+        std::fs::create_dir_all(&target).unwrap();
+        let secure = SecureDir::create_or_open(&target).unwrap();
+        write_upgrade_journal(
+            &secure,
+            &journal_for_test("first", UpgradeJournalState::Switching),
+        )
+        .unwrap();
+        let first_name = upgrade_journal_generation_name(1);
+        let held = hold_file_for_test(&secure, &first_name).unwrap();
+        assert!(
+            secure.delete_file_or_link(&first_name).is_err(),
+            "the test handle must make deleting or replacing the first generation impossible"
+        );
+
+        write_upgrade_journal(
+            &secure,
+            &journal_for_test("second", UpgradeJournalState::FilesSwitched),
+        )
+        .unwrap();
+        let first_bytes = secure.read_file(&first_name).unwrap().unwrap();
+        let first: UpgradeJournal = serde_json::from_slice(&first_bytes).unwrap();
+        assert_eq!(first.id, "first");
+        assert!(target.join(upgrade_journal_generation_name(2)).is_file());
+        let persisted = read_upgrade_journal(&secure).unwrap().unwrap();
+        assert_eq!(persisted.id, "second");
+
+        drop(held);
+        drop(secure);
+        std::fs::remove_dir_all(target).unwrap();
     }
 
     #[test]
@@ -2011,6 +2756,517 @@ mod tests {
         std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
     }
 
+    fn prepare_locked_uninstall_journal(test_name: &str) -> (PathBuf, PathBuf, std::fs::File) {
+        let target = temp_test_dir(test_name);
+        let source = test_uninstaller();
+        let mut progress = |_: &str, _: usize, _: usize| {};
+        let payload = vec![entry("ferro-ui.exe", "ui-v1")];
+        install_files(&payload, &target, &source, "0.1.0", &mut progress).unwrap();
+
+        let secure = SecureDir::create_or_open(&target).unwrap();
+        let live = read_manifest_secure(&secure).unwrap().unwrap();
+        let mut journal = journal_for_test("uninstall-cleanup", UpgradeJournalState::Switching);
+        journal.old_manifest = Some(live.clone());
+        journal.new_manifest = live;
+        journal.entries[0].target = "ferro-ui.exe".to_string();
+        write_upgrade_journal(&secure, &journal).unwrap();
+        let journal_name = upgrade_journal_generation_name(1);
+        let held = hold_file_for_test(&secure, &journal_name).unwrap();
+        assert!(
+            secure.delete_file_or_link(&journal_name).is_err(),
+            "the test handle must deny delete sharing"
+        );
+        drop(secure);
+        (target, source, held)
+    }
+
+    #[test]
+    fn uninstall_waits_for_a_locked_journal_generation_released_mid_wait() {
+        let (target, source, held) = prepare_locked_uninstall_journal("uninstall-journal-released");
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let releaser = std::thread::spawn(move || {
+            if waiting_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            drop(held);
+        });
+
+        let mut messages = Vec::new();
+        let result = {
+            let mut progress = |text: &str, done: usize, total: usize| {
+                if text.contains("Waiting for a scanner") {
+                    assert_eq!((done, total), (0, 0));
+                    let _ = waiting_tx.send(());
+                }
+                if text == "Upgrade journal files removed" {
+                    assert_eq!((done, total), (0, 0));
+                }
+                messages.push(text.to_string());
+            };
+            uninstall_now_impl(
+                &target,
+                false,
+                &mut progress,
+                test_retry_budget(Duration::from_secs(5)),
+            )
+        };
+        releaser.join().unwrap();
+        result.unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("Waiting for a scanner")),
+            "uninstall should report the journal cleanup wait: {messages:?}"
+        );
+        assert!(
+            !target.exists(),
+            "the uninstall should remove the install root"
+        );
+
+        remove_tree_if_present(&target);
+        std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn uninstall_locked_journal_generation_times_out_with_a_clear_retry_message() {
+        let (target, source, held) = prepare_locked_uninstall_journal("uninstall-journal-held");
+        let mut progress = |_: &str, _: usize, _: usize| {};
+        let error = uninstall_now_impl(
+            &target,
+            false,
+            &mut progress,
+            test_retry_budget(Duration::from_millis(250)),
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("Wait a few seconds"), "{message}");
+        assert!(message.contains("run uninstall again"), "{message}");
+        assert!(
+            target.exists(),
+            "a locked journal must leave the installation in place"
+        );
+
+        drop(held);
+        remove_tree_if_present(&target);
+        std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn uninstall_removes_every_journal_generation_after_recovery() {
+        let target = temp_test_dir("uninstall-journal-generations");
+        let source = test_uninstaller();
+        let mut progress = |_: &str, _: usize, _: usize| {};
+        let v1 = vec![entry("ferro-ui.exe", "ui-v1"), entry("old.dll", "old")];
+        install_files(&v1, &target, &source, "0.1.0", &mut progress).unwrap();
+        let v2 = vec![entry("ferro-ui.exe", "ui-v2"), entry("new.dll", "new")];
+
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = install_files_impl(
+                &v2,
+                &target,
+                &source,
+                "0.2.0",
+                &mut progress,
+                Some(FailureInjection::at(FailurePoint::CrashAfterManifest)),
+            );
+        }));
+        assert!(crashed.is_err(), "crash injection should panic");
+        let secure = SecureDir::create_or_open(&target).unwrap();
+        assert_eq!(upgrade_journal_generations(&secure).unwrap(), vec![1, 2, 3]);
+        drop(secure);
+
+        uninstall_now(&target, false, &mut progress).unwrap();
+        assert!(
+            !target.exists(),
+            "the uninstall should remove the install root"
+        );
+        assert_no_installer_artifacts(&target);
+
+        remove_tree_if_present(&target);
+        std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn conflicted_journal_uninstall_removes_all_manifest_file_sets_and_allows_reinstall() {
+        let target = temp_test_dir("journal-conflict-uninstall");
+        let source = test_uninstaller();
+        let mut progress = |_: &str, _: usize, _: usize| {};
+        let v1 = vec![
+            entry("ferro-ui.exe", "ui-v1"),
+            entry("shared.dll", "shared"),
+            entry("old-only.dll", "old"),
+        ];
+        install_files(&v1, &target, &source, "0.1.0", &mut progress).unwrap();
+
+        let secure = SecureDir::create_or_open(&target).unwrap();
+        let old_manifest = read_manifest_secure(&secure).unwrap().unwrap();
+        let mut new_files = old_manifest.files.clone();
+        new_files.retain(|file| file != "old-only.dll");
+        new_files.push("new-only.dll".to_string());
+        let new_manifest = InstallManifest {
+            version: "0.2.0".to_string(),
+            files: new_files,
+        };
+        let mut live_files = old_manifest.files.clone();
+        live_files.retain(|file| file != "old-only.dll");
+        live_files.push("live-only.dll".to_string());
+        let live_manifest = InstallManifest {
+            version: "0.3.0".to_string(),
+            files: live_files,
+        };
+        std::fs::write(target.join("new-only.dll"), b"new").unwrap();
+        std::fs::write(target.join("live-only.dll"), b"live").unwrap();
+        write_manifest_value_secure(&secure, &live_manifest).unwrap();
+
+        let mut journal = journal_for_test("conflicted", UpgradeJournalState::FilesSwitched);
+        journal.old_manifest = Some(old_manifest);
+        journal.new_manifest = new_manifest;
+        journal.entries[0].target = "shared.dll".to_string();
+        for generation in [0, 1, 2] {
+            write_journal_generation_for_test(&secure, generation, &journal);
+        }
+        drop(secure);
+
+        let backup = target.join(".ferro-backup-conflict-0.tmp");
+        std::fs::write(&backup, b"backup").unwrap();
+        std::fs::write(target.join("user-note.txt"), b"keep me").unwrap();
+
+        let error = install_files(
+            &[entry("ferro-ui.exe", "ui-fresh")],
+            &target,
+            &source,
+            "0.4.0",
+            &mut progress,
+        )
+        .unwrap_err();
+        assert!(upgrade_journal_manifest_conflict(&error).is_some());
+        assert_eq!(format!("{error:#}"), MANIFEST_CONFLICT_MESSAGE);
+        assert!(target.join("old-only.dll").is_file());
+
+        uninstall_now(&target, false, &mut progress).unwrap();
+        for file in [
+            "ferro-ui.exe",
+            "shared.dll",
+            "old-only.dll",
+            "new-only.dll",
+            "live-only.dll",
+            UNINSTALLER_NAME,
+            MANIFEST_NAME,
+        ] {
+            assert!(
+                !target.join(file).exists(),
+                "{file} should have been removed"
+            );
+        }
+        for artifact in [
+            UPGRADE_JOURNAL_NAME.to_string(),
+            upgrade_journal_generation_name(1),
+            upgrade_journal_generation_name(2),
+            ".ferro-backup-conflict-0.tmp".to_string(),
+        ] {
+            assert!(
+                !target.join(&artifact).exists(),
+                "{artifact} should have been removed"
+            );
+        }
+        assert!(installer_artifacts(&target).is_empty());
+        assert!(target.join("user-note.txt").is_file());
+
+        let fresh = install_files(
+            &[entry("ferro-ui.exe", "ui-fresh")],
+            &target,
+            &source,
+            "0.4.0",
+            &mut progress,
+        )
+        .unwrap();
+        assert_eq!(fresh.upgraded_from, None);
+        assert_eq!(
+            std::fs::read(target.join("ferro-ui.exe")).unwrap(),
+            b"ui-fresh"
+        );
+        assert!(target.join("user-note.txt").is_file());
+
+        remove_tree_if_present(&target);
+        std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn interrupted_upgrade_at_each_crash_step_recovers_from_multiple_generations() {
+        let source = test_uninstaller();
+        let cases = vec![
+            (
+                FailurePoint::CrashBackup(0),
+                vec![1],
+                UpgradeJournalState::Switching,
+                false,
+            ),
+            (
+                FailurePoint::CrashBackup(1),
+                vec![1],
+                UpgradeJournalState::Switching,
+                false,
+            ),
+            (
+                FailurePoint::CrashInstall(0),
+                vec![1, 2],
+                UpgradeJournalState::Switching,
+                false,
+            ),
+            (
+                FailurePoint::CrashInstall(1),
+                vec![1, 2],
+                UpgradeJournalState::Switching,
+                false,
+            ),
+            (
+                FailurePoint::CrashAfterFilesSwitched,
+                vec![1, 2, 3],
+                UpgradeJournalState::FilesSwitched,
+                true,
+            ),
+            (
+                FailurePoint::CrashAfterManifest,
+                vec![1, 2, 3],
+                UpgradeJournalState::FilesSwitched,
+                true,
+            ),
+        ];
+
+        for (point, expected_generations, expected_state, expect_new) in cases {
+            let target = temp_test_dir(&format!("journal-crash-{point:?}"));
+            let mut progress = |_: &str, _: usize, _: usize| {};
+            let v1 = vec![entry("ferro-ui.exe", "ui-v1"), entry("old.dll", "old")];
+            install_files(&v1, &target, &source, "0.1.0", &mut progress).unwrap();
+            let v2 = vec![entry("ferro-ui.exe", "ui-v2"), entry("new.dll", "new")];
+
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = install_files_impl(
+                    &v2,
+                    &target,
+                    &source,
+                    "0.2.0",
+                    &mut progress,
+                    Some(FailureInjection::at(point)),
+                );
+            }));
+            assert!(crashed.is_err(), "crash injection should panic");
+
+            let secure = SecureDir::create_or_open(&target).unwrap();
+            assert_eq!(
+                upgrade_journal_generations(&secure).unwrap(),
+                expected_generations,
+                "{point:?}"
+            );
+            let journal = read_upgrade_journal(&secure).unwrap().unwrap();
+            assert_eq!(journal.state, expected_state, "{point:?}");
+            recover_interrupted_upgrade(&secure).unwrap();
+            drop(secure);
+
+            if expect_new {
+                assert_eq!(
+                    std::fs::read(target.join("ferro-ui.exe")).unwrap(),
+                    b"ui-v2"
+                );
+                assert!(target.join("new.dll").is_file());
+                assert!(!target.join("old.dll").exists());
+                let manifest = crate::manifest::read_manifest(&target).unwrap().unwrap();
+                assert_eq!(manifest.version, "0.2.0");
+            } else {
+                assert_small_v1_intact(&target);
+            }
+            assert_no_installer_artifacts(&target);
+            std::fs::remove_dir_all(target).unwrap();
+        }
+        std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn legacy_journal_from_an_interrupted_upgrade_is_recovered() {
+        let target = temp_test_dir("legacy-journal-recovery");
+        let source = test_uninstaller();
+        let mut progress = |_: &str, _: usize, _: usize| {};
+        let v1 = vec![entry("ferro-ui.exe", "ui-v1"), entry("old.dll", "old")];
+        install_files(&v1, &target, &source, "0.1.0", &mut progress).unwrap();
+        let v2 = vec![entry("ferro-ui.exe", "ui-v2"), entry("new.dll", "new")];
+
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = install_files_impl(
+                &v2,
+                &target,
+                &source,
+                "0.2.0",
+                &mut progress,
+                Some(FailureInjection::at(FailurePoint::CrashInstall(1))),
+            );
+        }));
+        assert!(crashed.is_err(), "crash injection should panic");
+
+        let secure = SecureDir::create_or_open(&target).unwrap();
+        let first_generation = upgrade_journal_generation_name(1);
+        let second_generation = upgrade_journal_generation_name(2);
+        let journal_bytes = secure.read_file(&second_generation).unwrap().unwrap();
+        assert_eq!(
+            secure.delete_file_or_link(&first_generation).unwrap(),
+            DeleteFileOutcome::Deleted
+        );
+        assert_eq!(
+            secure.delete_file_or_link(&second_generation).unwrap(),
+            DeleteFileOutcome::Deleted
+        );
+        secure
+            .write_new_file(UPGRADE_JOURNAL_NAME, &journal_bytes)
+            .unwrap();
+        assert_eq!(upgrade_journal_generations(&secure).unwrap(), vec![0]);
+        let legacy = read_upgrade_journal(&secure).unwrap().unwrap();
+        assert_eq!(legacy.state, UpgradeJournalState::Switching);
+
+        recover_interrupted_upgrade(&secure).unwrap();
+        drop(secure);
+        assert_small_v1_intact(&target);
+        assert_no_installer_artifacts(&target);
+
+        std::fs::remove_dir_all(target).unwrap();
+        std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn recovery_finishes_journal_cleanup_after_an_old_generation_is_released() {
+        let target = temp_test_dir("journal-generation-cleanup-later");
+        let source = test_uninstaller();
+        let mut progress = |_: &str, _: usize, _: usize| {};
+        let v1 = vec![entry("ferro-ui.exe", "ui-v1"), entry("old.dll", "old")];
+        install_files(&v1, &target, &source, "0.1.0", &mut progress).unwrap();
+        let v2 = vec![entry("ferro-ui.exe", "ui-v2"), entry("new.dll", "new")];
+
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = install_files_impl(
+                &v2,
+                &target,
+                &source,
+                "0.2.0",
+                &mut progress,
+                Some(FailureInjection::at(FailurePoint::CrashAfterManifest)),
+            );
+        }));
+        assert!(crashed.is_err(), "crash injection should panic");
+
+        let secure = SecureDir::create_or_open(&target).unwrap();
+        let first_generation = upgrade_journal_generation_name(1);
+        let held = hold_file_for_test(&secure, &first_generation).unwrap();
+        let warnings = recover_interrupted_upgrade(&secure).unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains(&first_generation)),
+            "expected a journal cleanup warning, got {warnings:?}"
+        );
+        assert_eq!(
+            upgrade_journal_generations(&secure).unwrap(),
+            vec![1, 2, 3],
+            "cleanup must stop at the first undeletable generation so newer state cannot be lost"
+        );
+        assert_eq!(
+            std::fs::read(target.join("ferro-ui.exe")).unwrap(),
+            b"ui-v2"
+        );
+
+        drop(held);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let _ = recover_interrupted_upgrade(&secure).unwrap();
+            if upgrade_journal_generations(&secure).unwrap().is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the released journal generations should be cleaned by a later recovery run"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        drop(secure);
+        assert_no_installer_artifacts(&target);
+
+        std::fs::remove_dir_all(target).unwrap();
+        std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn fresh_install_crash_before_manifest_recovers_with_a_missing_old_manifest() {
+        let target = temp_test_dir("fresh-crash-before-manifest");
+        let source = test_uninstaller();
+        let mut progress = |_: &str, _: usize, _: usize| {};
+        let payload = vec![entry("ferro-ui.exe", "ui")];
+
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = install_files_impl(
+                &payload,
+                &target,
+                &source,
+                "0.1.0",
+                &mut progress,
+                Some(FailureInjection::at(FailurePoint::CrashAfterFilesSwitched)),
+            );
+        }));
+        assert!(crashed.is_err(), "crash injection should panic");
+
+        let secure = SecureDir::create_or_open(&target).unwrap();
+        let journal = read_upgrade_journal(&secure).unwrap().unwrap();
+        assert_eq!(journal.state, UpgradeJournalState::FilesSwitched);
+        assert_eq!(journal.old_manifest, None);
+        assert_eq!(read_manifest_secure(&secure).unwrap(), None);
+        recover_interrupted_upgrade(&secure).unwrap();
+        drop(secure);
+
+        let manifest = crate::manifest::read_manifest(&target).unwrap().unwrap();
+        assert_eq!(manifest.version, "0.1.0");
+        assert_eq!(std::fs::read(target.join("ferro-ui.exe")).unwrap(), b"ui");
+        assert_no_installer_artifacts(&target);
+
+        std::fs::remove_dir_all(target).unwrap();
+        std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn files_switched_recovery_skips_a_manifest_rewrite_when_content_already_matches() {
+        let target = temp_test_dir("recovery-skips-matching-manifest");
+        let source = test_uninstaller();
+        let mut progress = |_: &str, _: usize, _: usize| {};
+        let v1 = vec![entry("ferro-ui.exe", "ui-v1"), entry("old.dll", "old")];
+        install_files(&v1, &target, &source, "0.1.0", &mut progress).unwrap();
+        let v2 = vec![entry("ferro-ui.exe", "ui-v2"), entry("new.dll", "new")];
+
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = install_files_impl(
+                &v2,
+                &target,
+                &source,
+                "0.2.0",
+                &mut progress,
+                Some(FailureInjection::at(FailurePoint::CrashAfterManifest)),
+            );
+        }));
+        assert!(crashed.is_err(), "crash injection should panic");
+
+        let secure = SecureDir::create_or_open(&target).unwrap();
+        let held = hold_file_for_test(&secure, MANIFEST_NAME).unwrap();
+        recover_interrupted_upgrade_with_retry(
+            &secure,
+            test_retry_budget(Duration::from_millis(250)),
+        )
+        .expect("a matching live manifest must not be rewritten while it is locked");
+        drop(held);
+        assert!(upgrade_journal_generations(&secure).unwrap().is_empty());
+        drop(secure);
+
+        let manifest = crate::manifest::read_manifest(&target).unwrap().unwrap();
+        assert_eq!(manifest.version, "0.2.0");
+        assert_no_installer_artifacts(&target);
+
+        std::fs::remove_dir_all(target).unwrap();
+        std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn interrupted_switch_is_rolled_back_on_the_next_run() {
         let target = temp_test_dir("interrupted-switch");
@@ -2154,6 +3410,10 @@ mod tests {
         assert!(crashed.is_err(), "crash injection should panic");
 
         let secure = SecureDir::create_or_open(&target).unwrap();
+        assert_eq!(
+            upgrade_journal_generations(&secure).unwrap(),
+            vec![1, 2, 3, 4]
+        );
         let journal = read_upgrade_journal(&secure).unwrap().unwrap();
         assert_eq!(journal.state, UpgradeJournalState::RollingBack);
         recover_interrupted_upgrade(&secure).unwrap();
@@ -2195,7 +3455,9 @@ mod tests {
         );
         assert!(target.join("new.dll").is_file());
         assert!(!target.join("old.dll").exists());
-        assert!(!target.join(UPGRADE_JOURNAL_NAME).exists());
+        let secure = SecureDir::create_or_open(&target).unwrap();
+        assert!(upgrade_journal_generations(&secure).unwrap().is_empty());
+        drop(secure);
         let backups = installer_artifacts(&target)
             .into_iter()
             .filter(|name| name.contains(".ferro-backup-"))
