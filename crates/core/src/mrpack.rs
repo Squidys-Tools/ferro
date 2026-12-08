@@ -1134,7 +1134,7 @@ pub fn export(instance: &Instance, out: &Path, export_options: &ExportOptions) -
         for entry in walkdir::WalkDir::new(&dir).into_iter().filter_map(|e| e.ok()).filter(|e| e.file_type().is_file()) {
             let rel = entry.path().strip_prefix(&game).expect("walked inside game dir").to_path_buf();
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if !referenced.contains(&rel_str) && !rel_str.ends_with(".disabled") {
+            if !referenced.contains(&rel_str) && !content::has_disabled_suffix(&rel_str) {
                 overrides.push(rel);
             }
         }
@@ -1170,6 +1170,25 @@ mod tests {
             dir: root.join("instance"),
             config,
         }
+    }
+
+    #[test]
+    fn export_excludes_disabled_files_case_insensitively() {
+        let root = std::env::temp_dir().join(format!("ferro-mrpack-export-{}", uuid::Uuid::new_v4().simple()));
+        let inst = test_instance(&root);
+        let mods = inst.game_dir().join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::write(mods.join("x.jar"), b"enabled").unwrap();
+        std::fs::write(mods.join("x.jar.DISABLED"), b"disabled").unwrap();
+        let out = root.join("out.mrpack");
+
+        export(&inst, &out, &ExportOptions::default()).unwrap();
+
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+        let names = (0..zip.len()).map(|i| zip.by_index(i).unwrap().name().unwrap().to_string()).collect::<Vec<_>>();
+        assert!(names.iter().any(|n| n == "overrides/mods/x.jar"), "{names:?}");
+        assert!(!names.iter().any(|n| n.contains("x.jar.DISABLED") || n.contains("x.jar.disabled")), "{names:?}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

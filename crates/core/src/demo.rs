@@ -38,6 +38,10 @@ pub const MARKER: &str = ".ferro-demo";
 const HOST: &str = "https://demo.ferro.invalid";
 const GAME_VERSIONS: [&str; 6] = ["26.3", "26.2", "26.1.2", "1.21.11", "1.21.1", "1.20.1"];
 const DAY: u64 = 86_400;
+/// Fixed physical memory reported in demo mode, so memory checks are deterministic.
+pub const TOTAL_MEMORY_MB: u32 = 8192;
+/// Fixed free disk space reported in demo mode, so disk checks are deterministic too.
+pub const FREE_DISK_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Catalog {
@@ -125,14 +129,24 @@ fn pick<'a>(versions: &[&'a Version]) -> Option<&'a Version> {
 // ---------------------------------------------------------------------------------------------------------------
 // Demo-mode operations (the core calls these instead of the network)
 
-/// Installs a project (or a specific version) and its required dependencies from the catalog.
-pub fn install(cat: &Catalog, paths: &Paths, instance: &Instance, project: &str, version: Option<&str>) -> Result<ContentManifest> {
+/// Installs a project (or a specific version) and its required dependencies from the catalog. `explicit` is true
+/// when a user asked for this project itself, rather than for an update or a transitive dependency.
+pub fn install(cat: &Catalog, paths: &Paths, instance: &Instance, project: &str, version: Option<&str>, explicit: bool) -> Result<ContentManifest> {
     let mut manifest = content::sync_local(instance)?;
-    add(cat, paths, instance, &mut manifest, project, version, false)?;
+    add(cat, paths, instance, &mut manifest, project, version, if explicit { InstallCause::Explicit } else { InstallCause::Root })?;
     finish(instance, manifest)
 }
 
-fn add(cat: &Catalog, paths: &Paths, instance: &Instance, manifest: &mut ContentManifest, project: &str, version: Option<&str>, dependency: bool) -> Result<()> {
+#[derive(Clone, Copy)]
+enum InstallCause {
+    Explicit,
+    Root,
+    Dependency,
+}
+
+fn add(cat: &Catalog, paths: &Paths, instance: &Instance, manifest: &mut ContentManifest, project: &str, version: Option<&str>, cause: InstallCause) -> Result<()> {
+    let dependency = matches!(cause, InstallCause::Dependency);
+    let explicit = matches!(cause, InstallCause::Explicit);
     let p = cat.project(project)?;
     let kind = ContentKind::from_project_type(&p.hit.project_type)
         .ok_or_else(|| anyhow!("{} is a {}, not something that installs into an instance", p.hit.title, p.hit.project_type))?;
@@ -140,6 +154,11 @@ fn add(cat: &Catalog, paths: &Paths, instance: &Instance, manifest: &mut Content
         bail!("{} is a mod; vanilla instances can't load mods (create a Fabric or Quilt instance)", p.hit.title);
     }
     let existing = manifest.entries.iter().position(|e| e.project_id.as_deref() == Some(p.hit.project_id.as_str()));
+    if let Some(old) = existing.map(|i| &manifest.entries[i])
+        && old.duplicate_disabled
+    {
+        return Err(content::conflict_error(old.kind, &old.file_name));
+    }
     let v = match version {
         Some(id) => p.versions.iter().find(|v| v.id == id).ok_or_else(|| anyhow!("{} has no version {id}", p.hit.title))?,
         None => pick(&compatible(p, kind.loaders(&instance.config.loader), Some(&instance.config.minecraft)))
@@ -150,7 +169,7 @@ fn add(cat: &Catalog, paths: &Paths, instance: &Instance, manifest: &mut Content
         Some(i) => {
             let old = manifest.entries.remove(i);
             let _ = std::fs::remove_file(old.path(&game));
-            (old.dependency, old.enabled)
+            (old.dependency && (dependency || !explicit), old.enabled || (explicit && !dependency))
         }
         None => (dependency, true),
     };
@@ -160,7 +179,7 @@ fn add(cat: &Catalog, paths: &Paths, instance: &Instance, manifest: &mut Content
         std::fs::create_dir_all(store.parent().expect("store path has a parent"))?;
         std::fs::write(&store, fake_file(&p.hit.slug, &v.version_number, &p.hit.project_type))?;
     }
-    let requires: Vec<String> = v.dependencies.iter().filter(|d| d.dependency_type == DependencyType::Required).filter_map(|d| d.project_id.clone()).collect();
+    let requires: Vec<String> = content::required_dependencies(v);
     let entry = ContentEntry {
         file_name: file.filename.clone(),
         kind,
@@ -173,15 +192,17 @@ fn add(cat: &Catalog, paths: &Paths, instance: &Instance, manifest: &mut Content
         size: file.size,
         url: Some(file.url.clone()),
         enabled,
+        duplicate_disabled: false,
         dependency,
         requires: requires.clone(),
+        loaders: v.loaders.clone(),
         identified: true,
         icon_url: Some(p.hit.icon_url.clone().unwrap_or_default()),
     };
     link_from_store(&store, &entry.path(&game))?;
     manifest.entries.push(entry);
     for dep in requires {
-        add(cat, paths, instance, manifest, &dep, None, true)?;
+        add(cat, paths, instance, manifest, &dep, None, InstallCause::Dependency)?;
     }
     Ok(())
 }
@@ -194,6 +215,18 @@ fn finish(instance: &Instance, mut manifest: ContentManifest) -> Result<ContentM
 
 pub fn check_updates(cat: &Catalog, instance: &Instance) -> Result<Vec<Update>> {
     let manifest = content::sync_local(instance)?;
+    // The catalog lookup stands in for the version fetches update checks already perform; use it to backfill
+    // metadata missing from older manifests without adding any lookup for preflight.
+    let mut backfills = Vec::new();
+    for entry in &manifest.entries {
+        if let Some(project) = entry.project_id.as_deref().and_then(|id| cat.project(id).ok())
+            && let Some(version) = entry.version_id.as_deref().and_then(|id| project.versions.iter().find(|v| v.id == id))
+            && let Some(patch) = content::metadata_backfill(entry, version)
+        {
+            backfills.push(patch);
+        }
+    }
+    content::save_metadata_backfills(instance, &backfills)?;
     let mut updates = Vec::new();
     for e in &manifest.entries {
         let Some(p) = e.project_id.as_deref().and_then(|id| cat.project(id).ok()) else { continue };
@@ -209,6 +242,7 @@ pub fn check_updates(cat: &Catalog, instance: &Instance) -> Result<Vec<Update>> 
                     current: e.version_number.clone(),
                     new_version_id: v.id.clone(),
                     new_version_number: v.version_number.clone(),
+                    duplicate_disabled: e.duplicate_disabled,
                 });
             }
         }
@@ -216,16 +250,38 @@ pub fn check_updates(cat: &Catalog, instance: &Instance) -> Result<Vec<Update>> 
     Ok(updates)
 }
 
-pub fn apply_updates(cat: &Catalog, paths: &Paths, instance: &Instance, progress: &ProgressFn) -> Result<ContentManifest> {
+pub fn apply_updates(cat: &Catalog, paths: &Paths, instance: &Instance, progress: &ProgressFn) -> Result<content::UpdateReport> {
     let updates = check_updates(cat, instance)?;
     let mut manifest = content::sync_local(instance)?;
     let total = updates.len() as u64;
+    let mut skipped = Vec::new();
     for (i, u) in updates.iter().enumerate() {
         progress("updating", i as u64, total);
-        add(cat, paths, instance, &mut manifest, &u.project_id, Some(&u.new_version_id), false)?;
+        if u.duplicate_disabled {
+            skipped.push(content::SkippedUpdate {
+                file_name: u.file_name.clone(),
+                title: u.title.clone(),
+                kind: u.kind,
+                project_id: u.project_id.clone(),
+                reason: content::conflict_message(u.kind, &u.file_name),
+            });
+            continue;
+        }
+        match add(cat, paths, instance, &mut manifest, &u.project_id, Some(&u.new_version_id), InstallCause::Root) {
+            Ok(()) => {}
+            Err(e) if content::is_content_conflict(&e) => skipped.push(content::SkippedUpdate {
+                file_name: u.file_name.clone(),
+                title: u.title.clone(),
+                kind: u.kind,
+                project_id: u.project_id.clone(),
+                reason: e.to_string(),
+            }),
+            Err(e) => return Err(e),
+        }
     }
     progress("updating", total, total);
-    finish(instance, manifest)
+    let manifest = finish(instance, manifest)?;
+    Ok(content::UpdateReport { manifest, skipped })
 }
 
 /// A modpack from the catalog becomes a new instance with its mods.
@@ -270,7 +326,7 @@ pub fn install_modpack(cat: &Catalog, paths: &Paths, project: &str, version: Opt
     let mut manifest = ContentManifest::default();
     for (i, m) in mods.iter().enumerate() {
         progress("modpack files", i as u64, mods.len() as u64);
-        add(cat, paths, &instance, &mut manifest, m, None, false)?;
+        add(cat, paths, &instance, &mut manifest, m, None, InstallCause::Root)?;
     }
     progress("modpack files", mods.len() as u64, mods.len() as u64);
     finish(&instance, manifest)?;
@@ -297,6 +353,8 @@ pub(crate) fn sync_catalog(cat: &Catalog, instance: &Instance) -> Result<Content
             entry.project_id = Some(project.hit.project_id.clone());
             entry.version_id = Some(version.id.clone());
             entry.version_number = Some(version.version_number.clone());
+            entry.loaders = version.loaders.clone();
+            entry.requires = content::required_dependencies(version);
             entry.title = project.hit.title.clone();
             entry.url = Some(file.url.clone());
             entry.icon_url = project.hit.icon_url.clone();
@@ -487,7 +545,7 @@ pub(crate) fn apply_modpack_update(cat: &Catalog, paths: &Paths, instance: &Inst
     for dep in new_projects.iter().filter(|dep| !conflicts.contains(*dep)) { remove_project(&mut manifest, &game, dep); }
     progress("updating modpack", 0, new_projects.len() as u64);
     for (i, dep) in new_projects.iter().filter(|dep| !conflicts.contains(*dep)).enumerate() {
-        add(cat, paths, &updated, &mut manifest, dep, None, false)?;
+        add(cat, paths, &updated, &mut manifest, dep, None, InstallCause::Root)?;
         progress("updating modpack", (i + 1) as u64, new_projects.len() as u64);
     }
     loop {
@@ -579,7 +637,7 @@ pub async fn launch(cat: &Catalog, instance: &Instance, server: Option<&ServerAd
         .spawn()
         .context("starting the demo game process")?;
     let prepare_ms = (spawn - start).as_millis() as u64;
-    Ok(Launched { child, timings: Timings { fast_path: false, prepare_ms, spawn_ms: spawn.elapsed().as_millis() as u64 } })
+    Ok(Launched { child, timings: Timings { fast_path: false, prepare_ms, spawn_ms: spawn.elapsed().as_millis() as u64 }, check: None })
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -701,9 +759,6 @@ pub fn java_detection_input(paths: &Paths) -> DetectionInput {
     }
 }
 
-fn microsoft_demo_java(paths: &Paths) -> PathBuf {
-    paths.root.join("demo").join("system-java").join("java-home").join("microsoft-jdk-25").join("bin").join("javaw.exe")
-}
 
 /// Demo repair is deterministic regeneration: missing files return and changed bytes are overwritten.
 pub fn repair_runtime(paths: &Paths, component: &str, progress: &ProgressFn) -> Result<()> {
@@ -722,7 +777,7 @@ fn write_launch_plan(paths: &Paths, instance: &Instance) -> Result<()> {
         .clone()
         .unwrap_or_else(|| paths.runtimes().join(&requirement.component).join("bin").join("javaw.exe"));
     let plan = LaunchPlan {
-        key: "demo".into(),
+        key: crate::launch::plan_key(instance),
         java: java.clone(),
         java_major: requirement.major_version,
         main_class: "ferro.demo.Game".into(),
@@ -1372,6 +1427,7 @@ fn generate_instances(paths: &Paths, cat: &Catalog) -> Result<usize> {
         Plan { name: "Old School", minecraft: "1.8.9", loader: None, content: vec![], older: 0, disabled: 0, played: Some((730, 150.0, 210)), modpack: None },
         Plan { name: "Snapshot Testing", minecraft: "26.4-snapshot-2", loader: None, content: vec![], older: 0, disabled: 0, played: Some((0, 0.4, 1)), modpack: None },
         Plan { name: "Custom Java", minecraft: "26.3", loader: Some(LoaderKind::Quilt), content: mods_for(LoaderKind::Quilt, "26.3", 5, 4), older: 0, disabled: 0, played: Some((7, 2.0, 4)), modpack: None },
+        Plan { name: "Memory Hog", minecraft: "26.3", loader: None, content: vec![], older: 0, disabled: 0, played: Some((5, 1.2, 3)), modpack: None },
         Plan { name: "A", minecraft: "26.3", loader: None, content: vec![], older: 0, disabled: 0, played: None, modpack: None },
         Plan { name: "", minecraft: "", loader: None, content: vec![], older: 0, disabled: 0, played: Some((3, 18.5, 27)), modpack: Some("skyblock-remastered") },
         Plan { name: "", minecraft: "", loader: None, content: vec![], older: 0, disabled: 0, played: None, modpack: Some("kitchen-sink") },
@@ -1408,7 +1464,7 @@ fn generate_instances(paths: &Paths, cat: &Catalog) -> Result<usize> {
             "Survival Plus" | "Shader Showcase" | "Mod Hoarder" => Some("Survival"),
             "Creative Builds" | "The Extremely Long Instance Name That Keeps Going To Test Truncation Everywhere In The Launcher" => Some("Creative"),
             "Speedrun Practice" | "Old School" => Some("Challenges"),
-            "Crash Test" | "Snapshot Testing" | "Custom Java" => Some("Testing"),
+            "Crash Test" | "Snapshot Testing" | "Custom Java" | "Memory Hog" => Some("Testing"),
             _ if instance.config.modpack.is_some() => Some("Modpacks"),
             _ => None,
         };
@@ -1425,7 +1481,7 @@ fn generate_instances(paths: &Paths, cat: &Catalog) -> Result<usize> {
             if options.is_empty() {
                 continue;
             }
-            add(cat, paths, &instance, &mut manifest, slug, version, false)?;
+            add(cat, paths, &instance, &mut manifest, slug, version, InstallCause::Root)?;
         }
         let manifest = finish(&instance, manifest)?;
         let disable: Vec<(ContentKind, String)> =
@@ -1451,15 +1507,34 @@ fn extras(paths: &Paths, cat: &Catalog, instance: &Instance, played: bool) -> Re
     let game = instance.game_dir();
     let name = instance.config.name.clone();
     match name.as_str() {
+        "Survival Plus" => {
+            let updates = check_updates(cat, &instance)?;
+            let manifest = content::list(&instance);
+            if let Some(entry) = manifest.entries.iter().find(|e| {
+                e.kind == ContentKind::Mod && e.enabled && !e.dependency && !updates.iter().any(|u| u.kind == e.kind && u.file_name == e.file_name)
+            }) {
+                let source = entry.path(&game);
+                let conflict = game.join(entry.kind.dir()).join(format!("{}.disabled", entry.file_name));
+                std::fs::copy(source, conflict)?;
+            }
+        }
         "Custom Java" => {
             instance.config.java = JavaSettings {
-                path: Some(microsoft_demo_java(paths)),
+                // Deliberately too old for Minecraft 26.3 (which asks for Java 25), so pre-launch checks have a
+                // deterministic custom-Java case. The picker still offers the newer Microsoft and Azul installs.
+                path: Some(paths.root.join("demo").join("system-java").join("registry").join("eclipse-adoptium").join("jdk-17").join("bin").join("javaw.exe")),
                 memory_min_mb: 2048,
                 memory_max_mb: 8192,
                 extra_args: vec!["-XX:+UseZGC".into(), "-XX:+ZGenerational".into()],
                 class_data_sharing: false,
             };
             instance.config.window = Some(Resolution { width: 1920, height: 1080 });
+            instance.save()?;
+        }
+        "Memory Hog" => {
+            // Hand-edited settings can bypass the settings form's clamp. The demo reports a fixed 8 GB of RAM,
+            // so this deterministically trips the memory-above-physical-RAM check.
+            instance.config.java.memory_max_mb = 12_288;
             instance.save()?;
         }
         "Crash Test" => {
@@ -2028,12 +2103,29 @@ mod tests {
         let survival = instances.iter().find(|i| i.config.name == "Survival Plus").unwrap();
         assert_eq!(crate::servers::list(survival).unwrap().len(), 4);
         assert!(!server_status("offline.demo.net").online);
+        let synced = content::sync_local(survival).unwrap();
+        assert_eq!(synced.entries.iter().filter(|e| e.duplicate_disabled).count(), 1, "Survival Plus exercises one conflicted pair");
+        let silent: ProgressFn = std::sync::Arc::new(|_, _, _| {});
+        let cat = Catalog::load(&paths).unwrap();
+        let target = check_updates(&cat, survival).unwrap().into_iter().find(|u| !u.duplicate_disabled).expect("an updatable mod");
+        let enabled = survival.game_dir().join(target.kind.dir()).join(&target.file_name);
+        std::fs::copy(&enabled, survival.game_dir().join(target.kind.dir()).join(format!("{}.disabled", target.file_name))).unwrap();
+        assert!(check_updates(&cat, survival).unwrap().iter().any(|u| u.file_name == target.file_name && u.duplicate_disabled));
+        let disabled = survival.game_dir().join(target.kind.dir()).join(format!("{}.disabled", target.file_name));
+        let enabled_before = std::fs::read(&enabled).unwrap();
+        let disabled_before = std::fs::read(&disabled).unwrap();
+        let err = install(&cat, &paths, survival, &target.project_id, Some(&target.new_version_id), false).unwrap_err();
+        assert!(err.to_string().contains("Both "), "{err:#}");
+        assert_eq!(std::fs::read(&enabled).unwrap(), enabled_before);
+        assert_eq!(std::fs::read(&disabled).unwrap(), disabled_before);
+        let report = apply_updates(&cat, &paths, survival, &silent).unwrap();
+        assert!(report.skipped.iter().any(|u| u.file_name == target.file_name && u.reason.contains("Both ")), "{:?}", report.skipped.iter().map(|u| (&u.file_name, &u.reason)).collect::<Vec<_>>());
+        assert!(enabled.exists() && survival.game_dir().join(target.kind.dir()).join(format!("{}.disabled", target.file_name)).exists());
         let hoarder = instances.iter().find(|i| i.config.name == "Mod Hoarder").unwrap();
         assert!(content::list(hoarder).entries.len() > 100);
         assert_eq!(crate::saves::worlds(hoarder).iter().find(|w| w.name == "New World").map(|w| w.backup_count), Some(2));
         // The content on disk matches the manifest, so a local sync keeps every entry.
         assert_eq!(content::sync_local(hoarder).unwrap().entries.len(), content::list(hoarder).entries.len());
-        let cat = Catalog::load(&paths).unwrap();
         assert!(!check_updates(&cat, hoarder).unwrap().is_empty(), "some content is one version behind");
         assert!(cat.search("", "mod", Some("26.3"), &["fabric"], 0, 20).total_hits > 50);
         // Crash Test's log explains its crash, and the fix (installing the library) is offered.
@@ -2041,8 +2133,36 @@ mod tests {
         let problems = crate::logs::read(crash, "logs/game-output.log", 0).unwrap().problems;
         assert!(problems.iter().any(|p| p.action == Some(crate::logs::Action::InstallProject { project_id: "loom-api".into(), name: "Loom API".into() })));
         assert!(crate::logs::list(crash).iter().any(|s| s.kind == "crash"));
-        install(&cat, &paths, crash, "loom-api", None).unwrap();
+        // The pre-launch demo cases are deterministic: an old custom Java, too much memory for the fixed fake
+        // 8 GB machine, and Crash Test's missing required library.
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let core = crate::Core::new(Some(paths.root.clone())).unwrap();
+        let missing = runtime.block_on(core.launch_check("crash-test")).unwrap();
+        assert!(missing.problems.iter().any(|p| p.id == crate::preflight::CheckId::MissingModDependency));
+        install(&cat, &paths, crash, "loom-api", None, true).unwrap();
         assert!(missing_requirements(&cat, &content::list(crash)).is_empty(), "installing the library fixes the crash");
+        let loom = content::list(crash).entries.into_iter().find(|e| e.project_id.as_deref() == Some("loom-api")).expect("loom installed");
+        content::set_enabled(crash, loom.kind, &loom.file_name, false).unwrap();
+        install(&cat, &paths, crash, "loom-api", None, true).unwrap();
+        let loom = content::list(crash).entries.into_iter().find(|e| e.project_id.as_deref() == Some("loom-api")).expect("loom still installed");
+        assert!(loom.enabled, "an explicit reinstall re-enables the requested project");
+        content::set_enabled(crash, loom.kind, &loom.file_name, false).unwrap();
+        let dependent = content::list(crash)
+            .entries
+            .into_iter()
+            .find(|e| e.project_id.as_deref() != Some("loom-api") && e.requires.iter().any(|r| r == "loom-api"))
+            .expect("a demo mod requires loom");
+        install(&cat, &paths, crash, dependent.project_id.as_deref().unwrap(), None, true).unwrap();
+        let loom = content::list(crash).entries.into_iter().find(|e| e.project_id.as_deref() == Some("loom-api")).expect("loom still installed");
+        assert!(!loom.enabled, "a transitive dependency keeps the user's disabled state");
+        install(&cat, &paths, crash, "loom-api", None, true).unwrap();
+        assert!(missing_requirements(&cat, &content::list(crash)).is_empty(), "explicitly installing it again fixes the crash");
+
+        let custom = runtime.block_on(core.launch_check("custom-java")).unwrap();
+        assert!(custom.problems.iter().any(|p| p.id == crate::preflight::CheckId::JavaTooOld));
+        let hog = runtime.block_on(core.launch_check("memory-hog")).unwrap();
+        assert!(hog.problems.iter().any(|p| p.id == crate::preflight::CheckId::MemoryAboveRam));
+        assert!(runtime.block_on(core.launch_check("empty-instance")).unwrap().problems.is_empty(), "a healthy instance launches without a dialog");
 
         // Java management is fully exercised offline: every Mojang runtime and five system-style installs.
         for component in ["java-runtime-epsilon", "java-runtime-delta", "java-runtime-gamma", "java-runtime-beta", "java-runtime-alpha", "jre-legacy"] {
@@ -2070,7 +2190,6 @@ mod tests {
         let update = check_modpack_update(&cat, kitchen).unwrap().expect("generated kitchen sink is behind");
         assert!(update.changes.iter().any(|c| c.action == ChangeAction::Add));
         assert!(update.changes.iter().any(|c| c.action == ChangeAction::Remove));
-        let silent: ProgressFn = std::sync::Arc::new(|_, _, _| {});
         let updated = apply_modpack_update(&cat, &paths, kitchen, &update.new_version_id, &silent).unwrap();
         assert_eq!(updated.config.modpack.as_ref().unwrap().version, update.new_version_number);
         assert!(user_mod.exists(), "a mod the user added is kept");

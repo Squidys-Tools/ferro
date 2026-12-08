@@ -65,9 +65,10 @@ pub struct Timings {
 pub struct Launched {
     pub child: Child,
     pub timings: Timings,
+    pub check: Option<crate::preflight::LaunchCheck>,
 }
 
-fn plan_key(instance: &Instance) -> String {
+pub(crate) fn plan_key(instance: &Instance) -> String {
     let c = &instance.config;
     serde_json::to_string(&(PLAN_FORMAT, &c.minecraft, &c.loader, &c.java, &c.window, &instance.dir)).expect("serializable")
 }
@@ -136,7 +137,7 @@ pub async fn launch(
         .spawn()
         .with_context(|| format!("starting {}", plan.java.display()))?;
 
-    Ok(Launched { child, timings: Timings { fast_path, prepare_ms, spawn_ms: spawn_start.elapsed().as_millis() as u64 } })
+    Ok(Launched { child, timings: Timings { fast_path, prepare_ms, spawn_ms: spawn_start.elapsed().as_millis() as u64 }, check: None })
 }
 
 fn is_present(f: &FileCheck) -> bool {

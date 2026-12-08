@@ -289,6 +289,14 @@ pub struct Meta<'a> {
     pub paths: &'a Paths,
 }
 
+/// Reads the already-cached vanilla metadata for `minecraft` without refreshing or downloading anything.
+/// Pre-launch checks use this because a missing cache means "unknown", not a reason to touch the network.
+pub fn cached_vanilla(paths: &Paths, minecraft: &str) -> Option<VersionJson> {
+    let manifest: Manifest = read_json(&paths.meta().join("version_manifest_v2.json")).ok()?;
+    let entry = manifest.find(minecraft).ok()?;
+    read_json(&paths.meta().join("versions").join(format!("{}.json", entry.id))).ok()
+}
+
 impl Meta<'_> {
     pub async fn manifest(&self, refresh: bool) -> Result<Manifest> {
         let path = self.paths.meta().join("version_manifest_v2.json");
@@ -579,5 +587,25 @@ mod tests {
         let names: Vec<_> = merged.libraries.iter().map(|l| l.name.as_str()).collect();
         assert_eq!(names, ["org.ow2.asm:asm:9.10.1", "com.mojang:brigadier:1"]);
         assert_eq!(merged.main_class.as_deref(), Some("knot"));
+    }
+
+
+    #[test]
+    fn cached_vanilla_reads_only_complete_local_metadata() {
+        let root = std::env::temp_dir().join(format!("ferro-meta-cache-{}", uuid::Uuid::new_v4().simple()));
+        let paths = crate::paths::Paths { root: root.clone() };
+        assert!(cached_vanilla(&paths, "26.3").is_none());
+
+        let manifest = Manifest {
+            latest: Latest { release: "26.3".into(), snapshot: "26.4-snapshot-2".into() },
+            versions: vec![ManifestEntry { id: "26.3".into(), kind: "release".into(), url: "https://example.invalid/version.json".into(), sha1: "00".into(), release_time: String::new() }],
+        };
+        write_json(&paths.meta().join("version_manifest_v2.json"), &manifest).unwrap();
+        assert!(cached_vanilla(&paths, "26.3").is_none(), "the version json itself is missing");
+
+        let version = VersionJson { id: "26.3".into(), java_version: Some(JavaVersion { component: "java-runtime-epsilon".into(), major_version: 25 }), ..Default::default() };
+        write_json(&paths.meta().join("versions").join("26.3.json"), &version).unwrap();
+        assert_eq!(cached_vanilla(&paths, "26.3").unwrap().java_version.unwrap().major_version, 25);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

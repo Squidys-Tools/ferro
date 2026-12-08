@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{self, Account, AccountStore, DeviceCode};
-use crate::content::{self, ContentKind, ContentManifest, Update};
+use crate::content::{self, ContentKind, ContentManifest, Update, UpdateReport};
 use crate::demo::{self, Catalog};
 use crate::diagnostics::{self, DiagnosticsReport, ErrorLog};
 use crate::duplicate;
@@ -27,10 +27,38 @@ use crate::skins::{self, SkinEntry, SkinLibrary, SkinModel};
 use crate::modrinth::{Modrinth, SearchFilter, SearchResults, Version};
 use crate::mrpack::{self, ExportOptions, ModpackUpdate};
 use crate::paths::Paths;
+use crate::preflight::{self, JavaFacts, JavaSource, LaunchCheck, ModFacts};
 use crate::settings::{self, InstanceChanges};
 
 /// Folder inside `instances/` that deleted instances are moved to before removal.
 const TRASH: &str = ".trash";
+
+
+fn is_java_executable(path: &std::path::Path) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    name == "java.exe" || name == "javaw.exe"
+}
+
+fn valid_launch_plan(instance: &Instance) -> Option<launch::LaunchPlan> {
+    crate::meta::read_json::<launch::LaunchPlan>(&instance.plan_path())
+        .ok()
+        .filter(|plan| plan.key == launch::plan_key(instance))
+}
+
+fn cached_java_requirement(paths: &Paths, demo: bool, minecraft: &str) -> Option<JavaVersion> {
+    if demo {
+        return demo::java_requirement(minecraft).ok();
+    }
+    crate::meta::cached_vanilla(paths, minecraft)
+        .map(|version| version.java_version.unwrap_or(JavaVersion { component: "jre-legacy".into(), major_version: 8 }))
+}
+
+fn runtime_component(paths: &Paths, java: &std::path::Path) -> Option<String> {
+    let runtime = java.parent()?.parent()?;
+    (runtime.parent() == Some(paths.runtimes().as_path()))
+        .then(|| runtime.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .flatten()
+}
 
 /// Launcher-wide settings from `<root>/config.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -399,20 +427,69 @@ impl Core {
         Ok(())
     }
 
-    pub async fn launch(&self, instance: &str, account: Option<&str>, server: Option<&str>, verify: Verify, progress: &ProgressFn) -> Result<Launched> {
+    /// Runs the offline pre-launch checks for one instance. Every fact is local: the Java requirement comes from
+    /// a valid launch plan or already-cached metadata, content is reconciled with the filesystem without writes,
+    /// and unknown facts skip their check instead of touching the network.
+    pub async fn launch_check(&self, id: &str) -> Result<LaunchCheck> {
+        let instance = self.instance(id)?;
+        let plan = valid_launch_plan(&instance);
+        let cached_requirement = cached_java_requirement(&self.paths, self.demo.is_some(), &instance.config.minecraft);
+        let required_java_major = plan.as_ref().map(|p| p.java_major).or(cached_requirement.as_ref().map(|r| r.major_version));
+        let java = match &instance.config.java.path {
+            Some(path) => {
+                // Launch spawns this path verbatim, so only that exact java.exe/javaw.exe file is usable. Demo roots
+                // additionally stay self-contained and treat host paths as unavailable.
+                let contained = self.demo.is_none() || std::path::absolute(path).is_ok_and(|p| p.starts_with(&self.paths.root));
+                let present = contained && is_java_executable(path) && path.is_file();
+                let install = present.then(|| java_manage::inspect_java(path, "Instance setting")).flatten();
+                JavaFacts {
+                    source: JavaSource::Custom { path: path.clone(), present },
+                    major: install.and_then(|i| (i.major > 0).then_some(i.major)),
+                }
+            }
+            None => {
+                let component = cached_requirement
+                    .as_ref()
+                    .map(|r| r.component.clone())
+                    .or_else(|| plan.as_ref().and_then(|p| runtime_component(&self.paths, &p.java)))
+                    .unwrap_or_else(|| "managed runtime".into());
+                let exe = plan
+                    .as_ref()
+                    .map(|p| p.java.clone())
+                    .or_else(|| cached_requirement.as_ref().map(|r| self.paths.runtimes().join(&r.component).join("bin").join("javaw.exe")));
+                let (installed, major) = match exe.as_ref() {
+                    Some(exe) => {
+                        let install = java_manage::inspect_java(exe, "Mojang runtime");
+                        (exe.is_file(), install.and_then(|i| (i.major > 0).then_some(i.major)))
+                    }
+                    None => (false, None),
+                };
+                JavaFacts { source: JavaSource::Managed { component, installed }, major }
+            }
+        };
+        let manifest = content::reconcile_for_preflight(&instance)?;
+        let mut project_names = BTreeMap::new();
+        if let Some(cat) = &self.demo {
+            project_names.extend(cat.projects.iter().map(|p| (p.hit.project_id.clone(), p.hit.title.clone())));
+        }
+        let facts = preflight::LaunchFacts {
+            required_java_major,
+            java,
+            memory_min_mb: instance.config.java.memory_min_mb,
+            memory_max_mb: instance.config.java.memory_max_mb,
+            total_memory_mb: self.physical_memory_mb(),
+            instance_loader: instance.config.loader.clone(),
+            minecraft: instance.config.minecraft.clone(),
+            mods: manifest.entries.iter().filter_map(ModFacts::from_entry).collect(),
+            free_disk_bytes: self.free_disk_bytes(),
+            project_names,
+        };
+        Ok(preflight::evaluate(&facts))
+    }
+
+    pub async fn launch(&self, instance: &str, account: Option<&str>, server: Option<&str>, verify: Verify, ignore_checks: bool, progress: &ProgressFn) -> Result<Launched> {
         let requested = instance::find(&self.paths, instance)?;
         let server = server.map(servers::ServerAddress::parse).transpose()?;
-        let client_id = self.msa_client_id();
-        let auth = {
-            let _guard = self.accounts_lock.lock().await;
-            let mut store = AccountStore::load(&self.paths)?;
-            let account = store.select(account)?;
-            let (auth, changed) = auth::launch_auth(self.http(), client_id.as_deref(), account).await?;
-            if changed {
-                store.save(&self.paths)?;
-            }
-            auth
-        };
         let instance_lock = self.instance_lock(&requested.id);
         let _instance_guard = instance_lock.lock().await;
         let instance = instance::find(&self.paths, &requested.id)?;
@@ -429,12 +506,37 @@ impl Core {
         } else {
             instance
         };
+        let mut check = None;
+        if !ignore_checks {
+            let gathered = self.launch_check(&instance.id).await?;
+            if gathered.has_blocking() {
+                return Err(preflight::LaunchCheckError {
+                    instance_id: instance.id.clone(),
+                    instance_name: instance.config.name.clone(),
+                    check: gathered,
+                }
+                .into());
+            }
+            check = Some(gathered);
+        }
+        let client_id = self.msa_client_id();
+        let auth = {
+            let _guard = self.accounts_lock.lock().await;
+            let mut store = AccountStore::load(&self.paths)?;
+            let account = store.select(account)?;
+            let (auth, changed) = auth::launch_auth(self.http(), client_id.as_deref(), account).await?;
+            if changed {
+                store.save(&self.paths)?;
+            }
+            auth
+        };
         let mut launched = if let Some(cat) = &self.demo {
             demo::launch(cat, &instance, server.as_ref(), progress).await?
         } else {
             let _storage = self.storage_lock.read().await;
             launch::launch(self.http(), &self.paths, &instance, &auth, server.as_ref(), verify, progress).await?
         };
+        launched.check = check;
         let pid = launched.child.id();
         if let Err(e) = instance::note_launch(&instance, pid) {
             let _ = launched.child.kill();
@@ -484,7 +586,7 @@ impl Core {
             let _storage = self.storage_lock.read().await;
             let _guard = self.content_lock.lock().await;
             match &self.demo {
-                Some(cat) => demo::install(cat, &self.paths, &instance, project, version)?,
+                Some(cat) => demo::install(cat, &self.paths, &instance, project, version, true)?,
                 None => content::install(self.http(), &self.paths, &instance, Some(project), version, true, progress).await?,
             }
         };
@@ -517,9 +619,9 @@ impl Core {
         }
     }
 
-    pub async fn apply_updates(&self, instance: &str, progress: &ProgressFn) -> Result<ContentManifest> {
+    pub async fn apply_updates(&self, instance: &str, progress: &ProgressFn) -> Result<UpdateReport> {
         let instance = self.instance(instance)?;
-        let manifest = {
+        let report = {
             let _storage = self.storage_lock.read().await;
             let _guard = self.content_lock.lock().await;
             match &self.demo {
@@ -528,7 +630,7 @@ impl Core {
             }
         };
         self.clean_store().await?;
-        Ok(manifest)
+        Ok(report)
     }
 
     /// Applies one update; dependencies stay dependencies.
@@ -538,7 +640,7 @@ impl Core {
             let _storage = self.storage_lock.read().await;
             let _guard = self.content_lock.lock().await;
             match &self.demo {
-                Some(cat) => demo::install(cat, &self.paths, &instance, project, Some(version))?,
+                Some(cat) => demo::install(cat, &self.paths, &instance, project, Some(version), false)?,
                 None => content::install(self.http(), &self.paths, &instance, Some(project), Some(version), false, progress).await?,
             }
         };
@@ -814,8 +916,18 @@ impl Core {
         tokio::task::spawn_blocking(move || java_manage::remove_runtime(&paths, &component)).await?
     }
 
+    fn physical_memory_mb(&self) -> Option<u32> {
+        if self.demo.is_some() { Some(demo::TOTAL_MEMORY_MB) } else { crate::win::physical_memory_mb() }
+    }
+
+    /// RAM ceiling used by settings forms and import clamping. The fallback exists only for those clamps;
+    /// preflight uses `physical_memory_mb` and skips RAM comparisons when Windows cannot answer.
     pub fn total_memory_mb(&self) -> u32 {
-        crate::win::total_memory_mb()
+        self.physical_memory_mb().unwrap_or(8192)
+    }
+
+    fn free_disk_bytes(&self) -> Option<u64> {
+        if self.demo.is_some() { Some(demo::FREE_DISK_BYTES) } else { crate::win::free_disk_bytes(&self.paths.root) }
     }
 
     pub fn logs(&self, id: &str) -> Result<Vec<logs::LogSource>> {
@@ -1036,6 +1148,10 @@ mod tests {
     }
 
     fn plant_pending_rollback(instance: &Instance, rel: &str) -> (PathBuf, PathBuf, Vec<u8>) {
+        plant_pending_rollback_state(instance, rel, false)
+    }
+
+    fn plant_pending_rollback_state(instance: &Instance, rel: &str, target_missing: bool) -> (PathBuf, PathBuf, Vec<u8>) {
         let backup = instance.dir.join(".pack-update-test");
         let journal = instance.dir.join(".pack-update-test.journal");
         let target = instance.game_dir().join(rel);
@@ -1043,7 +1159,11 @@ mod tests {
         let backup_file = backup.join("files").join(rel);
         std::fs::create_dir_all(backup_file.parent().unwrap()).unwrap();
         std::fs::write(&backup_file, &original).unwrap();
-        std::fs::write(&target, b"partial replacement").unwrap();
+        if target_missing {
+            std::fs::remove_file(&target).unwrap();
+        } else {
+            std::fs::write(&target, b"partial replacement").unwrap();
+        }
         let journal_json = serde_json::json!({
             "committed": false,
             "files": [[rel, true]],
@@ -1060,6 +1180,177 @@ mod tests {
             .status();
         let _ = launched.child.kill();
         let _ = launched.child.wait();
+    }
+
+
+    fn preflight_test_instance(root: &std::path::Path, id: &str) -> Instance {
+        let config = InstanceConfig {
+            name: id.into(),
+            minecraft: "26.3".into(),
+            loader: Loader::Fabric { version: "0.20.1".into() },
+            java: Default::default(),
+            window: None,
+            modpack: None,
+            group: None,
+            created: 0,
+        };
+        let instance = Instance { id: id.into(), dir: root.join("instances").join(id), config };
+        instance.save().unwrap();
+        instance
+    }
+
+    fn write_fake_java(home: &std::path::Path, version: &str, javaw: bool) {
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("java.exe"), b"java").unwrap();
+        if javaw {
+            std::fs::write(bin.join("javaw.exe"), b"javaw").unwrap();
+        }
+        std::fs::write(home.join("release"), format!("JAVA_VERSION=\"{version}\"\nIMPLEMENTOR=\"test\"\nOS_ARCH=\"x86_64\"\n")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn launch_check_without_metadata_cache_skips_java_checks_without_error() {
+        let root = std::env::temp_dir().join(format!("ferro-preflight-no-meta-{}", uuid::Uuid::new_v4().simple()));
+        preflight_test_instance(&root, "plain");
+        let core = Core::new(Some(root.clone())).unwrap();
+
+        let check = core.launch_check("plain").await.unwrap();
+        assert!(
+            check.problems.iter().all(|p| !matches!(p.id, preflight::CheckId::JavaMissing | preflight::CheckId::JavaTooOld)),
+            "missing metadata means the Java requirement is unknown, not an error or a problem: {:?}",
+            check.problems
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn launch_check_uses_java_requirement_from_a_valid_launch_plan() {
+        let root = std::env::temp_dir().join(format!("ferro-preflight-plan-{}", uuid::Uuid::new_v4().simple()));
+        let mut instance = preflight_test_instance(&root, "planned");
+        let home = root.join("java17");
+        write_fake_java(&home, "17.0.13", true);
+        let javaw = home.join("bin").join("javaw.exe");
+        instance.config.java.path = Some(javaw.clone());
+        instance.save().unwrap();
+        let plan = launch::LaunchPlan {
+            key: launch::plan_key(&instance),
+            java: javaw,
+            java_major: 25,
+            main_class: "test.Main".into(),
+            jvm_args: vec![],
+            game_args: vec![],
+            quick_play_multiplayer: false,
+            natives: vec![],
+            check: vec![],
+        };
+        crate::meta::write_json(&instance.plan_path(), &plan).unwrap();
+        let core = Core::new(Some(root.clone())).unwrap();
+
+        let check = core.launch_check("planned").await.unwrap();
+        assert!(check.problems.iter().any(|p| p.id == preflight::CheckId::JavaTooOld), "{:?}", check.problems);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn launch_check_reconciles_deleted_disabled_and_unknown_mod_files() {
+        let root = std::env::temp_dir().join(format!("ferro-preflight-content-{}", uuid::Uuid::new_v4().simple()));
+        let instance = preflight_test_instance(&root, "mods");
+        let mods = instance.game_dir().join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::write(mods.join("dependent.jar"), b"dependent").unwrap();
+        std::fs::write(mods.join("library.jar"), b"library").unwrap();
+        let entry = |file_name: &str, project: &str, requires: &[&str]| content::ContentEntry {
+            file_name: file_name.into(),
+            title: file_name.into(),
+            project_id: Some(project.into()),
+            sha1: "00".into(),
+            loaders: vec!["fabric".into()],
+            requires: requires.iter().map(|r| r.to_string()).collect(),
+            identified: true,
+            ..content::blank(content::ContentKind::Mod)
+        };
+        content::save(&instance, &ContentManifest { entries: vec![entry("dependent.jar", "dependent", &["library"]), entry("library.jar", "library", &[])] }).unwrap();
+        let core = Core::new(Some(root.clone())).unwrap();
+        let has_missing = |check: &LaunchCheck| check.problems.iter().any(|p| p.id == preflight::CheckId::MissingModDependency);
+
+        assert!(!has_missing(&core.launch_check("mods").await.unwrap()));
+
+        std::fs::remove_file(mods.join("library.jar")).unwrap();
+        assert!(has_missing(&core.launch_check("mods").await.unwrap()), "an externally deleted dependency no longer counts as installed");
+
+        std::fs::write(mods.join("library.jar"), b"library").unwrap();
+        std::fs::rename(mods.join("library.jar"), mods.join("library.jar.disabled")).unwrap();
+        assert!(has_missing(&core.launch_check("mods").await.unwrap()), "an externally disabled dependency no longer counts as enabled");
+
+        std::fs::remove_file(mods.join("dependent.jar")).unwrap();
+        let check = core.launch_check("mods").await.unwrap();
+        assert!(!has_missing(&check), "an externally deleted dependent no longer requires anything");
+
+        std::fs::write(mods.join("dropped.jar"), b"unknown").unwrap();
+        let check = core.launch_check("mods").await.unwrap();
+        assert!(
+            check.problems.iter().all(|p| !matches!(p.id, preflight::CheckId::MissingModDependency | preflight::CheckId::ModLoaderMismatch)),
+            "newly dropped unknown files stay unknown and unwarned: {:?}",
+            check.problems
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn launch_check_counts_only_an_enabled_identity_matched_copy() {
+        let root = std::env::temp_dir().join(format!("ferro-preflight-copies-{}", uuid::Uuid::new_v4().simple()));
+        let instance = preflight_test_instance(&root, "copies");
+        let mods = instance.game_dir().join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::write(mods.join("dependent.jar"), b"dependent").unwrap();
+        std::fs::write(mods.join("library.jar"), b"changed").unwrap();
+        std::fs::write(mods.join("library.jar.disabled"), b"library").unwrap();
+        let entry = |file_name: &str, project: &str, requires: &[&str]| content::ContentEntry {
+            file_name: file_name.into(),
+            title: file_name.into(),
+            project_id: Some(project.into()),
+            sha1: "00".into(),
+            loaders: vec!["fabric".into()],
+            requires: requires.iter().map(|r| r.to_string()).collect(),
+            identified: true,
+            ..content::blank(content::ContentKind::Mod)
+        };
+        let mut library = entry("library.jar", "library", &[]);
+        library.sha1 = crate::download::sha1_file(&mods.join("library.jar.disabled")).unwrap();
+        content::save(&instance, &ContentManifest { entries: vec![entry("dependent.jar", "dependent", &["library"]), library] }).unwrap();
+        let core = Core::new(Some(root.clone())).unwrap();
+        let missing = |check: &LaunchCheck| check.problems.iter().any(|p| p.id == preflight::CheckId::MissingModDependency);
+
+        assert!(missing(&core.launch_check("copies").await.unwrap()), "the changed enabled copy cannot satisfy the dependency");
+        std::fs::write(mods.join("library.jar"), b"library").unwrap();
+        assert!(!missing(&core.launch_check("copies").await.unwrap()), "the matching enabled copy satisfies it even with a stray disabled copy");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn launch_check_requires_the_exact_custom_java_executable() {
+        let root = std::env::temp_dir().join(format!("ferro-preflight-java-{}", uuid::Uuid::new_v4().simple()));
+        let mut instance = preflight_test_instance(&root, "java");
+        let home = root.join("java-home");
+        write_fake_java(&home, "21.0.9", false);
+        instance.config.java.path = Some(home.join("bin").join("javaw.exe"));
+        instance.save().unwrap();
+        let core = Core::new(Some(root.clone())).unwrap();
+
+        let check = core.launch_check("java").await.unwrap();
+        let missing = check.problems.iter().find(|p| p.id == preflight::CheckId::JavaMissing).expect("java.exe must not satisfy a configured javaw.exe");
+        assert_eq!(missing.severity, preflight::Severity::Blocking);
+
+        std::fs::write(home.join("bin").join("javaw.exe"), b"javaw").unwrap();
+        let check = core.launch_check("java").await.unwrap();
+        assert!(check.problems.iter().all(|p| p.id != preflight::CheckId::JavaMissing), "{:?}", check.problems);
+
+        instance.config.java.path = Some(home.join("bin"));
+        instance.save().unwrap();
+        let check = core.launch_check("java").await.unwrap();
+        assert!(check.problems.iter().any(|p| p.id == preflight::CheckId::JavaMissing), "a Java directory is not the executable launch spawns");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -1127,6 +1418,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn launch_recovers_a_missing_dependency_before_preflight() {
+        let root = std::env::temp_dir().join(format!("ferro-launch-dependency-journal-{}", uuid::Uuid::new_v4().simple()));
+        demo::generate(&root, false).unwrap();
+        let core = Core::new(Some(root.clone())).unwrap();
+        let silent: ProgressFn = Arc::new(|_, _, _| {});
+        let instance = instance::find(&core.paths, "kitchen-sink").unwrap();
+        let manifest = content::list(&instance);
+        let needed: std::collections::HashSet<&str> = manifest.entries.iter().flat_map(|e| e.requires.iter().map(String::as_str)).collect();
+        let dependency = manifest
+            .entries
+            .iter()
+            .find(|e| e.kind == ContentKind::Mod && e.project_id.as_deref().is_some_and(|p| needed.contains(p)))
+            .expect("kitchen sink has a required dependency");
+        let rel = format!("{}/{}", dependency.kind.dir(), dependency.file_name);
+        let (backup, journal, original) = plant_pending_rollback_state(&instance, &rel, true);
+
+        let check = core.launch_check("kitchen-sink").await.unwrap();
+        assert!(
+            check.problems.iter().any(|p| p.id == preflight::CheckId::MissingModDependency),
+            "the read-only check sees the dependency missing before recovery: {:?}",
+            check.problems
+        );
+        let launched = core.launch("kitchen-sink", None, None, Verify::Size, false, &silent).await.unwrap();
+        assert_eq!(std::fs::read(instance.game_dir().join(&rel)).unwrap(), original, "launch recovered the backup before preflight");
+        assert!(!journal.exists() && !backup.exists());
+        stop_launched(launched);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn launch_recovers_a_pending_journal_before_starting() {
         let root = std::env::temp_dir().join(format!(
             "ferro-launch-pending-journal-{}",
@@ -1146,7 +1467,7 @@ mod tests {
             .unwrap();
 
         let result = core
-            .launch("kitchen-sink", None, None, Verify::Size, &silent)
+            .launch("kitchen-sink", None, None, Verify::Size, false, &silent)
             .await;
         let err = match result {
             Ok(launched) => {
@@ -1164,7 +1485,7 @@ mod tests {
 
         drop(locked);
         let launched = core
-            .launch("kitchen-sink", None, None, Verify::Size, &silent)
+            .launch("kitchen-sink", None, None, Verify::Size, false, &silent)
             .await
             .unwrap();
         assert_eq!(
@@ -1198,7 +1519,7 @@ mod tests {
         let launch_core = core.clone();
         let launching = tokio::spawn(async move {
             launch_core
-                .launch("kitchen-sink", None, None, Verify::Size, &launch_progress)
+                .launch("kitchen-sink", None, None, Verify::Size, false, &launch_progress)
                 .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
