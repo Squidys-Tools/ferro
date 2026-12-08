@@ -396,8 +396,11 @@ impl Location {
         &self.key
     }
 
+    /// Joins below an already-located path without resolving the joined tail. Resolving it here would let a
+    /// junction in the tail move the joined location somewhere else, so a boundary built with `join` would cover
+    /// whatever the junction points at.
     fn join(&self, path: impl AsRef<Path>) -> Self {
-        locate(&self.path.join(path))
+        locate_final(&self.path.join(path))
     }
 }
 
@@ -475,15 +478,27 @@ fn game_root_logical(game: &Path) -> String {
 }
 
 /// Windows path identity uses the same simple UTF-16 uppercase folding as NTFS/`CompareStringOrdinal`, not Unicode
-/// lowercase expansion. Verbatim prefixes are spelling, not identity, so they are stripped after separator folding.
+/// lowercase expansion. The key stays UTF-16 so names with unpaired surrogates (valid on NTFS) keep distinct keys.
+/// `\\?\C:\` and `\\?\UNC\server` are spellings of `C:\` and `\\server`, so those prefixes are dropped. Other verbatim
+/// prefixes such as `\\?\Volume{GUID}\` are the volume's only name and stay, so the key still parses as a prefix.
 fn path_key(path: &Path) -> PathBuf {
-    let mut key = crate::fs::windows_uppercase(&path.to_string_lossy().replace('/', "\\"));
-    if let Some(rest) = key.strip_prefix(r"\\?\UNC\") {
-        key = format!(r"\\{rest}");
-    } else if let Some(rest) = key.strip_prefix(r"\\?\") {
-        key = rest.to_string();
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let backslash = u16::from(b'\\');
+    let mut key: Vec<u16> =
+        path.as_os_str().encode_wide().map(|unit| if unit == u16::from(b'/') { backslash } else { unit }).collect();
+    crate::fs::windows_uppercase_units(&mut key);
+    let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
+    let verbatim_unc: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
+    if key.starts_with(&verbatim_unc) {
+        // `\\?\UNC\server` -> `\\server`: keep two separators in place of the eight-unit prefix.
+        key.splice(..verbatim_unc.len(), [backslash, backslash]);
+    } else if key.starts_with(&verbatim)
+        && key.get(4).is_some_and(|&unit| u8::try_from(unit).is_ok_and(|b| b.is_ascii_alphabetic()))
+        && key.get(5) == Some(&u16::from(b':'))
+    {
+        key.drain(..verbatim.len());
     }
-    PathBuf::from(key)
+    PathBuf::from(std::ffi::OsString::from_wide(&key))
 }
 
 fn same_path(a: &Location, b: &Location) -> bool {
@@ -1809,6 +1824,10 @@ fn default_locations(demo_root: Option<&Path>) -> DefaultLocations {
             vec![base.join("modrinth/profiles")],
         );
     }
+    // Tests build their own fixture roots and pass them explicitly; they must never read real launcher folders.
+    if cfg!(test) {
+        return Default::default();
+    }
     let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
     let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
     let mut mmc = Vec::new();
@@ -2111,24 +2130,25 @@ fn logical_link_key(path: &str) -> String {
     crate::fs::windows_uppercase(&path.replace('\\', "/"))
 }
 
-fn approved_link_key(path: &str, target: &Location) -> (String, String) {
-    let logical = logical_link_key(path);
-    let target = target.key().to_string_lossy().into_owned();
-    (logical, target)
+/// An approval fingerprint: the logical link path and the target's identity key, kept lossless.
+type LinkKey = (String, PathBuf);
+
+fn approved_link_key(path: &str, target: &Location) -> LinkKey {
+    (logical_link_key(path), target.key().to_path_buf())
 }
 
-fn approved_wire_link_key(path: &str, target: &Path) -> (String, String) {
+fn approved_wire_link_key(path: &str, target: &Path) -> LinkKey {
     approved_link_key(path, &locate_final(target))
 }
 
-fn approved_link_keys(links: &[ImportExternalLink]) -> HashSet<(String, String)> {
+fn approved_link_keys(links: &[ImportExternalLink]) -> HashSet<LinkKey> {
     links.iter().filter(|link| !link.refused).map(|link| approved_wire_link_key(&link.path, &link.target)).collect()
 }
 
 #[derive(Debug, Clone)]
 struct LinkPolicy {
     boundary_roots: Vec<Location>,
-    approved_external: HashSet<(String, String)>,
+    approved_external: HashSet<LinkKey>,
     ferro_root: Location,
     destination: Location,
     demo_root: Option<Location>,
@@ -2180,8 +2200,8 @@ impl LinkPolicy {
 
     fn approved_path_has_other_target(&self, logical: &str, target: &Location) -> bool {
         let logical = logical_link_key(logical);
-        let target = approved_link_key(&logical, target).1;
-        self.approved_external.iter().any(|(path, approved_target)| path.as_str() == logical && approved_target.as_str() != target.as_str())
+        let target = target.key();
+        self.approved_external.iter().any(|(path, approved_target)| path.as_str() == logical && approved_target.as_path() != target)
     }
 }
 
@@ -2259,7 +2279,7 @@ fn root_link<'a>(links: &'a [ImportExternalLink], logical: &str) -> Option<&'a I
     links.iter().find(|link| logical_link_key(&link.path) == logical)
 }
 
-fn root_link_fingerprint(link: &ImportExternalLink) -> (String, String, bool) {
+fn root_link_fingerprint(link: &ImportExternalLink) -> (String, PathBuf, bool) {
     let (logical, target) = approved_wire_link_key(&link.path, &link.target);
     (logical, target, link.refused)
 }
@@ -2375,7 +2395,9 @@ fn open_verified_source(
             label.display()
         )));
     }
-    let final_path = locate(&crate::fs::final_path_by_handle(&file)?);
+    // The handle's final path is already authoritative. Resolving it again would be a second namespace lookup that
+    // need not reach the object this handle has open.
+    let final_path = locate_final(&crate::fs::final_path_by_handle(&file)?);
     if !path_within(&final_path, allowed_root) {
         return Err(CopyFileError::Policy(format!(
             "{} now resolves outside its approved source; skipped it",
@@ -4877,6 +4899,48 @@ mod tests {
         assert_eq!(path_key(Path::new(r"C:\Game")), path_key(Path::new(r"c:\game")));
         assert_eq!(path_key(Path::new(r"C:\Game")), path_key(Path::new(r"\\?\C:\GAME")));
         assert_ne!(path_key(Path::new(r"C:\ß")), path_key(Path::new(r"C:\ss")), "Unicode lowercase expansion must not fold ß to ss");
+        assert_eq!(path_key(Path::new(r"\\?\UNC\Server\Share\x")), path_key(Path::new(r"\\server\share\X")));
+        assert_eq!(path_key(Path::new("C:/Game/Mods")), path_key(Path::new(r"C:\GAME\MODS")));
+    }
+
+    #[test]
+    fn path_keys_keep_unpaired_surrogates_distinct() {
+        use std::os::windows::ffi::OsStringExt;
+        let name = |unit: u16| {
+            let mut wide: Vec<u16> = r"C:\Launcher\".encode_utf16().collect();
+            wide.push(unit);
+            PathBuf::from(std::ffi::OsString::from_wide(&wide))
+        };
+        assert_ne!(path_key(&name(0xD800)), path_key(&name(0xD801)));
+        let root = locate_final(&name(0xD800));
+        assert!(!path_within(&locate_final(&name(0xD801).join("mods")), &root));
+    }
+
+    #[test]
+    fn volume_guid_paths_keep_their_volume_prefix() {
+        let root = locate_final(Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\"));
+        assert!(is_volume_root(&root), "{}", root.key().display());
+        let a = locate_final(Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\a"));
+        let b = locate_final(Path::new(r"\\?\volume{01234567-89AB-CDEF-0123-456789ABCDEF}\b"));
+        assert!(same_volume(&a, &b));
+        assert!(!same_volume(&a, &locate_final(Path::new(r"C:\a"))));
+        assert!(is_volume_root(&locate_final(Path::new(r"\\?\C:\"))));
+        assert!(is_volume_root(&locate_final(Path::new(r"\\server\share\"))));
+    }
+
+    #[test]
+    fn a_junctioned_demo_fixture_root_does_not_exempt_ferro_data() {
+        let dir = temp("junctioned-demo-fixture");
+        let root = dir.join("demo");
+        std::fs::create_dir_all(root.join("instances").join("secret")).unwrap();
+        junction(&root.join("import-sources"), &root.join("instances"));
+        let root = locate(&root);
+        let target = locate(&root.path().join("import-sources").join("secret"));
+        assert!(path_within(&target, &root.join("instances")), "the link target resolves into ferro data");
+        assert_eq!(
+            forbidden_target_reason(&target, Some(&root), None, Some(&root)).as_deref(),
+            Some("the ferro data root")
+        );
     }
 
     #[test]

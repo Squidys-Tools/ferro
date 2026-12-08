@@ -34,9 +34,17 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// code unit with Windows' simple 1:1 table rather than Rust's Unicode lowercase (which folds `ß` to `ss`).
 /// The folded key is only for comparison, never for the name shown or written.
 pub(crate) fn windows_uppercase(text: &str) -> String {
-    use windows_sys::Wdk::System::SystemServices::RtlUpcaseUnicodeChar;
-    let wide: Vec<u16> = text.encode_utf16().map(|c| unsafe { RtlUpcaseUnicodeChar(c) }).collect();
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    windows_uppercase_units(&mut wide);
     String::from_utf16(&wide).expect("1:1 UTF-16 uppercasing keeps valid surrogate pairs")
+}
+
+/// `windows_uppercase` over raw UTF-16, for names that may hold unpaired surrogates (NTFS allows them).
+pub(crate) fn windows_uppercase_units(units: &mut [u16]) {
+    use windows_sys::Wdk::System::SystemServices::RtlUpcaseUnicodeChar;
+    for unit in units {
+        *unit = unsafe { RtlUpcaseUnicodeChar(*unit) };
+    }
 }
 
 pub(crate) fn extended_path(path: &Path) -> std::io::Result<PathBuf> {
