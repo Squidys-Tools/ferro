@@ -347,7 +347,27 @@ fn zip_windows_relative(path: &str) -> Option<PathBuf> {
 }
 
 fn canonical_or_absolute(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut missing = Vec::new();
+    let mut existing = absolute.clone();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(&existing) {
+            let mut resolved = canonical;
+            for component in missing.iter().rev() {
+                resolved.push(component);
+            }
+            return resolved;
+        }
+        let Some(component) = existing.file_name().map(|name| name.to_os_string()) else { break };
+        missing.push(component);
+        if !existing.pop() {
+            break;
+        }
+    }
+    absolute
 }
 
 /// True when `path` itself is a symlink or junction (a name-surrogate reparse point). Such a folder never defines a
@@ -357,11 +377,16 @@ fn is_link(path: &Path) -> bool {
 }
 
 fn uses_reparse_path(path: &Path, target: &Path) -> bool {
-    if is_link(path) {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if absolute.ancestors().any(is_link) {
         return true;
     }
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    !same_path(&absolute, target)
+    // Canonicalising both sides would erase the difference this function looks for: a junctioned spelling and its
+    // target canonically are the same final location. Expand only spelling aliases (8.3 names) instead, then compare
+    // case-insensitively with the canonical target. GetLongPathNameW does not resolve reparse points, so a junction
+    // still compares different here even when the ancestor scan above cannot identify its reparse type.
+    let spelling = crate::fs::long_path_name(&absolute).unwrap_or(absolute);
+    !same_path(&spelling, target)
 }
 
 
@@ -1004,7 +1029,7 @@ fn contained_file(base: &Path, candidate: &Path) -> Option<PathBuf> {
     }
     let base = std::fs::canonicalize(base).ok()?;
     let target = std::fs::canonicalize(candidate).ok()?;
-    target.starts_with(base).then(|| candidate.to_path_buf())
+    path_within(&target, &base).then(|| candidate.to_path_buf())
 }
 
 fn dedupe_warnings(warnings: Vec<String>) -> Vec<String> {
@@ -1674,7 +1699,7 @@ fn scan_boundary_valid(source: ImportSource, boundary: &Path, scan_root: &Path, 
     if forbidden_boundary_ancestor(boundary, ferro_root, None) {
         return false;
     }
-    if same_path(boundary, scan_root) {
+    if same_path(&canonical_or_absolute(boundary), &canonical_or_absolute(scan_root)) {
         return true;
     }
     match source {
@@ -1688,7 +1713,7 @@ fn candidate_boundary_valid(sel: &ImportCandidate, boundary: &Path, ferro_root: 
     if forbidden_boundary_ancestor(boundary, ferro_root, destination) {
         return false;
     }
-    if sel.path.is_dir() && same_path(boundary, &sel.path) {
+    if sel.path.is_dir() && same_path(&canonical_or_absolute(boundary), &canonical_or_absolute(&sel.path)) {
         return true;
     }
     match sel.source {
@@ -3019,6 +3044,20 @@ mod tests {
         prepare_import(paths, &found.remove(0), &quiet_progress()).unwrap()
     }
 
+    fn write_copyable_prism_instance(source: &Path, name: &str) {
+        write_prism_instance(source, name);
+        std::fs::write(source.join(".minecraft/options.txt"), "fov:80\n").unwrap();
+    }
+
+    fn assert_plain_prism_import(paths: &Paths, scan_path: &Path) {
+        let mut found = detect(&[scan_path.to_path_buf()], None, &paths.root).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].external_links.is_empty(), "{:?}", found[0].external_links);
+        let (instance, warnings) = prepare_import(paths, &found.remove(0), &quiet_progress()).unwrap();
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(std::fs::read_to_string(instance.game_dir().join("options.txt")).unwrap(), "fov:80\n");
+    }
+
     fn junction(link: &Path, target: &Path) {
         let status = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).status().unwrap();
         assert!(status.success());
@@ -3125,6 +3164,38 @@ mod tests {
         assert_eq!(manifest.entries.len(), 3);
         assert!(manifest.entries.iter().any(|e| e.file_name == "disabled-mod.jar" && !e.enabled));
         assert!(manifest.entries.iter().all(|e| !e.sha1.is_empty() && store_path(&paths, &e.sha1).exists()));
+    }
+
+    #[test]
+    fn import_accepts_a_source_root_in_short_path_form() {
+        let dir = temp("short-root");
+        let paths = Paths { root: dir.join("ferro") };
+        let source = dir.join("source");
+        write_copyable_prism_instance(&source, "Short Root");
+        let short = match crate::fs::short_path_name(&source) {
+            Ok(short) => short,
+            Err(e) => {
+                eprintln!("skipping short-path import regression: short names are unavailable on this volume: {e}");
+                return;
+            }
+        };
+        if same_path(&short, &source) {
+            eprintln!("skipping short-path import regression: the volume did not return an 8.3 name for {}", display_path(&source));
+            return;
+        }
+        assert_plain_prism_import(&paths, &short);
+    }
+
+    #[test]
+    fn import_accepts_a_source_root_in_a_different_case() {
+        let dir = temp("case-root");
+        let paths = Paths { root: dir.join("ferro") };
+        let source = dir.join("source");
+        write_copyable_prism_instance(&source, "Case Root");
+        let upper = PathBuf::from(source.to_string_lossy().to_uppercase());
+        assert_ne!(upper.as_os_str(), source.as_os_str());
+        assert!(upper.is_dir(), "the test volume did not resolve the differently-cased path");
+        assert_plain_prism_import(&paths, &upper);
     }
 
     #[test]
@@ -3439,7 +3510,7 @@ mod tests {
         assert!(game.join("secret.txt").exists(), "the source folder must not be changed");
         let warning = warnings.iter().find(|w| w.contains("settings only")).unwrap_or_else(|| panic!("missing settings-only warning: {warnings:?}"));
         assert!(warning.contains("ferro data root"), "{warning}");
-        assert!(warning.contains(&display_path(&game)), "{warning}");
+        assert!(warning.contains(&display_path(&canonical_or_absolute(&game))), "{warning}");
         assert!(warning.contains("skipped"), "{warning}");
     }
 
@@ -3928,7 +3999,7 @@ mod tests {
             base.join("curseforge"),
             base.join("modrinth"),
         ] {
-            assert!(roots.iter().any(|root| same_path(root, &expected)), "{expected:?} not in {roots:?}");
+            assert!(roots.iter().any(|root| same_path(root, &canonical_or_absolute(&expected))), "{expected:?} not in {roots:?}");
         }
         assert!(!roots.iter().any(|root| same_path(root, &base.join("official/.minecraft"))), "the official game root is not launcher application state");
 
@@ -4168,7 +4239,7 @@ mod tests {
 
         let policy = LinkPolicy::new(&paths, &dir.join("destination"), &found[0]);
         assert!(
-            policy.launcher_roots.iter().any(|root| same_path(root, &custom)),
+            policy.launcher_roots.iter().any(|root| same_path(root, &canonical_or_absolute(&custom))),
             "custom Modrinth root was not carried into the link policy: {:?}",
             policy.launcher_roots
         );
@@ -4743,7 +4814,7 @@ mod tests {
         let links = &found[0].external_links;
         assert_eq!(links.len(), 1, "{links:?}");
         assert_eq!(links[0].path, ".minecraft");
-        assert!(same_path(&links[0].target, &documents), "{links:?}");
+        assert!(same_path(&links[0].target, &canonical_or_absolute(&documents)), "{links:?}");
         assert!(!links[0].refused);
         assert_eq!(links[0].size, 7);
         assert_eq!(found[0].size, 0, "the external root is not part of the default total");
@@ -4844,7 +4915,7 @@ mod tests {
             let links = &found[0].external_links;
             assert_eq!(links.len(), 1, "{scan_path:?}: {links:?}");
             assert_eq!(links[0].path, ".minecraft");
-            assert!(same_path(&links[0].target, &profile.join(".minecraft")), "{links:?}");
+            assert!(same_path(&links[0].target, &canonical_or_absolute(&profile.join(".minecraft"))), "{links:?}");
             let (instance, warnings) = prepare_import(&paths, &found[0], &quiet_progress()).unwrap();
             assert!(!instance.game_dir().join("Documents/tax-return.pdf").exists(), "{scan_path:?}");
             assert!(warnings.iter().any(|w| w.contains("settings only")), "{warnings:?}");
