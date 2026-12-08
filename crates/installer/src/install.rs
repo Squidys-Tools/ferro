@@ -2416,6 +2416,23 @@ mod tests {
         std::fs::remove_dir_all(target).unwrap();
     }
 
+    /// Restart Manager sees a process's image a moment after it starts and
+    /// drops it a moment after it exits, so poll instead of checking once.
+    fn wait_for_running_check(
+        secure: &SecureDir,
+        candidates: &BTreeSet<String>,
+        expect: impl Fn(&Result<()>) -> bool,
+    ) -> Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let result = refuse_running_from_target(secure, candidates);
+            if expect(&result) || std::time::Instant::now() >= deadline {
+                return result;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
     #[test]
     fn running_process_is_detected_after_its_image_is_renamed() {
         let target = temp_test_dir("running-renamed-image");
@@ -2423,33 +2440,40 @@ mod tests {
         let helper = target.join("ferro-ui.exe");
         copy_ping_as(&helper);
         let mut child = spawn_test_image(&helper);
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        let pid = child.id().to_string();
 
         let secure = SecureDir::create_or_open(&target).unwrap();
         let candidates = BTreeSet::from(["ferro-ui.exe".to_string()]);
-        let error = refuse_running_from_target(&secure, &candidates).unwrap_err();
+        let names_pid = |result: &Result<()>| {
+            result
+                .as_ref()
+                .err()
+                .is_some_and(|error| format!("{error:#}").contains(&pid))
+        };
+        let error = wait_for_running_check(&secure, &candidates, names_pid).unwrap_err();
         assert!(
             format!("{error:#}").contains("currently running from this installation"),
             "{error:#}"
         );
         assert!(
-            format!("{error:#}").contains(&child.id().to_string()),
+            format!("{error:#}").contains(&pid),
             "Restart Manager should identify the real pid: {error:#}"
         );
 
         std::fs::rename(&helper, target.join(".ferro-backup-running-0.tmp")).unwrap();
-        let error = refuse_running_from_target(&secure, &candidates).unwrap_err();
+        let error = wait_for_running_check(&secure, &candidates, names_pid).unwrap_err();
         assert!(
             format!("{error:#}").contains("currently running from this installation"),
             "{error:#}"
         );
         assert!(
-            format!("{error:#}").contains(&child.id().to_string()),
+            format!("{error:#}").contains(&pid),
             "the moved-aside image should identify the same real pid: {error:#}"
         );
 
         child.stop();
-        refuse_running_from_target(&secure, &candidates).unwrap();
+        drop(child);
+        wait_for_running_check(&secure, &candidates, |result| result.is_ok()).unwrap();
         drop(secure);
         std::fs::remove_dir_all(target).unwrap();
     }

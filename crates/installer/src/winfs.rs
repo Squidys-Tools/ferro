@@ -161,7 +161,7 @@ impl SecureDir {
             }
         };
         refuse_reparse_file(&file, from)?;
-        rename_by_handle(&file, to_parent.handle, to_leaf[0], replace)
+        retry_transient(|| rename_by_handle(&file, to_parent.handle, to_leaf[0], replace))
             .map_err(anyhow::Error::from)
             .with_context(|| format!("couldn't rename {from} to {to}"))?;
         Ok(true)
@@ -644,17 +644,23 @@ fn create_temp_file(parent: RawHandle) -> io::Result<(String, File)> {
     for _ in 0..100 {
         let counter = WRITE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let temp_name = format!(".ferro-write-{}-{counter:x}.tmp", std::process::id());
-        let temp = match nt_create_file(
-            parent,
-            &temp_name,
-            DELETE | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_CREATE,
-            FILE_NON_DIRECTORY_FILE
-                | FILE_OPEN_FOR_BACKUP_INTENT
-                | FILE_WRITE_THROUGH
-                | FILE_SYNCHRONOUS_IO_NONALERT,
-        ) {
+        let temp = match retry_transient(|| {
+            nt_create_file(
+                parent,
+                &temp_name,
+                DELETE
+                    | FILE_WRITE_DATA
+                    | FILE_WRITE_ATTRIBUTES
+                    | FILE_READ_ATTRIBUTES
+                    | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_CREATE,
+                FILE_NON_DIRECTORY_FILE
+                    | FILE_OPEN_FOR_BACKUP_INTENT
+                    | FILE_WRITE_THROUGH
+                    | FILE_SYNCHRONOUS_IO_NONALERT,
+            )
+        }) {
             Ok(temp) => temp,
             Err(error) if is_already_exists(&error) => continue,
             Err(error) => return Err(error),
@@ -696,7 +702,7 @@ fn write_temp_and_rename(
         let _ = delete_by_handle(&temp);
         return Err(error);
     }
-    if let Err(error) = rename_by_handle(&temp, parent, leaf, true) {
+    if let Err(error) = retry_transient(|| rename_by_handle(&temp, parent, leaf, true)) {
         let _ = delete_by_handle(&temp);
         return Err(error);
     }
@@ -1083,6 +1089,29 @@ fn final_path_by_handle(file: &File) -> io::Result<PathBuf> {
             &buffer[..len as usize],
         )));
     }
+}
+
+/// Antivirus scanners, the search indexer and backup agents open freshly written files for a
+/// moment without sharing delete access, which makes a create or replacing rename fail with
+/// access denied, a sharing violation or a lock violation (a pending delete also reports access
+/// denied). Those clear on their own, so retry them briefly before giving up.
+fn retry_transient<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    const DELAYS_MS: [u64; 8] = [10, 20, 40, 80, 120, 160, 250, 320];
+    let mut delays = DELAYS_MS.iter();
+    loop {
+        match op() {
+            Err(error) if is_transient_sharing_error(&error) => match delays.next() {
+                Some(&ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                None => return Err(error),
+            },
+            result => return result,
+        }
+    }
+}
+
+fn is_transient_sharing_error(error: &io::Error) -> bool {
+    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
 }
 
 fn is_not_found(error: &io::Error) -> bool {
