@@ -1,6 +1,6 @@
 # ferro
 
-Hosted only on GitCafe: https://git.cafe/squidllee/ferro (public). Never mirror it to GitHub or GitLab. Use the `cafe` CLI for repos, pull requests and issues; never `gh`.
+Primary repo is GitCafe: https://git.cafe/squidllee/ferro (public). Pull requests, reviews, merges and issues happen there with the `cafe` CLI. GitCafe's mirror setting syncs it with https://github.com/Squidys-Tools/ferro, which exists only for free GitHub Actions CI and installer builds: never open pull requests or issues on GitHub, and use `gh` only to read CI runs, logs and artifacts there. No other mirrors (no GitLab).
 
 Minecraft launcher: Rust core + Odin UI, Windows-only for now. Scope: vanilla, Fabric, Quilt, NeoForge, Forge, Modrinth (content + `.mrpack`). CurseForge not yet.
 
@@ -51,6 +51,7 @@ Minecraft launcher: Rust core + Odin UI, Windows-only for now. Scope: vanilla, F
 - Build everything: `powershell -File build.ps1` (Odin lives at `%LOCALAPPDATA%\Programs\odin\odin.exe` if not on PATH). The build compiles `ui/shaders.hlsl` into the ignored `ui/.generated/` blobs with `ferro-shaderc`, so the UI does not compile shaders at startup. It embeds `assets/ferro.ico` (the app icon, Spark Core in the line style; regenerate with `python scripts/generate_icon.py`, which needs Pillow and `resvg-py==0.5.0` and also writes `assets/ferro.svg` and the top bar logo PNGs in `ui/assets/logo/`) and Windows version resources in both executables.
 - Portable release zip and installer: `powershell -File scripts/release.ps1`; writes `dist/ferro-<version>-windows-x64.zip` plus `dist/ferro-<version>-setup.exe` (per-user install into `%LOCALAPPDATA%\Programs\Ferro`, `/S` silent, `/D=<dir>` target override, `/uninstall` with optional `/delete-data`).
 - Tests: `cargo test --workspace`; lint: `cargo clippy --workspace`.
+- CI (`.github/workflows/ci.yml`, runs on the GitHub mirror for every push and PR): clippy with `-D warnings`, `cargo test --workspace`, `scripts/release.ps1` (zip + installer, kept 14 days as the `ferro-windows-x64-<sha>` artifact) and the Odin UI tests, on `windows-2025` with the `x86_64-pc-windows-gnu` toolchain and the Odin release pinned in `ODIN_RELEASE`. Pushing a `v*` tag runs `.github/workflows/release.yml`, which publishes the zip and installer as a GitHub release; the launcher's update check reads GitCafe releases, so attach them there too. Check runs with `gh run list --repo Squidys-Tools/ferro`.
 - Odin UI only: `odin build ui -out:target/release/ferro-ui.exe -subsystem:windows -o:speed` (needs `ferro.dll` next to the exe).
 - Dev data dir: pass `--root .dev-data` to the CLI or set `FERRO_HOME` (the UI honours `FERRO_HOME`). `.dev-data` is gitignored.
 - End-to-end check: `ferro --root .dev-data create Test --loader fabric`, `ferro --root .dev-data account offline Dev`, `ferro --root .dev-data launch test --detach`, then look for `Loading Minecraft ... with Fabric Loader` in `.dev-data/instances/test/logs/game-output.log`.

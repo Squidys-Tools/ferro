@@ -1,0 +1,75 @@
+# Runs on the GitHub mirror (Squidys-Tools/ferro) of https://git.cafe/squidllee/ferro.
+# Checks every push and pull request, and keeps the built release zip and installer as artifacts.
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  ODIN_RELEASE: dev-2026-12
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain (x86_64-pc-windows-gnu)
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component clippy
+          rustup default stable-x86_64-pc-windows-gnu
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            if (Test-Path C:\mingw64\bin\gcc.exe) { "C:\mingw64\bin" | Out-File -Append $env:GITHUB_PATH }
+            elseif (Test-Path C:\msys64\mingw64\bin\gcc.exe) { "C:\msys64\mingw64\bin" | Out-File -Append $env:GITHUB_PATH }
+            else { throw "no MinGW gcc found on the runner" }
+          }
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Odin
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\odin.zip"
+          $dir = "$env:RUNNER_TEMP\odin"
+          gh release download $env:ODIN_RELEASE --repo odin-lang/Odin --pattern "odin-windows-amd64-*.zip" --output $zip
+          Expand-Archive $zip -DestinationPath $dir
+          $odin = Get-ChildItem $dir -Recurse -Filter odin.exe | Select-Object -First 1
+          if (-not $odin) { throw "odin.exe not found in $env:ODIN_RELEASE" }
+          $odin.DirectoryName | Out-File -Append $env:GITHUB_PATH
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Clippy
+        run: cargo clippy --workspace -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace
+
+      - name: Release build (zip + installer)
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1
+
+      - name: Odin UI tests
+        run: odin test ui -out:target/odin-tests.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ferro-windows-x64-${{ github.sha }}
+          path: |
+            dist/*.zip
+            dist/*-setup.exe
+          if-no-files-found: error
+          retention-days: 14

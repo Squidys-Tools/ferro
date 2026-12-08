@@ -1,0 +1,72 @@
+# Builds and publishes a GitHub release for a version tag (v*) mirrored from GitCafe.
+# The launcher's update check reads GitCafe releases, so copy the files there as well.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and publish (e.g. v0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  ODIN_RELEASE: dev-2026-12
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  release:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Rust toolchain (x86_64-pc-windows-gnu)
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          rustup default stable-x86_64-pc-windows-gnu
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            if (Test-Path C:\mingw64\bin\gcc.exe) { "C:\mingw64\bin" | Out-File -Append $env:GITHUB_PATH }
+            elseif (Test-Path C:\msys64\mingw64\bin\gcc.exe) { "C:\msys64\mingw64\bin" | Out-File -Append $env:GITHUB_PATH }
+            else { throw "no MinGW gcc found on the runner" }
+          }
+
+      - name: Odin
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\odin.zip"
+          $dir = "$env:RUNNER_TEMP\odin"
+          gh release download $env:ODIN_RELEASE --repo odin-lang/Odin --pattern "odin-windows-amd64-*.zip" --output $zip
+          Expand-Archive $zip -DestinationPath $dir
+          $odin = Get-ChildItem $dir -Recurse -Filter odin.exe | Select-Object -First 1
+          if (-not $odin) { throw "odin.exe not found in $env:ODIN_RELEASE" }
+          $odin.DirectoryName | Out-File -Append $env:GITHUB_PATH
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Release build (zip + installer)
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1
+
+      - name: Publish GitHub release
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem dist -File | Where-Object { $_.Name -like "*.zip" -or $_.Name -like "*-setup.exe" } | ForEach-Object { $_.FullName }
+          if (-not $files) { throw "no release files in dist" }
+          gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG @files --clobber --repo $env:GITHUB_REPOSITORY
+          } else {
+            gh release create $env:TAG @files --title "ferro $env:TAG" --generate-notes --repo $env:GITHUB_REPOSITORY
+          }
+          if ($LASTEXITCODE -ne 0) { throw "publishing the release failed" }
+        env:
+          GH_TOKEN: ${{ github.token }}
