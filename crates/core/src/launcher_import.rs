@@ -3187,6 +3187,26 @@ mod tests {
     }
 
     #[test]
+    fn canonical_or_absolute_resolves_missing_paths_through_their_deepest_existing_ancestor() {
+        let dir = temp("canonical-missing");
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let canonical_real = std::fs::canonicalize(&real).unwrap();
+
+        let link = dir.join("link");
+        junction(&link, &real);
+        assert_eq!(canonical_or_absolute(&link.join("missing/child")), canonical_real.join("missing").join("child"));
+
+        if let Ok(short) = crate::fs::short_path_name(&real) {
+            assert_eq!(canonical_or_absolute(&short.join("missing")), canonical_real.join("missing"));
+        }
+
+        let file = real.join("file.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(canonical_or_absolute(&file.join("missing")), canonical_real.join("file.txt").join("missing"));
+    }
+
+    #[test]
     fn import_accepts_a_source_root_in_a_different_case() {
         let dir = temp("case-root");
         let paths = Paths { root: dir.join("ferro") };

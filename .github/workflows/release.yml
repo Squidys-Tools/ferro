@@ -24,6 +24,15 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 90
     steps:
+      - name: Check the tag
+        shell: pwsh
+        run: |
+          if ($env:TAG -notmatch '^v\d+\.\d+\.\d+' -or $env:TAG -like '*-nightly.*') { throw "$env:TAG is not a stable version tag" }
+          gh api "repos/$env:GITHUB_REPOSITORY/git/ref/tags/$env:TAG" --silent
+          if ($LASTEXITCODE -ne 0) { throw "tag $env:TAG does not exist" }
+        env:
+          GH_TOKEN: ${{ github.token }}
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.TAG }}
@@ -65,7 +74,7 @@ jobs:
           if ($LASTEXITCODE -eq 0) {
             gh release upload $env:TAG @files --clobber --repo $env:GITHUB_REPOSITORY
           } else {
-            gh release create $env:TAG @files --title "ferro $env:TAG" --generate-notes --repo $env:GITHUB_REPOSITORY
+            gh release create $env:TAG @files --verify-tag --title "ferro $env:TAG" --generate-notes --repo $env:GITHUB_REPOSITORY
           }
           if ($LASTEXITCODE -ne 0) { throw "publishing the release failed" }
         env:

@@ -50,7 +50,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           FORCE: ${{ github.event.inputs.force || 'false' }}
-          STARTED: ${{ github.run_started_at }}
+          RUN_ID: ${{ github.run_id }}
           RUN: ${{ github.run_number }}
         run: |
           set -euo pipefail
@@ -58,12 +58,12 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
           # Newest published (non-draft) nightly, if any.
-          last=$(gh api "repos/$REPO/releases?per_page=100" --jq '[.[] | select(.draft == false and .prerelease and (.tag_name | contains("-nightly.")))] | sort_by(.created_at) | last // empty | [.tag_name, .created_at] | @tsv')
+          last=$(gh api --paginate "repos/$REPO/releases?per_page=100"             --jq '.[] | select(.draft == false and .prerelease and (.tag_name | contains("-nightly."))) | [.created_at, .tag_name] | @tsv'             | sort -r | head -n 1)
           due=true
           previous=""
           if [ -n "$last" ]; then
-            previous=$(cut -f1 <<<"$last")
-            created=$(cut -f2 <<<"$last")
+            created=$(cut -f1 <<<"$last")
+            previous=$(cut -f2 <<<"$last")
             age=$(( ($(date -u +%s) - $(date -u -d "$created" +%s)) / 60 ))
             status=$(gh api "repos/$REPO/compare/$previous...$sha" --jq .status)
             echo "Last nightly $previous created ${age} min ago; main is $status of it."
@@ -82,7 +82,9 @@ jobs:
           base=$(awk '/^\[workspace\.package\]/{p=1;next} /^\[/{p=0} p && /^version *=/{gsub(/[" ]/,"",$0); sub(/version=/,""); print; exit}' <<<"$cargo")
           base=${base%%[-+]*}
           IFS=. read -r major minor patch <<<"$base"
-          version="$major.$minor.$((patch + 1))-nightly.$(date -u -d "$STARTED" +%Y%m%d).$RUN"
+          # The date comes from the run's creation time so a re-run after midnight resumes the same tag.
+          started=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq .created_at)
+          version="$major.$minor.$((patch + 1))-nightly.$(date -u -d "$started" +%Y%m%d).$RUN"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           echo "Nightly due: $due ($version at $sha)" >> "$GITHUB_STEP_SUMMARY"
