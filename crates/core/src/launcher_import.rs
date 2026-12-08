@@ -56,7 +56,7 @@ pub struct ImportExternalLink {
 
 /// One detected importable instance. `path`, `source_root` and `profile` are the locator; the rest is display data
 /// for detection results and is parsed again at import time.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ImportCandidate {
     pub source: ImportSource,
     pub path: PathBuf,
@@ -78,6 +78,9 @@ pub struct ImportCandidate {
     pub warnings: Vec<String>,
     #[serde(default)]
     pub external_links: Vec<ImportExternalLink>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub external_links_detected: bool,
     /// The exact external links the user approved, with the targets detection resolved. Importing never follows
     /// `include_external_links` alone: a link must be present here and still resolve to the same target.
     #[serde(default)]
@@ -86,6 +89,62 @@ pub struct ImportCandidate {
     pub include_external_links: bool,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ImportCandidate {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Wire {
+            source: ImportSource,
+            path: PathBuf,
+            #[serde(default)]
+            source_root: Option<PathBuf>,
+            #[serde(default)]
+            profile: Option<String>,
+            #[serde(default)]
+            name: String,
+            #[serde(default)]
+            minecraft: String,
+            #[serde(default)]
+            loader: String,
+            #[serde(default)]
+            loader_version: Option<String>,
+            #[serde(default)]
+            size: u64,
+            #[serde(default)]
+            warnings: Vec<String>,
+            external_links: Option<Vec<ImportExternalLink>>,
+            #[serde(default)]
+            approved_external_links: Vec<ImportExternalLink>,
+            #[serde(default)]
+            include_external_links: bool,
+            #[serde(default)]
+            error: Option<String>,
+        }
+
+        let wire = Wire::deserialize(deserializer)?;
+        let external_links_detected = wire.external_links.is_some();
+        Ok(Self {
+            source: wire.source,
+            path: wire.path,
+            source_root: wire.source_root,
+            profile: wire.profile,
+            name: wire.name,
+            minecraft: wire.minecraft,
+            loader: wire.loader,
+            loader_version: wire.loader_version,
+            size: wire.size,
+            warnings: wire.warnings,
+            external_links: wire.external_links.unwrap_or_default(),
+            external_links_detected,
+            approved_external_links: wire.approved_external_links,
+            include_external_links: wire.include_external_links,
+            error: wire.error,
+        })
+    }
 }
 
 impl ImportCandidate {
@@ -171,6 +230,7 @@ fn candidate(source: ImportSource, path: PathBuf, source_root: Option<PathBuf>, 
         size: parsed.size,
         warnings: parsed.warnings.clone(),
         external_links: parsed.external_links.clone(),
+        external_links_detected: true,
         approved_external_links: Vec::new(),
         include_external_links: false,
         error: None,
@@ -191,6 +251,7 @@ fn error_candidate(source: ImportSource, path: PathBuf, source_root: Option<Path
         size: 0,
         warnings: Vec::new(),
         external_links: Vec::new(),
+        external_links_detected: true,
         approved_external_links: Vec::new(),
         include_external_links: false,
         error: Some(message.to_string()),
@@ -295,16 +356,27 @@ fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
-/// A path as users should read it: canonical Windows paths carry a `\\?\` or `\\?\UNC\` prefix that the UI hides.
-fn display_path(path: &Path) -> String {
+fn uses_reparse_path(path: &Path, target: &Path) -> bool {
+    if is_link(path) {
+        return true;
+    }
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    !same_path(&absolute, target)
+}
+
+
+/// A path as users should read it: canonical Windows paths carry a `\\?\` or `\\?\UNC\` prefix that the UI hides,
+/// and display consistently uses Windows separators even when a launcher config used `/`.
+pub fn display_path(path: &Path) -> String {
     let text = path.to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+    let stripped = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{rest}")
     } else if let Some(rest) = text.strip_prefix(r"\\?\") {
         rest.to_string()
     } else {
         text.into_owned()
-    }
+    };
+    stripped.replace('/', "\\")
 }
 
 /// The logical name of a game root in `ImportExternalLink::path`: `.minecraft` for MultiMC/Prism, the profile or
@@ -331,6 +403,12 @@ fn same_path(a: &Path, b: &Path) -> bool {
 
 fn path_within(path: &Path, root: &Path) -> bool {
     path_key(path).starts_with(path_key(root))
+}
+
+/// A case-insensitive, verbatim-prefix-insensitive relative path for policy checks. Raw `strip_prefix` would miss
+/// the same location when one side is canonical (`\\?\C:\...`) and the other is not.
+fn relative_path_within(path: &Path, root: &Path) -> Option<PathBuf> {
+    path_key(path).strip_prefix(path_key(root)).ok().map(Path::to_path_buf)
 }
 
 fn path_overlaps(a: &Path, b: &Path) -> bool {
@@ -473,28 +551,206 @@ fn forbidden_target_reason(target: &Path, ferro_root: Option<&Path>, destination
     None
 }
 
+const LAUNCHER_OR_BROWSER_STATE_REASON: &str = "a launcher application data root, browser state, or account data";
+
+/// Chromium/Electron profile roots carry cookies, tokens and session databases. They use this pair of markers even
+/// when the enclosing launcher is portable or installed somewhere outside the well-known `%APPDATA%` names.
+fn chromium_profile_root(path: &Path) -> bool {
+    path.join("Local State").is_file() && path.join("Local Storage").is_dir()
+}
+
+/// Application data roots for the launchers this module knows how to detect. The official launcher's `.minecraft`
+/// is deliberately absent: it is a game root, not an Electron/launcher account store, and the file exclusions
+/// below cover its credential files. CurseForge instance roots are `<app>/minecraft/Instances`, so the application
+/// root is two levels up; Prism/MultiMC and Modrinth instance roots sit directly below theirs.
+fn launcher_application_roots(demo_root: Option<&Path>) -> Vec<PathBuf> {
+    let (mmc_roots, cf_roots, _, modrinth_roots) = default_locations(demo_root);
+    let mut roots = Vec::new();
+    for (instances, _) in mmc_roots {
+        if let Some(root) = instances.parent() {
+            roots.push(root.to_path_buf());
+        }
+    }
+    for instances in cf_roots {
+        if let Some(root) = instances.parent().and_then(Path::parent) {
+            roots.push(root.to_path_buf());
+        }
+    }
+    for profiles in modrinth_roots {
+        if let Some(root) = profiles.parent() {
+            roots.push(root.to_path_buf());
+        }
+    }
+    let mut seen = HashSet::new();
+    roots
+        .into_iter()
+        .map(|p| canonical_or_absolute(&p))
+        .filter(|p| seen.insert(path_key(p)))
+        .collect()
+}
+
+/// A custom/portable Modrinth App root. `app.db` holds account/session state and `profiles` holds the instances
+/// this module imports, so the pair is a much stronger signal than either name on its own.
+fn modrinth_launcher_root(path: &Path) -> bool {
+    path.join("app.db").is_file() && path.join("profiles").is_dir()
+}
+
+/// Browser or launcher state markers that corroborate a portable/custom application root. CurseForge is
+/// deliberately absent here: its instance-container shape is the ambiguous part being corroborated.
+fn chromium_or_launcher_state_root(path: &Path) -> bool {
+    mmc_launcher_root(path) || chromium_profile_root(path) || modrinth_launcher_root(path)
+}
+
+/// A CurseForge application root in the real layout this module scans. The `minecraft\Instances` shape alone is
+/// not enough: copied or backed-up instance trees have the same shape, and every copied instance carries its own
+/// `minecraftinstance.json`, so that metadata is not independent evidence either. Require browser/launcher state
+/// next to it. The default CurseForge location is covered separately by `launcher_application_roots`. A bare
+/// `Instances` child remains too ambiguous to recognise structurally on a case-insensitive filesystem
+/// (Prism/MultiMC use lowercase `instances`).
+fn curseforge_launcher_root(path: &Path) -> bool {
+    path.join("minecraft").join("Instances").is_dir() && chromium_or_launcher_state_root(path)
+}
+
+/// Broad roots are never recognised as launcher application roots, no matter what launcher markers they appear to
+/// carry. They are already forbidden as link targets; treating them as overlapping launcher roots would make most
+/// of the machine sensitive.
+fn launcher_application_root_allowed(path: &Path) -> bool {
+    let path = canonical_or_absolute(path);
+    !is_volume_root(&path) && !user_root_paths().iter().any(|user_root| same_path(&path, user_root))
+}
+
+/// Launcher application roots that can be recognised from their on-disk shape, without relying on the well-known
+/// installation locations.
+fn structural_launcher_application_root(path: &Path) -> bool {
+    launcher_application_root_allowed(path) && (chromium_or_launcher_state_root(path) || curseforge_launcher_root(path))
+}
+
+/// Any component that is browser profile state or a launcher account/credential file. Unlike a basename check,
+/// this also catches files inside `Local Storage`, `IndexedDB`, and the other Chromium state directories.
+fn path_has_browser_or_account_state_component(path: &Path) -> bool {
+    path.components().any(|component| {
+        let Component::Normal(name) = component else { return false };
+        let name = name.to_string_lossy();
+        chromium_state_dir(&name) || launcher_credential_file(&name)
+    })
+}
+
+/// The canonical target of a reparse point must never cross into launcher accounts or browser/session state.
+/// Inspect every component (so a link to `Local Storage\leveldb` or directly to `Local State` is caught) and
+/// every ancestor (so portable launcher installs do not need to live at their hard-coded locations). Both sides
+/// of a known launcher root overlap are sensitive: descending into the root exposes its state, while a target
+/// above the root would recursively reach it. The official launcher's `.minecraft` remains a game root and is
+/// deliberately not an application root here.
+fn path_is_in_launcher_or_browser_state(canonical: &Path, launcher_roots: &[PathBuf]) -> bool {
+    let canonical = canonical_or_absolute(canonical);
+    path_has_browser_or_account_state_component(&canonical)
+        || canonical.ancestors().any(structural_launcher_application_root)
+        || launcher_roots.iter().any(|root| path_overlaps(&canonical, root))
+}
+
+fn push_launcher_root(roots: &mut Vec<PathBuf>, root: &Path) {
+    let root = canonical_or_absolute(root);
+    if !roots.iter().any(|existing| same_path(existing, &root)) {
+        roots.push(root);
+    }
+}
+
+fn modrinth_root_from_profiles(path: &Path) -> Option<PathBuf> {
+    if !path.file_name().is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("profiles")) {
+        return None;
+    }
+    let root = path.parent()?;
+    modrinth_launcher_root(root).then(|| root.to_path_buf())
+}
+
+fn mmc_root_from_instances(path: &Path) -> Option<PathBuf> {
+    if !path.file_name().is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("instances")) {
+        return None;
+    }
+    let root = path.parent()?;
+    mmc_launcher_root(root).then(|| root.to_path_buf())
+}
+
+fn curseforge_root_from_instances(path: &Path) -> Option<PathBuf> {
+    if !path.file_name().is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("instances")) {
+        return None;
+    }
+    let parent = path.parent()?;
+    let (root, real_shape) = if parent.file_name().is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("minecraft")) {
+        (parent.parent()?, true)
+    } else {
+        (parent, false)
+    };
+    let corroborated = if real_shape {
+        curseforge_launcher_root(root)
+    } else {
+        chromium_or_launcher_state_root(root)
+    };
+    corroborated.then(|| root.to_path_buf())
+}
+
+/// Custom scans know which container shape they found, but that fact is otherwise lost by the time a candidate is
+/// imported. Re-infer the application root next to the candidate's container/profile path only when launcher files
+/// corroborate it, and carry that root into scan and copy policies. Without corroboration the container stays an
+/// ordinary boundary, so sibling folders use the normal external-link approval policy.
+fn inferred_custom_launcher_roots<P>(source: ImportSource, paths: impl IntoIterator<Item = P>) -> Vec<PathBuf>
+where
+    P: AsRef<Path>,
+{
+    let mut roots = Vec::new();
+    for path in paths {
+        for ancestor in path.as_ref().ancestors() {
+            let inferred = match source {
+                ImportSource::Prism | ImportSource::Multimc => mmc_root_from_instances(ancestor),
+                ImportSource::Modrinth => modrinth_root_from_profiles(ancestor),
+                ImportSource::Curseforge => curseforge_root_from_instances(ancestor),
+                ImportSource::Official => None,
+            };
+            if let Some(root) = inferred.filter(|root| launcher_application_root_allowed(root)) {
+                push_launcher_root(&mut roots, &root);
+            }
+        }
+    }
+    roots
+}
+
 #[derive(Debug, Clone)]
 struct ScanContext {
     boundary_roots: Vec<PathBuf>,
     ferro_root: Option<PathBuf>,
     demo_root: Option<PathBuf>,
+    launcher_roots: Vec<PathBuf>,
 }
 
 impl ScanContext {
     fn new(boundary_roots: Vec<PathBuf>, ferro_root: Option<PathBuf>, demo_root: Option<PathBuf>) -> Self {
+        Self::new_with_launcher_roots(boundary_roots, ferro_root, demo_root, Vec::new())
+    }
+
+    fn new_with_launcher_roots(
+        boundary_roots: Vec<PathBuf>,
+        ferro_root: Option<PathBuf>,
+        demo_root: Option<PathBuf>,
+        extra_launcher_roots: Vec<PathBuf>,
+    ) -> Self {
         let ferro_root = ferro_root.as_deref().map(canonical_or_absolute);
         let mut seen = HashSet::new();
-        let boundary_roots = boundary_roots
+        let boundary_roots: Vec<PathBuf> = boundary_roots
             .into_iter()
             .filter(|p| !is_link(p))
             .map(|p| canonical_or_absolute(&p))
             .filter(|p| seen.insert(path_key(p)))
             .filter(|p| !forbidden_boundary_ancestor(p, ferro_root.as_deref(), None))
             .collect();
+        let mut launcher_roots = launcher_application_roots(demo_root.as_deref());
+        for root in extra_launcher_roots {
+            push_launcher_root(&mut launcher_roots, &root);
+        }
         Self {
             boundary_roots,
             ferro_root,
             demo_root: demo_root.as_deref().map(canonical_or_absolute),
+            launcher_roots,
         }
     }
 
@@ -504,6 +760,10 @@ impl ScanContext {
 
     fn forbidden(&self, target: &Path) -> Option<String> {
         forbidden_target_reason(target, self.ferro_root.as_deref(), None, self.demo_root.as_deref())
+    }
+
+    fn in_launcher_or_browser_state(&self, target: &Path) -> bool {
+        path_is_in_launcher_or_browser_state(target, &self.launcher_roots)
     }
 }
 
@@ -541,6 +801,10 @@ impl<'a> GameScanState<'a> {
             if !self.ctx.follows_automatically(&target) {
                 self.external_links.push(ImportExternalLink { path: logical_path(logical), target, size: 0, size_capped: false, refused: true });
             }
+            return;
+        }
+        if self.ctx.in_launcher_or_browser_state(&target) {
+            self.external_links.push(ImportExternalLink { path: logical_path(logical), target, size: 0, size_capped: false, refused: true });
             return;
         }
         if self.ctx.follows_automatically(&target) {
@@ -582,20 +846,52 @@ fn scan_game_dir(game: &Path, ctx: &ScanContext) -> GameScan {
     GameScan { size: state.size, external_links: state.external_links }
 }
 
-/// Scans a game root under the same link policy as the links inside it. When the root (or the instance folder that
-/// holds it) is a junction or symlink resolving outside the boundary, the root itself is reported as one external
-/// link instead of being scanned, and forbidden targets are reported as refused without being measured.
+/// Scans a real, non-reparse game root directly even when it is the boundary root itself. When the root (or the
+/// instance folder that holds it) is a junction or symlink, the root is reported as one external link instead, and
+/// forbidden targets are reported as refused without being measured.
 fn scan_game_root(game: &Path, ctx: &ScanContext) -> GameScan {
-    let Ok(target) = std::fs::canonicalize(game) else { return GameScan::default() };
+    let Ok(target) = std::fs::canonicalize(game) else {
+        return GameScan::default();
+    };
     let path = game_root_logical(game);
     if ctx.forbidden(&target).is_some() {
-        return GameScan { size: 0, external_links: vec![ImportExternalLink { path, target, size: 0, size_capped: false, refused: true }] };
+        return GameScan {
+            size: 0,
+            external_links: vec![ImportExternalLink {
+                path,
+                target,
+                size: 0,
+                size_capped: false,
+                refused: true,
+            }],
+        };
     }
-    if ctx.follows_automatically(&target) {
+    if !uses_reparse_path(game, &target) {
         return scan_game_dir(&target, ctx);
     }
+    if ctx.in_launcher_or_browser_state(&target) {
+        return GameScan {
+            size: 0,
+            external_links: vec![ImportExternalLink {
+                path,
+                target,
+                size: 0,
+                size_capped: false,
+                refused: true,
+            }],
+        };
+    }
     let measured = measure_link_target(&target, ctx);
-    GameScan { size: 0, external_links: vec![ImportExternalLink { path, target, size: measured.size, size_capped: measured.capped, refused: false }] }
+    GameScan {
+        size: 0,
+        external_links: vec![ImportExternalLink {
+            path,
+            target,
+            size: measured.size,
+            size_capped: measured.capped,
+            refused: false,
+        }],
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -661,7 +957,8 @@ impl<'a> MeasureState<'a> {
             let Ok(file_type) = entry.file_type() else { continue };
             if file_type.is_symlink() {
                 if let Ok(target) = std::fs::canonicalize(&path)
-                    && self.ctx.forbidden(&target).is_none() {
+                    && self.ctx.forbidden(&target).is_none()
+                    && !self.ctx.in_launcher_or_browser_state(&target) {
                         size = size.saturating_add(self.measure_target(&target));
                     }
             } else if file_type.is_dir() {
@@ -1226,17 +1523,11 @@ fn official_game_dir(root: &Path, profile: &serde_json::Value) -> Option<PathBuf
     Some(if rooted { path } else { root.join(path) })
 }
 
-fn validate_official_game_dir(paths: &Paths, game_dir: &Path, destination: &Path, size: u64) -> Result<Vec<String>> {
-    let game = canonical_or_absolute(game_dir);
-    let demo_root = demo_root_of(paths);
-    if let Some(reason) = forbidden_target_reason(&game, Some(&paths.root), Some(destination), demo_root.as_deref()) {
-        bail!("the official profile's game folder {} is {reason}; refusing to import it", display_path(game_dir));
-    }
-    let mut warnings = Vec::new();
+fn official_game_dir_warnings(size: u64) -> Vec<String> {
     if size >= LARGE_OFFICIAL_IMPORT_BYTES {
-        warnings.push(format!("the game folder is very large ({:.1} GiB); copying it may take a while", size as f64 / 1024.0 / 1024.0 / 1024.0));
+        return vec![format!("the game folder is very large ({:.1} GiB); copying it may take a while", size as f64 / 1024.0 / 1024.0 / 1024.0)];
     }
-    Ok(warnings)
+    Vec::new()
 }
 
 fn scan_official(root: &Path, ferro_root: Option<&Path>, demo_root: Option<&Path>) -> Vec<ImportCandidate> {
@@ -1419,7 +1710,14 @@ fn scan_instance_dirs(root: &Path, source: ImportSource, boundary_root: Option<&
             .filter(|boundary| scan_boundary_valid(source, boundary, root, ferro_root))
             .map(Path::to_path_buf)
             .unwrap_or_else(|| dir.clone());
-        let ctx = ScanContext::new(vec![boundary.clone(), dir.clone()], ferro_root.map(Path::to_path_buf), demo_root.map(Path::to_path_buf));
+        let scan_roots = vec![boundary.clone(), dir.clone()];
+        let custom_launcher_roots = inferred_custom_launcher_roots(source, scan_roots.iter());
+        let ctx = ScanContext::new_with_launcher_roots(
+            scan_roots,
+            ferro_root.map(Path::to_path_buf),
+            demo_root.map(Path::to_path_buf),
+            custom_launcher_roots,
+        );
         match parse(&dir, &ctx) {
             Ok(parsed) => out.push(candidate(source, dir, Some(boundary.to_path_buf()), None, &parsed)),
             Err(_) if oversized_metadata(&dir, source) => out.push(error_candidate(source, dir, Some(boundary.to_path_buf()), None, "metadata too large")),
@@ -1464,7 +1762,14 @@ fn default_locations(demo_root: Option<&Path>) -> DefaultLocations {
 }
 
 fn scan_direct_instance(path: &Path, source: ImportSource, ferro_root: Option<&Path>, demo_root: Option<&Path>, parse: ParseWithContext, out: &mut Vec<ImportCandidate>) {
-    let ctx = ScanContext::new(vec![path.to_path_buf()], ferro_root.map(Path::to_path_buf), demo_root.map(Path::to_path_buf));
+    let scan_roots = vec![path.to_path_buf()];
+    let custom_launcher_roots = inferred_custom_launcher_roots(source, scan_roots.iter());
+    let ctx = ScanContext::new_with_launcher_roots(
+        scan_roots,
+        ferro_root.map(Path::to_path_buf),
+        demo_root.map(Path::to_path_buf),
+        custom_launcher_roots,
+    );
     match parse(path, &ctx) {
         Ok(parsed) => out.push(candidate(source, path.to_path_buf(), Some(path.to_path_buf()), None, &parsed)),
         Err(_) if oversized_metadata(path, source) => out.push(error_candidate(source, path.to_path_buf(), Some(path.to_path_buf()), None, "metadata too large")),
@@ -1586,11 +1891,12 @@ fn demo_root_of(paths: &Paths) -> Option<PathBuf> {
 }
 
 fn candidate_scan_context(sel: &ImportCandidate, paths: &Paths) -> ScanContext {
-    let roots = candidate_boundary_roots(sel)
+    let roots: Vec<PathBuf> = candidate_boundary_roots(sel)
         .into_iter()
         .filter(|root| candidate_boundary_valid(sel, root, Some(&paths.root), None))
         .collect();
-    ScanContext::new(roots, Some(paths.root.clone()), demo_root_of(paths))
+    let custom_launcher_roots = inferred_custom_launcher_roots(sel.source, roots.iter());
+    ScanContext::new_with_launcher_roots(roots, Some(paths.root.clone()), demo_root_of(paths), custom_launcher_roots)
 }
 
 fn parse_candidate(paths: &Paths, sel: &ImportCandidate, extract_zip: bool) -> Result<ParsedImport> {
@@ -1635,6 +1941,20 @@ fn parse_candidate(paths: &Paths, sel: &ImportCandidate, extract_zip: bool) -> R
                 warnings.push("the launcher's built-in icon can't be copied".into());
             }
             let game_dir = official_game_dir(&root, profile).context("profile has no gameDir")?;
+            // Official profiles address their game folder indirectly through launcher_profiles.json, while the
+            // detected candidate's `path` is the folder the user approved. Compare canonical locations rather
+            // than link fingerprints so a profile edited after detection cannot silently retarget the import from
+            // a real folder A to a real folder B. This applies equally when either spelling is a junction: both
+            // sides are compared after resolving links.
+            let detected_root = canonical_or_absolute(&sel.path);
+            let current_root = canonical_or_absolute(&game_dir);
+            if !same_path(&detected_root, &current_root) {
+                bail!(
+                    "the official launcher profile changed since it was detected ({} is now {}); refresh the import list and retry",
+                    display_path(&detected_root),
+                    display_path(&current_root)
+                );
+            }
             if !game_dir.is_dir() {
                 bail!("official profile game folder {} does not exist", display_path(&game_dir));
             }
@@ -1649,6 +1969,69 @@ fn parse_candidate(paths: &Paths, sel: &ImportCandidate, extract_zip: bool) -> R
 
 const NOISE_DIRS: [&str; 12] = ["logs", "crash-reports", "cache", ".cache", ".fabric", "libraries", "assets", "versions", "natives", "runtime", "temp", "tmp"];
 const METADATA_FILES: [&str; 5] = ["minecraftinstance.json", "profile.json", "manifest.json", "instance.cfg", "mmc-pack.json"];
+
+fn chromium_credential_file(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "cookies"
+            | "cookies-journal"
+            | "cookies-wal"
+            | "cookies-shm"
+            | "login data"
+            | "login data-journal"
+            | "login data-wal"
+            | "login data-shm"
+            | "web data"
+            | "web data-journal"
+            | "web data-wal"
+            | "web data-shm"
+            | "trust tokens"
+            | "trust tokens-journal"
+            | "trust tokens-wal"
+            | "trust tokens-shm"
+            | "login data for account"
+            | "login data for account-journal"
+            | "login data for account-wal"
+            | "login data for account-shm"
+    )
+}
+
+fn launcher_credential_file(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == "accounts.json"
+        || name == "lastlogin"
+        || name == "auth.json"
+        || name == "minecraft_auth.json"
+        || name == "app.db"
+        || name.starts_with("app.db-")
+        || (name.starts_with("launcher_accounts") && name.ends_with(".json"))
+        || (name.starts_with("launcher_profiles") && name.ends_with(".json"))
+        || name.starts_with("launcher_msa_credentials")
+        || name == "local state"
+        || chromium_credential_file(&name)
+        || name == "network persistent state"
+}
+
+/// Chromium/Electron state directories are never copied, even inside an approved external link. `Network` looks
+/// broad for a game folder, but Minecraft state lives in clearly named game directories; a top-level or nested
+/// browser profile directory by this name is far more likely to hold cookies, cache and local storage.
+fn chromium_state_dir(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "local storage" | "session storage" | "indexeddb" | "network" | "partitions" | "gpucache" | "code cache"
+    )
+}
+
+fn path_has_chromium_state_dir_component(path: &Path) -> bool {
+    path.components().any(|component| {
+        let Component::Normal(name) = component else { return false };
+        chromium_state_dir(&name.to_string_lossy())
+    })
+}
+
+fn browser_data_skip_warning(path: &Path) -> String {
+    format!("{} looks like browser data; skipped it", path.display())
+}
 
 fn approved_link_key(path: &str, target: &Path) -> (String, String) {
     let logical = path.replace('\\', "/").to_lowercase();
@@ -1667,6 +2050,7 @@ struct LinkPolicy {
     ferro_root: PathBuf,
     destination: PathBuf,
     demo_root: Option<PathBuf>,
+    launcher_roots: Vec<PathBuf>,
 }
 
 impl LinkPolicy {
@@ -1674,17 +2058,24 @@ impl LinkPolicy {
         let demo_root = demo_root_of(paths);
         let ferro_root = canonical_or_absolute(&paths.root);
         let destination = canonical_or_absolute(destination);
-        let boundary_roots = candidate_boundary_roots(sel)
+        let candidate_roots = candidate_boundary_roots(sel);
+        let custom_launcher_roots = inferred_custom_launcher_roots(sel.source, candidate_roots.iter());
+        let boundary_roots = candidate_roots
             .into_iter()
             .filter(|root| !is_link(root))
             .filter(|root| candidate_boundary_valid(sel, root, Some(&ferro_root), Some(&destination)))
             .map(|p| canonical_or_absolute(&p))
             .collect();
+        let mut launcher_roots = launcher_application_roots(demo_root.as_deref());
+        for root in custom_launcher_roots {
+            push_launcher_root(&mut launcher_roots, &root);
+        }
         Self {
             boundary_roots,
             approved_external: approved_link_keys(&sel.approved_external_links),
             ferro_root,
             destination,
+            launcher_roots,
             demo_root,
         }
     }
@@ -1695,6 +2086,10 @@ impl LinkPolicy {
 
     fn forbidden(&self, target: &Path) -> Option<String> {
         forbidden_target_reason(target, Some(&self.ferro_root), Some(&self.destination), self.demo_root.as_deref())
+    }
+
+    fn in_launcher_or_browser_state(&self, target: &Path) -> bool {
+        path_is_in_launcher_or_browser_state(target, &self.launcher_roots)
     }
 
     fn approved(&self, logical: &str, target: &Path) -> bool {
@@ -1722,63 +2117,140 @@ fn followed_link_target(label: &Path, path: &Path, policy: &LinkPolicy, warnings
         return None;
     }
     let logical = logical_path(label);
-    if policy.follows_automatically(&target) || policy.approved(&logical, &target) {
+    if policy.in_launcher_or_browser_state(&target) {
+        warnings.push(format!(
+            "{} is a link to {shown}; refusing to follow it because it is {LAUNCHER_OR_BROWSER_STATE_REASON}",
+            label.display()
+        ));
+        return None;
+    }
+    if policy.follows_automatically(&target) {
+        warnings.push(format!("{} is a link to {shown}; copied its contents", label.display()));
+        return Some(target);
+    }
+    if policy.approved(&logical, &target) {
         warnings.push(format!("{} is a link to {shown}; copied its contents", label.display()));
         return Some(target);
     }
     if policy.approved_path_has_other_target(&logical, &target) {
         warnings.push(format!("{} is a link to {shown}; its target changed since detection, so it was skipped", label.display()));
     } else {
-        warnings.push(format!("{} is a link to {shown} outside the source launcher; skipped it", label.display()));
+        warnings.push(format!("{} is a link to {shown} outside the launcher's folder; skipped it", label.display()));
     }
     None
 }
 
 /// The one game root an import copies from, resolved and checked once. Both the game-tree copy and the content
 /// import use this exact path and never resolve the source folder again.
+///
+/// This is still a path pin, not an open directory handle. Revalidating it before every scan closes the practical
+/// junction-swap race, but a root swapped after that revalidation can still influence which entries the scan sees;
+/// file copies are then handle-verified against their allowed source roots, so the residual risk is unwanted
+/// metadata scanning, not copying files from outside the approved tree.
 struct PinnedRoot {
     path: PathBuf,
 }
 
-/// Resolves the parsed game folder against the link policy. The root is accepted when it resolves inside the source
-/// launcher's boundary (or the zip extraction folder) and is not forbidden, or when it exactly matches an approved
-/// external link for the root. A root that detection reported as external but the user didn't approve, or that was
-/// refused, is skipped with a warning (settings-only import). Any other outside target means the folder changed
-/// after detection, which fails the import.
+fn revalidate_pinned_root(root: &PinnedRoot) -> Result<()> {
+    if is_link(&root.path) {
+        bail!(
+            "the game folder {} changed into a link during the import; refusing to continue",
+            display_path(&root.path)
+        );
+    }
+    let current = std::fs::canonicalize(&root.path)
+        .with_context(|| format!("revalidating the game folder {}", display_path(&root.path)))?;
+    if !same_path(&current, &root.path) {
+        bail!(
+            "the game folder {} now resolves to {} during the import; refusing to continue",
+            display_path(&root.path),
+            display_path(&current)
+        );
+    }
+    Ok(())
+}
+
+/// Resolves the parsed game folder against the link policy. A real, non-reparse root is accepted explicitly; a
+/// reparse-rooted folder is copied only when it exactly matches an approved external link. The classification is
+/// recomputed at import time, compared with detection when the client round-tripped it, and an unapproved external
+/// or refused root is skipped with a warning (settings-only import).
+fn root_link<'a>(links: &'a [ImportExternalLink], logical: &str) -> Option<&'a ImportExternalLink> {
+    let logical = logical.replace('\\', "/").to_lowercase();
+    links
+        .iter()
+        .find(|link| link.path.replace('\\', "/").to_lowercase() == logical)
+}
+
+fn root_link_fingerprint(link: &ImportExternalLink) -> (String, String, bool) {
+    let (logical, target) = approved_link_key(&link.path, &link.target);
+    (logical, target, link.refused)
+}
+
 fn resolve_game_root(
     game_dir: &Path,
     sel: &ImportCandidate,
+    current_links: &[ImportExternalLink],
     policy: &LinkPolicy,
     zip_temp: Option<&Path>,
     warnings: &mut Vec<String>,
 ) -> Result<Option<PinnedRoot>> {
-    let target = std::fs::canonicalize(game_dir).with_context(|| format!("resolving the game folder {}", display_path(game_dir)))?;
+    let target = std::fs::canonicalize(game_dir)
+        .with_context(|| format!("resolving the game folder {}", display_path(game_dir)))?;
     let shown = display_path(&target);
     if let Some(temp) = zip_temp {
         let temp = std::fs::canonicalize(temp).context("resolving the zip extraction folder")?;
         if path_within(&target, &temp) {
             return Ok(Some(PinnedRoot { path: target }));
         }
-        bail!("the extracted game folder resolves to {shown}, outside the extraction folder; refusing to import it");
+        bail!(
+            "the extracted game folder resolves to {shown}, outside the extraction folder; refusing to import it"
+        );
     }
     let logical = game_root_logical(game_dir);
-    let key = approved_link_key(&logical, &target);
-    let detected = sel.external_links.iter().any(|link| approved_link_key(&link.path, &link.target) == key);
+    let detected_root = root_link(&sel.external_links, &logical).map(root_link_fingerprint);
+    let current_root_link = root_link(current_links, &logical);
+    let current_root = current_root_link.map(root_link_fingerprint);
+    if sel.external_links_detected && detected_root != current_root {
+        bail!("the game folder {logical} changed since detection; detect again and retry");
+    }
+    let linked_root = uses_reparse_path(game_dir, &target);
+    let skip_warning = |reason: &str| {
+        if linked_root {
+            format!(
+                "the game folder {logical} links to {shown}, which is {reason}; skipped it and imported settings only"
+            )
+        } else {
+            format!("the game folder {shown} is {reason}; skipped it and imported settings only")
+        }
+    };
     if let Some(reason) = policy.forbidden(&target) {
-        if detected {
-            warnings.push(format!("the game folder {logical} links to {shown}, which is {reason}; imported settings only"));
+        if current_root_link.is_some() {
+            warnings.push(skip_warning(&reason));
             return Ok(None);
         }
-        bail!("the game folder {logical} now resolves to {shown}, which is {reason}; refusing to import it");
+        bail!(
+            "the game folder {logical} now resolves to {shown}, which is {reason}; refusing to import it"
+        );
     }
-    if policy.follows_automatically(&target) || policy.approved(&logical, &target) {
+    if linked_root && policy.in_launcher_or_browser_state(&target) {
+        if current_root_link.is_some() {
+            warnings.push(skip_warning(LAUNCHER_OR_BROWSER_STATE_REASON));
+            return Ok(None);
+        }
+        bail!(
+            "the game folder {logical} now resolves to {shown}, which is {LAUNCHER_OR_BROWSER_STATE_REASON}; refusing to import it"
+        );
+    }
+    if !linked_root || policy.approved(&logical, &target) {
         return Ok(Some(PinnedRoot { path: target }));
     }
-    if detected {
-        warnings.push(format!("the game folder {logical} links to {shown} outside the source launcher; imported settings only"));
+    if current_root_link.is_some() {
+        warnings.push(skip_warning("outside the launcher's folder"));
         return Ok(None);
     }
-    bail!("the game folder {logical} changed since detection and now resolves to {shown}, outside the source launcher; detect again and retry")
+    bail!(
+        "the game folder {logical} changed since detection and now resolves to {shown}, outside the launcher's folder; detect again and retry"
+    )
 }
 
 #[derive(Debug)]
@@ -1828,6 +2300,12 @@ fn open_verified_source(
     if !path_within(&final_path, allowed_root) {
         return Err(CopyFileError::Policy(format!(
             "{} now resolves outside its approved source; skipped it",
+            label.display()
+        )));
+    }
+    if relative_path_within(&final_path, allowed_root).is_some_and(|rel| path_has_browser_or_account_state_component(&rel)) {
+        return Err(CopyFileError::Policy(format!(
+            "{} resolves to launcher or browser state; skipped it",
             label.display()
         )));
     }
@@ -1946,6 +2424,16 @@ impl<'a> CopyScan<'a> {
                 }
             };
             if metadata.is_dir() {
+                // Reparse targets have already passed the full canonical launcher/browser-state policy. For the
+                // real tree below the pinned root, inspect the logical components instead: legitimate launcher
+                // instances themselves live inside launcher roots, so the launcher-root half of that policy cannot
+                // apply here. Browser-shaped directories are user-visible skips because mods can legitimately use
+                // names such as Network or IndexedDB for their own data.
+                let target_state_dir = path.file_name().is_some_and(|name| chromium_state_dir(&name.to_string_lossy()));
+                if path_has_chromium_state_dir_component(&rel) || target_state_dir {
+                    self.warnings.push(browser_data_skip_warning(&rel));
+                    continue;
+                }
                 if depth == 1 && NOISE_DIRS.contains(&first) {
                     continue;
                 }
@@ -1953,6 +2441,11 @@ impl<'a> CopyScan<'a> {
                 continue;
             }
             if !metadata.is_file() {
+                continue;
+            }
+            let target_credential_file = path.file_name().is_some_and(|name| launcher_credential_file(&name.to_string_lossy()));
+            if path_has_browser_or_account_state_component(&rel) || target_credential_file {
+                self.warnings.push(browser_data_skip_warning(&rel));
                 continue;
             }
             if depth == 1 && METADATA_FILES.contains(&first) {
@@ -1988,6 +2481,7 @@ fn copy_game_tree(
     progress: &ProgressFn,
     policy: &LinkPolicy,
 ) -> Result<Vec<String>> {
+    revalidate_pinned_root(root)?;
     let mut scan = CopyScan {
         files: Vec::new(),
         warnings: Vec::new(),
@@ -2074,6 +2568,7 @@ fn import_content_files(
     policy: &LinkPolicy,
     created_store: &mut Vec<PathBuf>,
 ) -> Result<Vec<String>> {
+    revalidate_pinned_root(root)?;
     struct SourceFile {
         path: PathBuf,
         disk_name: String,
@@ -2460,10 +2955,10 @@ fn prepare_import_inner(paths: &Paths, sel: &ImportCandidate, progress: &Progres
         install_icon(&instance, parsed.icon, &mut warnings);
         if let Some(game_dir) = &parsed.game_dir {
             if sel.source == ImportSource::Official {
-                warnings.extend(validate_official_game_dir(paths, game_dir, &instance.game_dir(), parsed.size)?);
+                warnings.extend(official_game_dir_warnings(parsed.size));
             }
             let policy = LinkPolicy::new(paths, &instance.game_dir(), sel);
-            if let Some(root) = resolve_game_root(game_dir, sel, &policy, zip_temp.as_deref(), &mut warnings)? {
+            if let Some(root) = resolve_game_root(game_dir, sel, &parsed.external_links, &policy, zip_temp.as_deref(), &mut warnings)? {
                 warnings.extend(copy_game_tree(&root, &instance.game_dir(), progress, &policy)?);
                 warnings.extend(import_content_files(paths, &root, &instance, progress, &policy, &mut created_store)?);
             }
@@ -2527,6 +3022,10 @@ mod tests {
     fn junction(link: &Path, target: &Path) {
         let status = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).status().unwrap();
         assert!(status.success());
+    }
+
+    fn file_link(link: &Path, target: &Path) {
+        std::os::windows::fs::symlink_file(target, link).unwrap();
     }
 
     fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
@@ -2606,7 +3105,7 @@ mod tests {
         write_zip(&game.join("mods/test-mod.jar"), &[("fabric.mod.json", br#"{"id":"test"}"#)]);
         write_zip(&game.join("mods/disabled-mod.jar.disabled"), &[("fabric.mod.json", br#"{"id":"disabled"}"#)]);
         write_zip(&game.join("resourcepacks/pack.zip"), &[("pack.mcmeta", br#"{"pack":{"pack_format":15}}"#)]);
-        let mut found = detect(std::slice::from_ref(&source), None, &dir).unwrap();
+        let mut found = detect(std::slice::from_ref(&source), None, &paths.root).unwrap();
         assert_eq!(found.len(), 1);
         let progress: ProgressFn = std::sync::Arc::new(|_, _, _| {});
         let (instance, warnings) = prepare_import(&paths, &found.remove(0), &progress).unwrap();
@@ -2825,7 +3324,7 @@ mod tests {
         let source = dir.join("cf");
         std::fs::create_dir_all(&source).unwrap();
         std::fs::write(source.join("minecraftinstance.json"), r#"{"name":"Memory","gameVersion":"1.20.1","isMemoryOverride":true,"allocatedMemory":4294967295}"#).unwrap();
-        let mut found = detect(std::slice::from_ref(&source), None, &dir).unwrap();
+        let mut found = detect(std::slice::from_ref(&source), None, &paths.root).unwrap();
         let (instance, warnings) = prepare_import(&paths, &found.remove(0), &quiet_progress()).unwrap();
         assert!(instance.config.java.memory_max_mb < u32::MAX);
         assert!(instance.config.java.memory_min_mb <= instance.config.java.memory_max_mb);
@@ -2857,7 +3356,7 @@ mod tests {
 
         std::fs::write(dir.join("profile.json"), r#"{"metadata":{"name":"NeoForge Old","game_version":"1.20.1","loader":"neoforge","loader_version":"47.1.106"}}"#).unwrap();
         let paths = Paths { root: dir.join("ferro") };
-        let mut found = detect(&[dir.to_path_buf()], None, &dir).unwrap();
+        let mut found = detect(&[dir.to_path_buf()], None, &paths.root).unwrap();
         let (_, warnings) = prepare_import(&paths, &found.remove(0), &quiet_progress()).unwrap();
         assert!(warnings.iter().any(|w| w.contains("NeoForge") && w.contains("can't install")), "{warnings:?}");
     }
@@ -2907,21 +3406,212 @@ mod tests {
     }
 
     #[test]
-    fn official_game_dirs_overlapping_ferro_or_profile_roots_are_refused() {
-        let dir = temp("official-path-safety");
-        let paths = Paths { root: dir.join("ferro") };
-        std::fs::create_dir_all(paths.root.join("child")).unwrap();
-        for candidate in [paths.root.clone(), paths.root.join("child"), dir.to_path_buf()] {
-            assert!(validate_official_game_dir(&paths, &candidate, &dir.join("dest"), 0).is_err(), "{candidate:?}");
-        }
-        let sibling = dir.join("large-but-safe");
-        std::fs::create_dir_all(&sibling).unwrap();
-        let warnings = validate_official_game_dir(&paths, &sibling, &dir.join("dest"), LARGE_OFFICIAL_IMPORT_BYTES).unwrap();
+    fn large_official_game_dirs_warn_before_copying() {
+        assert!(official_game_dir_warnings(LARGE_OFFICIAL_IMPORT_BYTES - 1).is_empty());
+        let warnings = official_game_dir_warnings(LARGE_OFFICIAL_IMPORT_BYTES);
         assert!(warnings.iter().any(|w| w.contains("very large")), "{warnings:?}");
     }
 
     #[test]
-    fn official_import_uses_the_profile_game_dir_not_the_candidate_path() {
+    fn official_import_with_a_refused_game_dir_imports_settings_only() {
+        let dir = temp("official-refused-game-dir");
+        let paths = Paths { root: dir.join("ferro") };
+        let launcher = dir.join("launcher");
+        let game = paths.root.join("refused-game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("secret.txt"), "do not copy").unwrap();
+        let version = "fabric-loader-0.16.9-1.20.1";
+        write_inherited_version(&launcher, version, "1.20.1");
+        let game_json = game.to_string_lossy().replace('\\', "\\\\");
+        let profiles = include_str!("../fixtures/launcher_import/official/launcher_profiles.json").replace("{{GAME_DIR}}", &game_json);
+        std::fs::write(launcher.join("launcher_profiles.json"), profiles).unwrap();
+
+        let found = scan_official(&launcher, Some(&paths.root), None);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].external_links.iter().any(|link| link.refused), "{:?}", found[0].external_links);
+        let (instance, warnings) = prepare_import(&paths, &found[0], &quiet_progress()).unwrap();
+
+        assert_eq!(instance.config.minecraft, "1.20.1");
+        assert_eq!(instance.config.loader, Loader::Fabric { version: "0.16.9".into() });
+        assert_eq!(instance.config.java.extra_args, ["-XX:+UseZGC"]);
+        assert_eq!(instance.config.window, Some(Resolution { width: 1280, height: 720 }));
+        assert!(!instance.game_dir().join("secret.txt").exists());
+        assert!(game.join("secret.txt").exists(), "the source folder must not be changed");
+        let warning = warnings.iter().find(|w| w.contains("settings only")).unwrap_or_else(|| panic!("missing settings-only warning: {warnings:?}"));
+        assert!(warning.contains("ferro data root"), "{warning}");
+        assert!(warning.contains(&display_path(&game)), "{warning}");
+        assert!(warning.contains("skipped"), "{warning}");
+    }
+
+    #[test]
+    fn ui_shaped_refused_official_selection_imports_settings_only() {
+        let dir = temp("official-refused-ui-shape");
+        let paths = Paths {
+            root: dir.join("ferro"),
+        };
+        let launcher = dir.join("launcher");
+        let game = paths.root.join("refused-game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("secret.txt"), "do not copy").unwrap();
+        let version = "fabric-loader-0.16.9-1.20.1";
+        write_inherited_version(&launcher, version, "1.20.1");
+        let game_json = game.to_string_lossy().replace('\\', "\\\\");
+        let profiles = include_str!("../fixtures/launcher_import/official/launcher_profiles.json")
+            .replace("{{GAME_DIR}}", &game_json);
+        std::fs::write(launcher.join("launcher_profiles.json"), profiles).unwrap();
+
+        let found = scan_official(&launcher, Some(&paths.root), None);
+        assert_eq!(found.len(), 1);
+        let detected = &found[0];
+        let link = detected
+            .external_links
+            .iter()
+            .find(|link| link.refused)
+            .unwrap();
+        let wire = serde_json::json!({
+            "source": "official",
+            "path": detected.path,
+            "source_root": detected.source_root,
+            "profile": detected.profile,
+            "name": detected.name,
+            "external_links": [{
+                "path": link.path,
+                "target": link.target,
+                "size": link.size,
+                "size_capped": link.size_capped,
+                "refused": link.refused,
+            }],
+            "approved_external_links": [],
+            "include_external_links": false,
+        });
+        let command_wire = serde_json::json!({
+            "op": "import_instances",
+            "instances": [wire],
+        });
+        let crate::api::Command::ImportInstances { mut instances } = serde_json::from_value(command_wire).unwrap() else {
+            panic!("the UI import command must deserialize");
+        };
+        let selection = instances.remove(0);
+        assert!(selection.external_links_detected);
+        assert!(selection.minecraft.is_empty() && selection.loader.is_empty());
+
+        let (instance, warnings) = prepare_import(&paths, &selection, &quiet_progress()).unwrap();
+        assert!(!instance.game_dir().join("secret.txt").exists());
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("ferro data root") && w.contains("settings only")),
+            "{warnings:?}"
+        );
+        std::fs::remove_dir_all(&instance.dir).unwrap();
+
+        let legacy_wire = serde_json::json!({
+            "source": "official",
+            "path": detected.path,
+            "source_root": detected.source_root,
+            "profile": detected.profile,
+            "approved_external_links": [],
+            "include_external_links": false,
+        });
+        let legacy: ImportCandidate = serde_json::from_value(legacy_wire).unwrap();
+        assert!(!legacy.external_links_detected);
+        let (instance, warnings) = prepare_import(&paths, &legacy, &quiet_progress()).unwrap();
+        assert!(!instance.game_dir().join("secret.txt").exists());
+        assert!(
+            warnings.iter().any(|w| w.contains("settings only")),
+            "{warnings:?}"
+        );
+    }
+
+
+    #[test]
+    fn real_game_roots_are_not_external_links_to_themselves() {
+        let dir = temp("real-game-roots");
+        let paths = Paths {
+            root: dir.join("ferro"),
+        };
+
+        let curseforge = dir.join("cf-real");
+        std::fs::create_dir_all(curseforge.join("saves/World")).unwrap();
+        std::fs::write(
+            curseforge.join("minecraftinstance.json"),
+            r#"{"name":"CF Real","gameVersion":"1.20.1"}"#,
+        )
+        .unwrap();
+        std::fs::write(curseforge.join("options.txt"), "cf").unwrap();
+        std::fs::write(curseforge.join("saves/World/level.dat"), "cf world").unwrap();
+        let mut found = detect(std::slice::from_ref(&curseforge), None, &paths.root).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(
+            found[0].external_links.is_empty(),
+            "{:?}",
+            found[0].external_links
+        );
+        let (instance, warnings) =
+            prepare_import(&paths, &found.remove(0), &quiet_progress()).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            std::fs::read_to_string(instance.game_dir().join("options.txt")).unwrap(),
+            "cf"
+        );
+        assert_eq!(
+            std::fs::read_to_string(instance.game_dir().join("saves/World/level.dat")).unwrap(),
+            "cf world"
+        );
+
+        let modrinth = dir.join("mod-real");
+        std::fs::create_dir_all(&modrinth).unwrap();
+        std::fs::write(
+            modrinth.join("profile.json"),
+            r#"{"metadata":{"name":"Mod Real","game_version":"1.20.1","loader":"vanilla"}}"#,
+        )
+        .unwrap();
+        std::fs::write(modrinth.join("options.txt"), "modrinth").unwrap();
+        let mut found = detect(std::slice::from_ref(&modrinth), None, &paths.root).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(
+            found[0].external_links.is_empty(),
+            "{:?}",
+            found[0].external_links
+        );
+        let (instance, _) = prepare_import(&paths, &found.remove(0), &quiet_progress()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(instance.game_dir().join("options.txt")).unwrap(),
+            "modrinth"
+        );
+
+        let launcher = dir.join("official");
+        let game = launcher.join("profiles/Official Real");
+        std::fs::create_dir_all(game.join("saves/World")).unwrap();
+        std::fs::write(game.join("options.txt"), "official").unwrap();
+        std::fs::write(game.join("saves/World/level.dat"), "official world").unwrap();
+        let version = "fabric-loader-0.16.9-1.20.1";
+        write_inherited_version(&launcher, version, "1.20.1");
+        let game_json = game.to_string_lossy().replace('\\', "\\\\");
+        let profiles = include_str!("../fixtures/launcher_import/official/launcher_profiles.json")
+            .replace("{{GAME_DIR}}", &game_json);
+        std::fs::write(launcher.join("launcher_profiles.json"), profiles).unwrap();
+        let found = scan_official(&launcher, Some(&paths.root), None);
+        assert_eq!(found.len(), 1);
+        assert!(
+            found[0].external_links.is_empty(),
+            "{:?}",
+            found[0].external_links
+        );
+        let (instance, _) = prepare_import(&paths, &found[0], &quiet_progress()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(instance.game_dir().join("options.txt")).unwrap(),
+            "official"
+        );
+        assert_eq!(
+            std::fs::read_to_string(instance.game_dir().join("saves/World/level.dat")).unwrap(),
+            "official world"
+        );
+    }
+
+
+    #[test]
+    fn official_import_rejects_a_candidate_path_that_does_not_match_the_profile() {
         let root = temp("official-own-gamedir");
         let game = root.join("profiles/Fabric Game");
         std::fs::create_dir_all(&game).unwrap();
@@ -2935,8 +3625,46 @@ mod tests {
         let mut selected = found.remove(0);
         selected.path = root.join("wrong-path");
         let paths = Paths { root: root.join("ferro-root") };
-        let parsed = parse_candidate(&paths, &selected, false).unwrap();
-        assert_eq!(parsed.game_dir, Some(game));
+        let err = parse_candidate(&paths, &selected, false).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("changed since it was detected"), "{message}");
+        assert!(message.contains("refresh the import list"), "{message}");
+    }
+
+    #[test]
+    fn official_profile_game_dir_retargeting_after_detection_fails() {
+        let dir = temp("official-profile-retarget");
+        let paths = Paths { root: dir.join("ferro") };
+        let launcher = dir.join("launcher");
+        let first = dir.join("game-a");
+        let second = dir.join("game-b");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(first.join("options.txt"), "first").unwrap();
+        std::fs::write(second.join("secret.txt"), "second").unwrap();
+        let version = "fabric-loader-0.16.9-1.20.1";
+        write_inherited_version(&launcher, version, "1.20.1");
+        let first_json = first.to_string_lossy().replace('\\', "\\\\");
+        let profiles = include_str!("../fixtures/launcher_import/official/launcher_profiles.json").replace("{{GAME_DIR}}", &first_json);
+        let profiles_path = launcher.join("launcher_profiles.json");
+        std::fs::write(&profiles_path, profiles).unwrap();
+
+        let found = scan_official(&launcher, Some(&paths.root), None);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].external_links.is_empty(), "a real game root carries no link fingerprint: {:?}", found[0].external_links);
+        // This is the UI's round trip: path A and an empty external-link list come back exactly as detection
+        // serialised them. Editing launcher_profiles.json afterwards must not turn that into a silent copy of B.
+        let wire = serde_json::to_value(&found[0]).unwrap();
+        let selected: ImportCandidate = serde_json::from_value(wire).unwrap();
+        let mut launcher_json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&profiles_path).unwrap()).unwrap();
+        launcher_json["profiles"]["fabric"]["gameDir"] = serde_json::Value::String(second.to_string_lossy().into_owned());
+        std::fs::write(&profiles_path, serde_json::to_string_pretty(&launcher_json).unwrap()).unwrap();
+
+        let err = prepare_import(&paths, &selected, &quiet_progress()).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("profile changed since it was detected"), "{message}");
+        assert!(message.contains("refresh the import list"), "{message}");
+        assert!(!paths.instances().join("fabric-game").exists(), "the refused import must not leave an instance");
     }
 
     #[test]
@@ -2979,7 +3707,7 @@ mod tests {
 
         let (first, warnings) = prepare_import(&paths, &found[0], &quiet_progress()).unwrap();
         assert!(!first.game_dir().join("saves/World/level.dat").exists());
-        assert!(warnings.iter().any(|w| w.contains("outside the source launcher")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("outside the launcher's folder")), "{warnings:?}");
 
         let mut opted_in = found.remove(0);
         opted_in.approve_detected_external_links();
@@ -3005,7 +3733,7 @@ mod tests {
     }
 
     #[test]
-    fn links_inside_a_prism_data_dir_are_followed_automatically() {
+    fn links_inside_a_prism_data_dir_are_refused_even_with_approval() {
         let dir = temp("internal-prism-link");
         let paths = Paths { root: dir.join("ferro") };
         let prism = dir.join("prism");
@@ -3016,12 +3744,20 @@ mod tests {
         std::fs::write(prism.join("shared-saves/World/level.dat"), "shared").unwrap();
         junction(&source.join(".minecraft").join("saves"), &prism.join("shared-saves"));
 
-        let found = detect(std::slice::from_ref(&prism), None, &paths.root).unwrap();
+        let mut found = detect(std::slice::from_ref(&prism), None, &paths.root).unwrap();
         assert_eq!(found.len(), 1);
-        assert!(found[0].external_links.is_empty(), "{:?}", found[0].external_links);
-        assert!(found[0].size >= 6, "{}", found[0].size);
-        let (instance, _) = prepare_import(&paths, &found[0], &quiet_progress()).unwrap();
-        assert_eq!(std::fs::read_to_string(instance.game_dir().join("saves/World/level.dat")).unwrap(), "shared");
+        assert_eq!(found[0].external_links.len(), 1, "{:?}", found[0].external_links);
+        assert!(found[0].external_links[0].refused, "{:?}", found[0].external_links[0]);
+        assert_eq!(found[0].external_links[0].size, 0);
+        let mut selected = found.remove(0);
+        selected.include_external_links = true;
+        selected.approved_external_links = selected.external_links.iter().cloned().map(|mut link| {
+            link.refused = false;
+            link
+        }).collect();
+        let (instance, warnings) = prepare_import(&paths, &selected, &quiet_progress()).unwrap();
+        assert!(!instance.game_dir().join("saves/World/level.dat").exists());
+        assert!(warnings.iter().any(|w| w.contains("refusing to follow") && w.contains("launcher application data root")), "{warnings:?}");
     }
 
     #[test]
@@ -3043,6 +3779,536 @@ mod tests {
         let (instance, warnings) = prepare_import(&paths, &found[0], &quiet_progress()).unwrap();
         assert!(!instance.game_dir().join("everything").exists(), "{warnings:?}");
         assert!(!instance.game_dir().join("instances").exists(), "{warnings:?}");
+    }
+
+    #[test]
+    fn approved_links_never_copy_launcher_credential_files() {
+        let dir = temp("approved-link-credentials");
+        let paths = Paths {
+            root: dir.join("ferro"),
+        };
+        let prism = dir.join("prism");
+        let source = prism.join("instances").join("Greedy");
+        write_prism_instance(&source, "Greedy");
+        std::fs::write(prism.join("prismlauncher.cfg"), "").unwrap();
+        let shared = dir.join("shared-creds");
+        let nested = shared.join("nested/deep");
+        std::fs::create_dir_all(&nested).unwrap();
+        for (path, contents) in [
+            (shared.join("accounts.json"), "prism token"),
+            (
+                shared.join("LAUNCHER_ACCOUNTS_MICROSOFT_STORE.JSON"),
+                "official token",
+            ),
+            (shared.join("launcher_msa_credentials.bin"), "msa token"),
+            (nested.join("launcher_profiles.json"), "legacy token"),
+            (nested.join("accounts.json"), "nested token"),
+            (nested.join("auth.json"), "modrinth token"),
+            (nested.join("minecraft_auth.json"), "modrinth token"),
+            (nested.join("app.db"), "modrinth token"),
+            (nested.join("app.db-wal"), "modrinth token"),
+            (nested.join("cookies"), "curseforge cookies"),
+            (nested.join("Network Persistent State"), "curseforge state"),
+            (nested.join("lastlogin"), "legacy password"),
+        ] {
+            std::fs::write(path, contents).unwrap();
+        }
+        std::fs::write(nested.join("ordinary.txt"), "ordinary").unwrap();
+        junction(&source.join(".minecraft").join("everything"), &shared);
+
+        let mut found = detect(std::slice::from_ref(&prism), None, &paths.root).unwrap();
+        assert_eq!(found.len(), 1);
+        let mut selected = found.remove(0);
+        selected.approve_detected_external_links();
+        let (instance, _) = prepare_import(&paths, &selected, &quiet_progress()).unwrap();
+        let copied = instance.game_dir().join("everything");
+        assert_eq!(
+            std::fs::read_to_string(copied.join("nested/deep/ordinary.txt")).unwrap(),
+            "ordinary"
+        );
+        for rel in [
+            "accounts.json",
+            "LAUNCHER_ACCOUNTS_MICROSOFT_STORE.JSON",
+            "launcher_msa_credentials.bin",
+            "nested/deep/launcher_profiles.json",
+            "nested/deep/accounts.json",
+            "nested/deep/auth.json",
+            "nested/deep/minecraft_auth.json",
+            "nested/deep/app.db",
+            "nested/deep/app.db-wal",
+            "nested/deep/cookies",
+            "nested/deep/Network Persistent State",
+            "nested/deep/lastlogin",
+        ] {
+            assert!(!copied.join(rel).exists(), "{rel} must not be copied");
+        }
+    }
+
+
+    #[test]
+    fn chromium_credential_file_names_are_exact() {
+        for name in [
+            "Cookies",
+            "Cookies-journal",
+            "Cookies-wal",
+            "Cookies-shm",
+            "Login Data",
+            "Login Data-journal",
+            "Login Data-wal",
+            "Login Data-shm",
+            "Web Data",
+            "Web Data-journal",
+            "Web Data-wal",
+            "Web Data-shm",
+            "Trust Tokens",
+            "Trust Tokens-journal",
+            "Trust Tokens-wal",
+            "Trust Tokens-shm",
+            "Login Data For Account",
+            "Login Data For Account-journal",
+            "Login Data For Account-wal",
+            "Login Data For Account-shm",
+            "COOKIES",
+        ] {
+            assert!(launcher_credential_file(name), "{name}");
+        }
+        for name in [
+            "cookies.json",
+            "cookiesandsugar.json",
+            "Cookies backup",
+            "Login Data.json",
+            "Login Data backup",
+            "Web Data-old",
+            "Trust Tokens.xml",
+            "Login Data For Accountants",
+        ] {
+            assert!(!launcher_credential_file(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn cookie_like_mod_configs_copy_and_exact_chromium_files_warn() {
+        let dir = temp("cookie-like-mod-configs");
+        let paths = Paths { root: dir.join("ferro") };
+        let source = dir.join("source");
+        write_prism_instance(&source, "Cookie Configs");
+        std::fs::create_dir_all(source.join(".minecraft/config")).unwrap();
+        std::fs::write(source.join(".minecraft/config/cookies.json"), "mod config").unwrap();
+        std::fs::write(source.join(".minecraft/config/cookiesandsugar.json"), "mod config").unwrap();
+        let shared = dir.join("shared-browser-copy");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("ordinary.txt"), "ordinary").unwrap();
+        std::fs::write(shared.join("Cookies"), "browser cookies").unwrap();
+        std::fs::write(shared.join("Cookies-journal"), "browser cookie journal").unwrap();
+        junction(&source.join(".minecraft").join("shared"), &shared);
+
+        let mut found = detect(std::slice::from_ref(&source), None, &paths.root).unwrap();
+        assert_eq!(found.len(), 1);
+        let mut selected = found.remove(0);
+        selected.approve_detected_external_links();
+        let (instance, warnings) = prepare_import(&paths, &selected, &quiet_progress()).unwrap();
+        assert_eq!(std::fs::read_to_string(instance.game_dir().join("config/cookies.json")).unwrap(), "mod config");
+        assert_eq!(std::fs::read_to_string(instance.game_dir().join("config/cookiesandsugar.json")).unwrap(), "mod config");
+        assert_eq!(std::fs::read_to_string(instance.game_dir().join("shared/ordinary.txt")).unwrap(), "ordinary");
+        for file in ["Cookies", "Cookies-journal"] {
+            assert!(!instance.game_dir().join("shared").join(file).exists(), "{file} must not be copied");
+            let expected = format!("{} looks like browser data; skipped it", Path::new("shared").join(file).display());
+            assert_eq!(warnings.iter().filter(|warning| warning.as_str() == expected).count(), 1, "{expected}: {warnings:?}");
+        }
+    }
+
+    #[test]
+    fn launcher_application_roots_are_recognised() {
+        let dir = temp("launcher-app-roots");
+        let base = dir.join("import-sources");
+        let roots = launcher_application_roots(Some(&dir));
+        for expected in [
+            base.join("prism"),
+            base.join("multimc"),
+            base.join("curseforge"),
+            base.join("modrinth"),
+        ] {
+            assert!(roots.iter().any(|root| same_path(root, &expected)), "{expected:?} not in {roots:?}");
+        }
+        assert!(!roots.iter().any(|root| same_path(root, &base.join("official/.minecraft"))), "the official game root is not launcher application state");
+
+        let prism = dir.join("portable-prism");
+        std::fs::create_dir_all(&prism).unwrap();
+        std::fs::write(prism.join("prismlauncher.cfg"), "").unwrap();
+        assert!(structural_launcher_application_root(&prism));
+        assert!(path_is_in_launcher_or_browser_state(&prism.join("shared-game"), &[]), "any linked descendant of a launcher root is refused");
+
+        let electron = dir.join("portable-electron");
+        std::fs::create_dir_all(electron.join("Local Storage")).unwrap();
+        std::fs::write(electron.join("Local State"), "{}").unwrap();
+        assert!(structural_launcher_application_root(&electron));
+        assert!(path_is_in_launcher_or_browser_state(&electron.join("Local Storage/leveldb/000003.log"), &[]));
+
+        let modrinth = dir.join("portable-modrinth");
+        std::fs::create_dir_all(modrinth.join("profiles")).unwrap();
+        std::fs::write(modrinth.join("app.db"), "accounts").unwrap();
+        assert!(modrinth_launcher_root(&modrinth));
+        assert!(path_is_in_launcher_or_browser_state(&modrinth.join("profiles/Custom MR"), &[]));
+
+        let curseforge = dir.join("portable-curseforge");
+        let curseforge_instance = curseforge.join("minecraft/Instances/Game");
+        std::fs::create_dir_all(&curseforge_instance).unwrap();
+        assert!(!curseforge_launcher_root(&curseforge), "the instance-container shape alone is too ambiguous");
+        std::fs::write(curseforge_instance.join("minecraftinstance.json"), r#"{"name":"Game","gameVersion":"1.20.1"}"#).unwrap();
+        assert!(
+            !curseforge_launcher_root(&curseforge),
+            "a copied instance tree carries its own metadata, so that is not corroboration"
+        );
+        assert!(!path_is_in_launcher_or_browser_state(&curseforge.join("shared-saves"), &[]));
+        std::fs::create_dir_all(curseforge.join("Local Storage")).unwrap();
+        std::fs::write(curseforge.join("Local State"), "{}").unwrap();
+        assert!(curseforge_launcher_root(&curseforge));
+        assert!(path_is_in_launcher_or_browser_state(&curseforge.join("minecraft/Instances/Game"), &[]));
+
+        let known = dir.join("known-launcher");
+        let known_roots = vec![canonical_or_absolute(&known)];
+        assert!(path_is_in_launcher_or_browser_state(&known, &known_roots));
+        assert!(path_is_in_launcher_or_browser_state(&dir, &known_roots), "a parent of a launcher root contains it");
+        assert!(path_is_in_launcher_or_browser_state(&known.join("shared-game"), &known_roots), "a descendant of a launcher root is sensitive");
+        assert!(!path_is_in_launcher_or_browser_state(&dir.join("unrelated/shared-game"), &known_roots));
+
+        assert!(launcher_application_root_allowed(&dir));
+        assert!(!launcher_application_root_allowed(Path::new(r"C:\")));
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            assert!(!launcher_application_root_allowed(Path::new(&profile)));
+        }
+    }
+
+    #[test]
+    fn curseforge_launcher_root_links_are_refused_and_chromium_state_is_never_copied() {
+        let dir = temp("curseforge-electron-state");
+        let paths = Paths { root: dir.join("ferro") };
+        let app = dir.join("curseforge");
+        let source = app.join("minecraft/Instances/Session Link");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("minecraftinstance.json"), r#"{"name":"Session Link","gameVersion":"1.20.1"}"#).unwrap();
+
+        // The real CurseForge app is an Electron shell. These markers make its application root recognisable even
+        // in this portable test layout.
+        std::fs::create_dir_all(app.join("Local Storage/leveldb")).unwrap();
+        std::fs::write(app.join("Local State"), "electron state").unwrap();
+        std::fs::write(app.join("Local Storage/leveldb/session.log"), "session").unwrap();
+        std::fs::write(app.join("ordinary.txt"), "ordinary").unwrap();
+        junction(&source.join("app"), &app);
+
+        // A non-launcher external folder may still be approved, but browser state inside it must be filtered out
+        // no matter where it sits in that tree.
+        let shared = dir.join("shared-copy");
+        for folder in [
+            "Session Storage",
+            "IndexedDB",
+            "Network",
+            "Partitions",
+            "GPUCache",
+            "Code Cache",
+            "nested/deep/Local Storage",
+        ] {
+            std::fs::create_dir_all(shared.join(folder)).unwrap();
+            std::fs::write(shared.join(folder).join("secret.bin"), "secret").unwrap();
+        }
+        for file in [
+            "Local State",
+            "Login Data",
+            "Login Data-journal",
+            "Web Data",
+            "Web Data-journal",
+            "Cookies",
+            "Cookies-journal",
+            "Trust Tokens",
+            "Trust Tokens-journal",
+            "Network Persistent State",
+        ] {
+            std::fs::write(shared.join(file), "secret").unwrap();
+        }
+        std::fs::create_dir_all(shared.join("nested/deep")).unwrap();
+        std::fs::write(shared.join("ordinary.txt"), "ordinary").unwrap();
+        std::fs::write(shared.join("nested/deep/ok.txt"), "ok").unwrap();
+        junction(&source.join("shared"), &shared);
+
+        let mut found = detect(std::slice::from_ref(&app), None, &paths.root).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        let app_link = found[0].external_links.iter().find(|link| link.path == "app").unwrap_or_else(|| panic!("missing app link: {:?}", found[0].external_links));
+        assert!(app_link.refused, "{app_link:?}");
+        assert_eq!(app_link.size, 0, "launcher application roots must not even be measured");
+        let shared_link = found[0].external_links.iter().find(|link| link.path == "shared").unwrap();
+        assert!(!shared_link.refused, "{shared_link:?}");
+
+        // Even a stale or hand-built approval cannot make a launcher application root copyable.
+        let mut selected = found.remove(0);
+        selected.include_external_links = true;
+        selected.approved_external_links = selected
+            .external_links
+            .iter()
+            .cloned()
+            .map(|mut link| {
+                link.refused = false;
+                link
+            })
+            .collect();
+        let (instance, warnings) = prepare_import(&paths, &selected, &quiet_progress()).unwrap();
+        assert!(warnings.iter().any(|w| w.contains("refusing to follow") && w.contains("launcher application data root")), "{warnings:?}");
+        assert!(!instance.game_dir().join("app").exists(), "the launcher application root link must not be copied at all");
+
+        let copied = instance.game_dir().join("shared");
+        assert_eq!(std::fs::read_to_string(copied.join("ordinary.txt")).unwrap(), "ordinary");
+        assert_eq!(std::fs::read_to_string(copied.join("nested/deep/ok.txt")).unwrap(), "ok");
+        for rel in [
+            "Session Storage/secret.bin",
+            "IndexedDB/secret.bin",
+            "Network/secret.bin",
+            "Partitions/secret.bin",
+            "GPUCache/secret.bin",
+            "Code Cache/secret.bin",
+            "nested/deep/Local Storage/secret.bin",
+            "Local State",
+            "Login Data",
+            "Login Data-journal",
+            "Web Data",
+            "Web Data-journal",
+            "Cookies",
+            "Cookies-journal",
+            "Trust Tokens",
+            "Trust Tokens-journal",
+            "Network Persistent State",
+        ] {
+            assert!(!copied.join(rel).exists(), "{rel} must not be copied");
+        }
+    }
+
+
+    #[test]
+    fn links_into_browser_or_launcher_state_are_refused_in_both_copy_paths() {
+        let dir = temp("browser-state-links");
+        let paths = Paths { root: dir.join("ferro") };
+        let app = dir.join("curseforge");
+        let source = app.join("minecraft/Instances/Session Links");
+        std::fs::create_dir_all(source.join("mods")).unwrap();
+        std::fs::write(source.join("minecraftinstance.json"), r#"{"name":"Session Links","gameVersion":"1.20.1"}"#).unwrap();
+        std::fs::write(source.join("ordinary.txt"), "ordinary").unwrap();
+        let leveldb = app.join("Local Storage/leveldb");
+        std::fs::create_dir_all(&leveldb).unwrap();
+        std::fs::write(app.join("Local State"), "electron state").unwrap();
+        std::fs::write(leveldb.join("000003.log"), "session").unwrap();
+        let app_subfolder = app.join("ordinary-subfolder");
+        std::fs::create_dir_all(&app_subfolder).unwrap();
+        std::fs::write(app_subfolder.join("data.txt"), "launcher data").unwrap();
+
+        junction(&source.join("browser-child"), &leveldb);
+        file_link(&source.join("state-file"), &app.join("Local State"));
+        file_link(&source.join("mods/state.jar"), &leveldb.join("000003.log"));
+        junction(&source.join("app-subfolder"), &app_subfolder);
+
+        let mut found = detect(std::slice::from_ref(&app), None, &paths.root).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        for logical in ["browser-child", "state-file", "mods/state.jar", "app-subfolder"] {
+            let link = found[0]
+                .external_links
+                .iter()
+                .find(|link| link.path == logical)
+                .unwrap_or_else(|| panic!("missing {logical}: {:?}", found[0].external_links));
+            assert!(link.refused, "{link:?}");
+            assert_eq!(link.size, 0, "{link:?}");
+        }
+
+        let mut selected = found.remove(0);
+        selected.include_external_links = true;
+        selected.approved_external_links = selected.external_links.iter().cloned().map(|mut link| {
+            link.refused = false;
+            link
+        }).collect();
+        let (instance, warnings) = prepare_import(&paths, &selected, &quiet_progress()).unwrap();
+        assert_eq!(std::fs::read_to_string(instance.game_dir().join("ordinary.txt")).unwrap(), "ordinary");
+        for rel in ["browser-child", "state-file", "mods/state.jar", "app-subfolder"] {
+            assert!(!instance.game_dir().join(rel).exists(), "{rel} must not be copied");
+        }
+        for label in ["browser-child", "state-file", "app-subfolder"] {
+            assert!(
+                warnings.iter().any(|w| w.contains(&format!("{label} is a link")) && w.contains("refusing to follow")),
+                "{label}: {warnings:?}"
+            );
+        }
+        let content_label = Path::new("mods").join("state.jar").display().to_string();
+        assert!(
+            warnings.iter().any(|w| w.contains(&format!("{content_label} is a link")) && w.contains("refusing to follow")),
+            "content link warning missing: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn custom_modrinth_application_root_links_are_refused() {
+        let dir = temp("custom-modrinth-root");
+        let outside = temp("custom-modrinth-outside");
+        let paths = Paths { root: dir.join("ferro") };
+        let custom = outside.join("custom-modrinth");
+        let profile = custom.join("profiles/Custom MR");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(custom.join("app.db"), "accounts").unwrap();
+        std::fs::write(profile.join("profile.json"), include_str!("../fixtures/launcher_import/modrinth/profile.json")).unwrap();
+        std::fs::write(profile.join("options.txt"), "options").unwrap();
+        junction(&profile.join("appdata"), &custom);
+        junction(&profile.join("parent"), &outside);
+
+        let mut found = detect(std::slice::from_ref(&custom), None, &paths.root).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].source, ImportSource::Modrinth);
+        for logical in ["appdata", "parent"] {
+            let link = found[0]
+                .external_links
+                .iter()
+                .find(|link| link.path == logical)
+                .unwrap_or_else(|| panic!("missing {logical} link: {:?}", found[0].external_links));
+            assert!(link.refused, "{link:?}");
+            assert_eq!(link.size, 0, "{link:?}");
+        }
+
+        let policy = LinkPolicy::new(&paths, &dir.join("destination"), &found[0]);
+        assert!(
+            policy.launcher_roots.iter().any(|root| same_path(root, &custom)),
+            "custom Modrinth root was not carried into the link policy: {:?}",
+            policy.launcher_roots
+        );
+
+        let mut selected = found.remove(0);
+        selected.include_external_links = true;
+        selected.approved_external_links = selected.external_links.iter().cloned().map(|mut link| {
+            link.refused = false;
+            link
+        }).collect();
+        let (instance, warnings) = prepare_import(&paths, &selected, &quiet_progress()).unwrap();
+        assert!(instance.game_dir().join("options.txt").exists());
+        assert!(!instance.game_dir().join("appdata").exists());
+        assert!(!instance.game_dir().join("parent").exists());
+        for logical in ["appdata", "parent"] {
+            assert!(
+                warnings.iter().any(|w| w.contains(&format!("{logical} is a link")) && w.contains("launcher application data root")),
+                "{logical}: {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_modrinth_container_links_use_normal_approval_policy() {
+        let dir = temp("plain-modrinth-container");
+        let paths = Paths { root: dir.join("ferro") };
+        let container = dir.join("plain-mr-container");
+        let profile = container.join("profiles/Copied MR");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("profile.json"), include_str!("../fixtures/launcher_import/modrinth/profile.json")).unwrap();
+        let shared = container.join("shared-saves");
+        std::fs::create_dir_all(shared.join("World")).unwrap();
+        std::fs::write(shared.join("World/level.dat"), "shared world").unwrap();
+        junction(&profile.join("saves"), &shared);
+
+        let mut found = detect(std::slice::from_ref(&container), None, &paths.root).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].source, ImportSource::Modrinth);
+        let link = found[0]
+            .external_links
+            .iter()
+            .find(|link| link.path == "saves")
+            .unwrap_or_else(|| panic!("missing saves link: {:?}", found[0].external_links));
+        assert!(!link.refused, "{link:?}");
+
+        let (unapproved, warnings) = prepare_import(&paths, &found[0], &quiet_progress()).unwrap();
+        assert!(!unapproved.game_dir().join("saves/World/level.dat").exists());
+        assert!(warnings.iter().any(|w| w.contains("outside the launcher's folder")), "{warnings:?}");
+
+        let mut selected = found.remove(0);
+        selected.approve_detected_external_links();
+        let (approved, _) = prepare_import(&paths, &selected, &quiet_progress()).unwrap();
+        assert_eq!(std::fs::read_to_string(approved.game_dir().join("saves/World/level.dat")).unwrap(), "shared world");
+    }
+
+    #[test]
+    fn bare_curseforge_instances_container_links_use_normal_approval_policy() {
+        let dir = temp("bare-curseforge-container");
+        let paths = Paths { root: dir.join("ferro") };
+        let container = dir.join("plain-cf-container");
+        let source = container.join("Instances/Copied CF");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("minecraftinstance.json"), r#"{"name":"Copied CF","gameVersion":"1.20.1"}"#).unwrap();
+        let shared = container.join("shared-saves");
+        std::fs::create_dir_all(shared.join("World")).unwrap();
+        std::fs::write(shared.join("World/level.dat"), "shared world").unwrap();
+        junction(&source.join("saves"), &shared);
+
+        let mut found = detect(std::slice::from_ref(&container), None, &paths.root).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].source, ImportSource::Curseforge);
+        let link = found[0]
+            .external_links
+            .iter()
+            .find(|link| link.path == "saves")
+            .unwrap_or_else(|| panic!("missing saves link: {:?}", found[0].external_links));
+        assert!(!link.refused, "{link:?}");
+
+        let mut selected = found.remove(0);
+        selected.approve_detected_external_links();
+        let (approved, _) = prepare_import(&paths, &selected, &quiet_progress()).unwrap();
+        assert_eq!(std::fs::read_to_string(approved.game_dir().join("saves/World/level.dat")).unwrap(), "shared world");
+    }
+
+    #[test]
+    fn corroborated_modrinth_container_refuses_sibling_links() {
+        let dir = temp("corroborated-modrinth-container");
+        let paths = Paths { root: dir.join("ferro") };
+        let container = dir.join("real-mr-container");
+        let profile = container.join("profiles/Copied MR");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(container.join("app.db"), "accounts").unwrap();
+        std::fs::write(profile.join("profile.json"), include_str!("../fixtures/launcher_import/modrinth/profile.json")).unwrap();
+        let shared = container.join("shared-saves");
+        std::fs::create_dir_all(shared.join("World")).unwrap();
+        std::fs::write(shared.join("World/level.dat"), "shared world").unwrap();
+        junction(&profile.join("saves"), &shared);
+
+        let mut found = detect(std::slice::from_ref(&container), None, &paths.root).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        let link = found[0]
+            .external_links
+            .iter()
+            .find(|link| link.path == "saves")
+            .unwrap_or_else(|| panic!("missing saves link: {:?}", found[0].external_links));
+        assert!(link.refused, "{link:?}");
+
+        let mut selected = found.remove(0);
+        selected.include_external_links = true;
+        selected.approved_external_links = selected.external_links.iter().cloned().map(|mut link| {
+            link.refused = false;
+            link
+        }).collect();
+        let (instance, warnings) = prepare_import(&paths, &selected, &quiet_progress()).unwrap();
+        assert!(!instance.game_dir().join("saves/World/level.dat").exists());
+        assert!(
+            warnings.iter().any(|w| w.contains("saves is a link") && w.contains("launcher application data root")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn real_browser_named_directories_warn_when_they_are_skipped() {
+        let dir = temp("browser-named-real-dirs");
+        let paths = Paths { root: dir.join("ferro") };
+        let source = dir.join("source");
+        write_prism_instance(&source, "Browser Names");
+        for folder in ["Network", "IndexedDB"] {
+            std::fs::create_dir_all(source.join(".minecraft/config").join(folder)).unwrap();
+            std::fs::write(source.join(".minecraft/config").join(folder).join("data.bin"), "mod data").unwrap();
+        }
+        std::fs::write(source.join(".minecraft/config/ordinary.toml"), "ordinary = true").unwrap();
+
+        let (instance, warnings) = import_prism(&paths, &source);
+        assert!(instance.game_dir().join("config/ordinary.toml").exists());
+        for folder in ["Network", "IndexedDB"] {
+            assert!(!instance.game_dir().join("config").join(folder).exists(), "{folder} must not be copied");
+            let expected = format!("{} looks like browser data; skipped it", Path::new("config").join(folder).display());
+            assert_eq!(warnings.iter().filter(|warning| warning.as_str() == expected).count(), 1, "{expected}: {warnings:?}");
+        }
     }
 
     #[test]
@@ -3128,7 +4394,7 @@ mod tests {
         assert_eq!(found[0].external_links.len(), 1, "{:?}", found[0].external_links);
         let (instance, warnings) = prepare_import(&paths, &found[0], &quiet_progress()).unwrap();
         assert!(!instance.game_dir().join("docs/diary.txt").exists());
-        assert!(warnings.iter().any(|w| w.contains("outside the source launcher")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("outside the launcher's folder")), "{warnings:?}");
 
         let mut opted_in = found[0].clone();
         opted_in.approve_detected_external_links();
@@ -3183,7 +4449,7 @@ mod tests {
         assert!(!instance.game_dir().join("docs/two.txt").exists());
         assert!(!instance.game_dir().join("added/one.txt").exists());
         assert!(warnings.iter().any(|w| w.contains("target changed since detection")), "{warnings:?}");
-        assert!(warnings.iter().any(|w| w.contains("added is a link") && w.contains("outside the source launcher")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("added is a link") && w.contains("outside the launcher's folder")), "{warnings:?}");
     }
 
     #[test]
@@ -3254,6 +4520,38 @@ mod tests {
                 .any(|w| w.contains("outside its approved source")),
             "{warnings:?}"
         );
+    }
+
+
+    #[test]
+    fn pinned_root_revalidation_rejects_a_junction_swap_before_scanning() {
+        let dir = temp("pinned-root-swap");
+        let real = dir.join("real-root");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(real.join("ordinary.txt"), "ordinary").unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        let pinned = PinnedRoot { path: std::fs::canonicalize(&real).unwrap() };
+
+        std::fs::remove_dir_all(&real).unwrap();
+        junction(&real, &outside);
+
+        let ferro_root = dir.join("ferro");
+        let destination = dir.join("destination");
+        let policy = LinkPolicy {
+            boundary_roots: Vec::new(),
+            approved_external: HashSet::new(),
+            ferro_root: canonical_or_absolute(&ferro_root),
+            destination: canonical_or_absolute(&destination),
+            demo_root: None,
+            launcher_roots: Vec::new(),
+        };
+        let err = copy_game_tree(&pinned, &destination, &quiet_progress(), &policy).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("during the import"), "{message}");
+        assert!(message.contains("refusing to continue"), "{message}");
+        assert!(!destination.join("secret.txt").exists());
     }
 
 
@@ -3346,6 +4644,7 @@ mod tests {
                 size: 0,
                 warnings: Vec::new(),
                 external_links: Vec::new(),
+                external_links_detected: true,
                 approved_external_links: Vec::new(),
                 include_external_links: false,
                 error: None,
@@ -3458,6 +4757,42 @@ mod tests {
         approved.approve_detected_external_links();
         let (instance, _) = prepare_import(&paths, &approved, &quiet_progress()).unwrap();
         assert_eq!(std::fs::read_to_string(instance.game_dir().join("tax-return.pdf")).unwrap(), "private");
+    }
+
+    #[test]
+    fn junctioned_game_root_inside_the_launcher_is_refused_even_with_approval() {
+        let dir = temp("game-root-junction-inside-launcher");
+        let paths = Paths { root: dir.join("ferro") };
+        let prism = dir.join("prism");
+        std::fs::create_dir_all(prism.join("instances")).unwrap();
+        std::fs::write(prism.join("prismlauncher.cfg"), "").unwrap();
+        let instance_dir = prism.join("instances").join("Inside Link");
+        write_prism_instance(&instance_dir, "Inside Link");
+        std::fs::remove_dir(instance_dir.join(".minecraft")).unwrap();
+        let shared = prism.join("shared-game");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("options.txt"), "options").unwrap();
+        junction(&instance_dir.join(".minecraft"), &shared);
+
+        let mut found = detect(std::slice::from_ref(&prism), None, &paths.root).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].external_links.len(), 1, "{:?}", found[0].external_links);
+        assert_eq!(found[0].external_links[0].path, ".minecraft");
+        assert!(found[0].external_links[0].refused, "{:?}", found[0].external_links[0]);
+
+        let (instance, warnings) = prepare_import(&paths, &found[0], &quiet_progress()).unwrap();
+        assert!(!instance.game_dir().join("options.txt").exists());
+        assert!(warnings.iter().any(|w| w.contains("settings only")), "{warnings:?}");
+
+        let mut approved = found.remove(0);
+        approved.include_external_links = true;
+        approved.approved_external_links = approved.external_links.iter().cloned().map(|mut link| {
+            link.refused = false;
+            link
+        }).collect();
+        let (instance, warnings) = prepare_import(&paths, &approved, &quiet_progress()).unwrap();
+        assert!(!instance.game_dir().join("options.txt").exists());
+        assert!(warnings.iter().any(|w| w.contains("settings only") && w.contains("launcher application data root")), "{warnings:?}");
     }
 
     #[test]
@@ -3614,5 +4949,6 @@ mod tests {
         assert_eq!(display_path(Path::new(r"\\?\C:\Games\mc")), r"C:\Games\mc");
         assert_eq!(display_path(Path::new(r"\\?\UNC\server\share\mc")), r"\\server\share\mc");
         assert_eq!(display_path(Path::new(r"D:\plain")), r"D:\plain");
+        assert_eq!(display_path(Path::new(r"D:\mixed/separators\mc")), r"D:\mixed\separators\mc");
     }
 }

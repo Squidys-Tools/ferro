@@ -26,6 +26,8 @@ Import_Candidate :: struct {
 Import_Selection :: struct {
 	source, path: string,
 	source_root, profile: Maybe(string),
+	name: string,
+	external_links: [dynamic]Import_External_Link,
 	approved_external_links: [dynamic]Import_External_Link,
 	include_external_links: bool,
 }
@@ -33,6 +35,21 @@ Import_Selection :: struct {
 Import_Command :: struct {
 	op: string,
 	instances: [dynamic]Import_Selection,
+}
+
+// Import instances can carry several independent warnings (one per skipped link, for example). Queue each one so
+// a later toast does not hide the rest, but keep one noisy instance from monopolising the toast queue.
+import_warning_details :: proc(name: string, warnings: []string) -> [dynamic]string {
+	details := make([dynamic]string, context.temp_allocator)
+	shown := min(len(warnings), 5)
+	for i in 0..<shown {
+		if warnings[i] == "" {continue}
+		append(&details, concat({name, ": ", warnings[i]}))
+	}
+	if len(warnings) > shown {
+		append(&details, fmt.tprintf("%s: +%d more", name, len(warnings) - shown))
+	}
+	return details
 }
 
 Instance :: struct {
@@ -347,9 +364,21 @@ handle_event :: proc(e: json.Object) {
 			app.op.request = 0
 			count := len(jarr(e, "instances"))
 			warnings := 0
+			details := make([dynamic]string, context.temp_allocator)
 			for v in jarr(e, "instances") {
 				o := v.(json.Object) or_continue
-				warnings += len(jarr(o, "warnings"))
+				name := "Instance"
+				if inst := o["instance"].(json.Object) or_else nil; inst != nil {
+					if n := jstr(inst, "name"); n != "" {name = n}
+				}
+				texts := make([dynamic]string, context.temp_allocator)
+				for w in jarr(o, "warnings") {
+					append(&texts, w.(json.String) or_else "")
+				}
+				warnings += len(texts)
+				for detail in import_warning_details(name, texts[:]) {
+					append(&details, detail)
+				}
 			}
 			errors := len(jarr(e, "errors"))
 			if count > 0 {
@@ -357,6 +386,7 @@ handle_event :: proc(e: json.Object) {
 				if warnings > 0 {msg = fmt.tprintf("%s with %d warning%s", msg, warnings, "s" if warnings != 1 else "")}
 				set_status(msg)
 			}
+			for detail in details {queue_status(detail)}
 			if errors > 0 {queue_status(fmt.tprintf("%d instance%s couldn't be imported", errors, "s" if errors != 1 else ""))}
 			send(struct {op: string} {"list_instances"})
 		}

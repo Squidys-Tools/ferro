@@ -38,3 +38,18 @@ test_import_target_truncation_keeps_the_tail :: proc(t: ^testing.T) {
 	testing.expect_value(t, fit_text_left(&font, `C:\Users\me\Documents\MyStuff`, 10), `...MyStuff`)
 	testing.expect_value(t, fit_text_left(&font, `C:\short`, 20), `C:\short`)
 }
+
+
+@(test)
+test_import_warnings_queue_every_warning_with_a_per_instance_cap :: proc(t: ^testing.T) {
+	warnings := []string{"one", "two", "three", "four", "five", "six", "seven"}
+	details := import_warning_details("Prism Three Links", warnings[:])
+	testing.expect_value(t, len(details), 6)
+	testing.expect_value(t, details[0], "Prism Three Links: one")
+	testing.expect_value(t, details[4], "Prism Three Links: five")
+	testing.expect_value(t, details[5], "Prism Three Links: +2 more")
+
+	fewer := import_warning_details("Prism Three Links", warnings[:3])
+	testing.expect_value(t, len(fewer), 3)
+	testing.expect_value(t, fewer[2], "Prism Three Links: three")
+}
