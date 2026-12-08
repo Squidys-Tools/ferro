@@ -727,11 +727,12 @@ tab_content :: proc(r: Rect, inst: Instance, kind: int) {
 
 	list := Rect{r.x, r.y + 56 * s, r.w, r.h - 56 * s}
 	offset := scroll_begin(g, "content", list)
-	row_h := max(60 * s, f32(app.icons.cell) + 16 * s)
+	base_row_h := max(60 * s, f32(app.icons.cell) + 16 * s)
 	y := list.y + offset
 	for e in app.content {
 		if e.kind != kind_id {continue}
 		if query != "" && !strings.contains(strings.to_lower(e.title, context.temp_allocator), query) {continue}
+		row_h := base_row_h + (20 * s if e.duplicate_disabled else 0)
 		row := Rect{r.x, y, r.w - 12 * s, row_h}
 		visible := row.y + row.h >= list.y && row.y <= list.y + list.h
 		key := concat({e.kind, "/", e.file_name})
@@ -761,13 +762,17 @@ tab_content :: proc(r: Rect, inst: Instance, kind: int) {
 		tx := row.x + icon + 24 * s
 		text_w := row.w - (tx - row.x) - 180 * s
 		text_color := c.text if e.enabled else c.text_muted
-		draw_text(g, &fonts.strong, fit_text(&fonts.strong, e.title, text_w), tx, row.y + row_h / 2 - fonts.strong.height - 1 * s, text_color)
+		draw_text(g, &fonts.strong, fit_text(&fonts.strong, e.title, text_w), tx, row.y + base_row_h / 2 - fonts.strong.height - 1 * s, text_color)
 		detail := e.version if e.version != "" else e.file_name
 		if e.dependency {detail = concat({detail, "  ·  dependency"})}
 		if !e.enabled {detail = concat({detail, "  ·  disabled"})}
-		dw := muted(fit_text(&fonts.body, detail, text_w * 0.7), tx, row.y + row_h / 2 + 2 * s)
+		dw := muted(fit_text(&fonts.body, detail, text_w * 0.7), tx, row.y + base_row_h / 2 + 2 * s)
 		if v, has := update_for(e); has {
-			draw_text(g, &fonts.body, fit_text(&fonts.body, concat({"  ->  ", v}), text_w * 0.3), tx + dw, row.y + row_h / 2 + 2 * s, c.accent)
+			draw_text(g, &fonts.body, fit_text(&fonts.body, concat({"  ->  ", v}), text_w * 0.3), tx + dw, row.y + base_row_h / 2 + 2 * s, c.accent)
+		}
+		if e.duplicate_disabled {
+			note := "Also has a .disabled copy - remove one in the folder"
+			draw_text(g, &fonts.body, fit_text(&fonts.body, note, text_w), tx, row.y + base_row_h / 2 + fonts.body.height + 5 * s, slot_text(.Card))
 		}
 		if u, has := update_info(e); has {
 			if icon_button(.Refresh, {row.x + row.w - 90 * s, row.y + (row_h - 36 * s) / 2, 36 * s, 36 * s}, concat({"update:", key}), framed = false) && !busy {

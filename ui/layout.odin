@@ -600,6 +600,7 @@ draw_dialog :: proc(W, H: f32) {
 	case .Export: w, h = min(W - 80 * s, 560 * s), 320 * s
 	case .New_Instance: w, h = min(W - 80 * s, 860 * s), min(H - 80 * s, 540 * s)
 	case .Report_Problem: w, h = min(W - 80 * s, 820 * s), min(H - 80 * s, 660 * s)
+	case .Launch_Check: w, h = min(W - 80 * s, 760 * s), min(H - 80 * s, 560 * s)
 	}
 	panel := Rect{(W - w) / 2, (H - h) / 2, w, h}
 	if ui.escape || (ui.mouse_pressed && !contains(panel, ui.mouse)) {
@@ -615,6 +616,8 @@ draw_dialog :: proc(W, H: f32) {
 		dialog_new_instance(panel)
 	case .Report_Problem:
 		dialog_report_problem(inner)
+	case .Launch_Check:
+		dialog_launch_check(inner)
 	case .Rename_Skin:
 		dialog_rename_skin(inner)
 	case .Delete_Skin:
@@ -776,6 +779,84 @@ draw_dialog :: proc(W, H: f32) {
 // ---------------------------------------------------------------------------------------------------------------
 // Shared pieces
 
+// Automation ids for per-problem fixes must be unique even when several rows have the same check id.
+launch_check_fix_automation :: proc(p: Launch_Check_Problem, index: int) -> string {
+	key := p.project_id
+	if key == "" {key = fmt.tprintf("%d", index)}
+	return concat({"button:fix-", p.id, "-", key})
+}
+
+// The pre-launch checklist. "Launch anyway" is deliberate and applies to blocking problems too: the user can
+// override after seeing exactly what will go wrong, matching the CLI's --ignore-checks escape hatch.
+dialog_launch_check :: proc(inner: Rect) {
+	g, t, fonts, s := &app.gfx, &app.theme, &app.fonts, ui.scale
+	c := &t.colors
+	inst_name := app.dialog.title
+	page_title(fit_text(&fonts.title, concat({"Before launching ", inst_name}), inner.w), inner)
+	muted("Ferro found these problems. Blocking ones are very likely to stop the game starting; warnings never block it.", inner.x, inner.y + fonts.title.height + 18 * s)
+
+	list := Rect{inner.x, inner.y + fonts.title.height + 48 * s, inner.w, 0}
+	list.h = inner.y + inner.h - 62 * s - list.y
+	offset := scroll_begin(g, "launch-check", list)
+	y := list.y + offset
+	row_h := 82 * s
+	for p, problem_index in app.dialog.problems {
+		row := Rect{list.x, y, list.w - 12 * s, row_h}
+		draw_slot(g, .Panel, row)
+		blocking := p.severity == "blocking"
+		col := c.danger if blocking else c.warning
+		glyph(g, .Warning, row.x + 24 * s, row.y + 25 * s, col)
+		sev := "Blocking" if blocking else "Warning"
+		sev_w := text_width(&fonts.body, sev) + 18 * s
+		chip := Rect{row.x + 42 * s, row.y + 11 * s, sev_w, 22 * s}
+		draw_slot(g, .Input, chip)
+		draw_text(g, &fonts.body, sev, chip.x + 9 * s, chip.y + (chip.h - fonts.body.height) / 2, col)
+		tx := chip.x + chip.w + 10 * s
+		action_label := ""
+		switch p.action {
+		case "install_project": action_label = concat({"Install ", p.project})
+		case "open_settings": action_label = "Open settings"
+		case "pick_java": action_label = "Choose Java"
+		}
+		action_w := min(text_width(&fonts.body, action_label) + 48 * s, 240 * s) if action_label != "" else 0
+		text_w := row.x + row.w - tx - action_w - 28 * s
+		draw_text(g, &fonts.strong, fit_text(&fonts.strong, p.title, text_w), tx, row.y + 12 * s, c.text)
+		for line, i in wrap_text(&fonts.body, p.detail, text_w, 2) {
+			muted(line, tx, row.y + 16 * s + fonts.strong.height + f32(i) * fonts.body.height)
+		}
+		if action_label != "" {
+			ar := Rect{row.x + row.w - action_w - 12 * s, row.y + 12 * s, action_w, 36 * s}
+			icon := Icon.Add if p.action == "install_project" else (Icon.Java if p.action == "pick_java" else Icon.Settings)
+			if button(g, fonts, t, fit_text(&fonts.body, action_label, action_w - 48 * s), ar, .Secondary, icon = icon, automation = launch_check_fix_automation(p, problem_index)) && app.op.request == 0 {
+				switch p.action {
+				case "install_project":
+					op_start(send(struct {op, instance, project_id: string} {"install_content", app.dialog.instance, p.project_id}), concat({"Installing ", p.project}), p.project_id)
+					close_dialog()
+				case "open_settings", "pick_java":
+					for candidate, index in app.instances {
+						if candidate.id == app.dialog.instance {
+							open_instance(index)
+							app.tab = .Settings
+						}
+					}
+					close_dialog()
+				}
+			}
+		}
+		y += row_h + 8 * s
+	}
+	scroll_end(g, t, "launch-check", list, y - offset - list.y)
+
+	by := inner.y + inner.h - 42 * s
+	if button(g, fonts, t, "Launch anyway", {inner.x + inner.w - 152 * s, by, 152 * s, 42 * s}, .Primary, icon = Icon.Play, automation = "button:launch-anyway") {
+		close_dialog()
+		start_launch(true)
+	}
+	if button(g, fonts, t, "Cancel", {inner.x + inner.w - 264 * s, by, 100 * s, 42 * s}, .Ghost, automation = "button:launch-cancel") {
+		close_dialog()
+	}
+}
+
 // Page heading, with the `page.title` underline when a theme gives it a fill.
 page_title :: proc(text: string, r: Rect, font: ^Font = nil) {
 	g, fonts, s := &app.gfx, &app.fonts, ui.scale
@@ -920,27 +1001,36 @@ instance_cover :: proc(inst: Instance, r: Rect, slot: Slot) {
 	}
 }
 
-// Launches an instance (or reports why it can't).
+// Sends the real launch after the pre-launch check has either passed or been explicitly overridden.
+start_launch :: proc(ignore_checks: bool) {
+	server := app.launch.server
+	app.launch.request = send(struct {
+		op, instance: string,
+		server:        Maybe(string),
+		ignore_checks: bool,
+	} {"launch", app.launch.instance, server if server != "" else nil, ignore_checks})
+}
+
+// Launches an instance after its pre-launch check (or reports why it can't).
 modpack_update_running :: proc() -> bool {
 	return app.op.request != 0 && app.op_project == "modpack-update"
 }
 
 launch_instance :: proc(inst: Instance, server := "") {
-	if app.launch.request != 0 || modpack_update_running() {
+	if app.launch.request != 0 || app.launch.check_request != 0 || modpack_update_running() {
 		return
 	}
 	replace(&app.error, "")
 	app.launch.done, app.launch.total = 0, 0
 	replace(&app.launch.stage, "")
 	replace(&app.launch.instance, inst.id)
-	app.launch.request = send(struct {
-		op, instance: string,
-		server:       Maybe(string),
-	} {"launch", inst.id, server if server != "" else nil})
+	replace(&app.launch.server, server)
+	app.launch.check_request = send(struct {op, instance: string} {"check_launch", inst.id})
 }
 
 launch_label :: proc(inst: Instance) -> string {
 	if modpack_update_running() {return "Updating..."}
+	if app.launch.check_request != 0 && app.launch.instance == inst.id {return "Checking..."}
 	if app.launch.request != 0 && app.launch.instance == inst.id {return "Preparing..."}
 	if app.launch.running && app.launch.instance == inst.id {return "Running"}
 	return "Launch"

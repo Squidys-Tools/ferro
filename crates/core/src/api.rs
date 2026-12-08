@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Core;
 use crate::auth::{Account, AccountKind};
-use crate::content::{ContentEntry, ContentKind, ContentManifest, Update};
+use crate::content::{ContentEntry, ContentKind, ContentManifest, SkippedUpdate, Update};
 use crate::core::{InstancesSort, OnLaunch, SearchKind, VersionSummary};
 use crate::diagnostics::{self, DiagnosticsPreview};
 use crate::gc::CleanReport;
@@ -25,6 +25,7 @@ use crate::java_manage::{JavaInstall, JavaRuntimeInfo};
 use crate::launcher_import::{ImportCandidate, ImportIssue};
 use crate::launch::Timings;
 use crate::logs::{LogChunk, LogSource};
+use crate::preflight::Problem;
 use crate::saves::{Kind as SaveKind, RestoreMode, Screenshot, World};
 use crate::servers::ServerStatus;
 use crate::skins::{SkinEntry, SkinLibrary, SkinModel};
@@ -97,6 +98,13 @@ pub enum Command {
         server: Option<String>,
         #[serde(default)]
         verify: bool,
+        /// Allow launching despite blocking pre-launch problems.
+        #[serde(default)]
+        ignore_checks: bool,
+    },
+    /// Runs the pre-launch checks without starting the game.
+    CheckLaunch {
+        instance: String,
     },
     GetConfig,
     SetConfig {
@@ -348,6 +356,7 @@ pub struct ContentSummary {
     pub project_id: Option<String>,
     pub enabled: bool,
     pub dependency: bool,
+    pub duplicate_disabled: bool,
     pub icon_url: Option<String>,
 }
 
@@ -361,6 +370,7 @@ impl From<&ContentEntry> for ContentSummary {
             project_id: e.project_id.clone(),
             enabled: e.enabled,
             dependency: e.dependency,
+            duplicate_disabled: e.duplicate_disabled,
             icon_url: e.icon_url.clone().filter(|u| !u.is_empty()),
         }
     }
@@ -471,6 +481,7 @@ pub enum Event {
     Ok { request: u64 },
     Progress { request: u64, stage: String, done: u64, total: u64 },
     Launched { request: u64, pid: u32, timings: Timings },
+    LaunchCheck { request: u64, instance: String, problems: Vec<Problem> },
     GameExited { request: u64, code: Option<i32> },
     /// `themes_dir` is where user theme files live (created if missing).
     Config { request: u64, theme: Option<String>, on_launch: OnLaunch, animation_ms: u32, instances_sort: InstancesSort, check_updates: bool, themes_dir: PathBuf, root: PathBuf, demo: bool },
@@ -479,7 +490,7 @@ pub enum Event {
     /// `rgba` is base64 of `width` x `height` RGBA8 pixels.
     Image { request: u64, path: PathBuf, width: u32, height: u32, rgba: String },
     SearchResults { request: u64, hits: Vec<SearchHit>, offset: u32, total_hits: u32 },
-    Content { request: u64, instance: String, entries: Vec<ContentSummary> },
+    Content { request: u64, instance: String, entries: Vec<ContentSummary>, #[serde(skip_serializing_if = "Vec::is_empty")] skipped_updates: Vec<SkippedUpdate> },
     LocalContentInstalled { request: u64, instance: String, file_name: String, kind: ContentKind, title: String },
     Updates { request: u64, instance: String, updates: Vec<Update> },
     InstanceDeleted { request: u64, instance: String, freed: CleanReport },
@@ -694,10 +705,24 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
                 sink.emit(Event::SkinPreview { request, skin, width, height, rgba });
             }
         }
-        Command::Launch { instance, account, server, verify } => {
+        Command::CheckLaunch { instance } => {
+            let check = core.launch_check(&instance).await?;
+            sink.emit(Event::LaunchCheck { request, instance, problems: check.problems });
+        }
+        Command::Launch { instance, account, server, verify, ignore_checks } => {
             let progress = throttled_progress(sink.clone(), request);
             let verify = if verify { Verify::Strict } else { Verify::Size };
-            let mut launched = core.launch(&instance, account.as_deref(), server.as_deref(), verify, &progress).await?;
+            let launched = match core.launch(&instance, account.as_deref(), server.as_deref(), verify, ignore_checks, &progress).await {
+                Ok(launched) => launched,
+                Err(err) => {
+                    if let Some(check) = err.downcast_ref::<crate::preflight::LaunchCheckError>() {
+                        sink.emit(Event::LaunchCheck { request, instance: check.instance_id.clone(), problems: check.check.problems.clone() });
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
+            };
+            let mut launched = launched;
             // Stats are a nicety: failing to write them never fails the launch.
             let _ = core.record_play(&instance, None);
             sink.emit(Event::Launched { request, pid: launched.child.id(), timings: launched.timings });
@@ -762,8 +787,8 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
         }
         Command::ApplyUpdates { instance } => {
             let progress = throttled_progress(sink.clone(), request);
-            let manifest = core.apply_updates(&instance, &progress).await?;
-            emit_content(sink, request, instance, &manifest);
+            let report = core.apply_updates(&instance, &progress).await?;
+            emit_content_with_skips(sink, request, instance, &report.manifest, &report.skipped);
         }
         Command::ApplyUpdate { instance, project_id, version_id } => {
             let progress = throttled_progress(sink.clone(), request);
@@ -1031,6 +1056,60 @@ async fn emit_java_info(sink: &Sink, core: &Arc<Core>, request: u64, message: &s
 }
 
 fn emit_content(sink: &Sink, request: u64, instance: String, manifest: &ContentManifest) {
+    emit_content_with_skips(sink, request, instance, manifest, &[]);
+}
+
+fn emit_content_with_skips(sink: &Sink, request: u64, instance: String, manifest: &ContentManifest, skipped_updates: &[SkippedUpdate]) {
     let entries = manifest.entries.iter().map(ContentSummary::from).collect();
-    sink.emit(Event::Content { request, instance, entries });
+    sink.emit(Event::Content { request, instance, entries, skipped_updates: skipped_updates.to_vec() });
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wait_for(host: &Host, request: u64) -> serde_json::Value {
+        for _ in 0..500 {
+            if let Some(raw) = host.poll() {
+                let event: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                if event["request"].as_u64() == Some(request) && event["type"] != "progress" {
+                    return event;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for request {request}");
+    }
+
+    #[test]
+    fn launch_reports_blocking_checks_and_ignore_checks_overrides() {
+        let root = std::env::temp_dir().join(format!("ferro-api-preflight-{}", uuid::Uuid::new_v4().simple()));
+        crate::demo::generate(&root, false).unwrap();
+        let host = Host::new(Some(root.clone()), Box::new(|| {})).unwrap();
+
+        let request = host.send(r#"{"op":"check_launch","instance":"crash-test"}"#);
+        let event = wait_for(&host, request);
+        assert_eq!(event["type"], "launch_check");
+        let missing = event["problems"].as_array().unwrap().iter().find(|p| p["id"] == "missing_mod_dependency" && p["severity"] == "blocking").unwrap();
+        assert_eq!(missing["action"]["name"], "Loom API", "{missing}");
+
+        let request = host.send(r#"{"op":"check_launch","instance":"custom-java"}"#);
+        let event = wait_for(&host, request);
+        let problem = event["problems"].as_array().unwrap().iter().find(|p| p["id"] == "java_too_old").unwrap();
+        assert_eq!(problem["action"]["type"], "pick_java", "{problem}");
+
+        let request = host.send(r#"{"op":"launch","instance":"crash-test"}"#);
+        let event = wait_for(&host, request);
+        assert_eq!(event["type"], "launch_check", "{event}");
+        assert_eq!(event["instance"], "crash-test");
+        assert!(event["problems"].as_array().unwrap().iter().any(|p| p["severity"] == "blocking"), "{event}");
+
+        let request = host.send(r#"{"op":"launch","instance":"crash-test","ignore_checks":true}"#);
+        let event = wait_for(&host, request);
+        assert_eq!(event["type"], "launched", "{event}");
+        let pid = event["pid"].as_u64().unwrap().to_string();
+        let _ = std::process::Command::new("taskkill").args(["/PID", &pid, "/T", "/F"]).status();
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

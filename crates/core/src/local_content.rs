@@ -65,6 +65,10 @@ pub fn install(instance: &Instance, source: &Path) -> Result<(ContentManifest, L
     let file_name = source.file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty()).context("the dropped file has no usable file name")?.to_string();
     let game = instance.game_dir();
     let dest = game.join(kind.dir()).join(&file_name);
+    let disabled = game.join(kind.dir()).join(format!("{file_name}.disabled"));
+    if dest.exists() && disabled.exists() {
+        return Err(content::conflict_error(kind, &file_name));
+    }
     std::fs::create_dir_all(dest.parent().expect("joined path has a parent"))?;
 
     let same = std::fs::canonicalize(source).ok().is_some_and(|s| std::fs::canonicalize(&dest).ok() == Some(s));
@@ -75,13 +79,18 @@ pub fn install(instance: &Instance, source: &Path) -> Result<(ContentManifest, L
         std::fs::rename(&tmp, &dest)?;
     }
     // Explicitly installing a file brings it back enabled.
-    let _ = std::fs::remove_file(game.join(kind.dir()).join(format!("{file_name}.disabled")));
+    let _ = std::fs::remove_file(disabled);
 
     let sha1 = download::sha1_file(&dest)?;
     let size = std::fs::metadata(&dest)?.len();
     let title = Path::new(&file_name).file_stem().map_or(file_name.clone(), |s| s.to_string_lossy().into_owned());
     let mut manifest = content::sync_local(instance)?;
-    let i = match manifest.entries.iter().position(|e| e.kind == kind && e.file_name == file_name) {
+    let i = match manifest
+        .entries
+        .iter()
+        .position(|e| e.kind == kind && e.file_name == file_name && e.enabled)
+        .or_else(|| manifest.entries.iter().position(|e| e.kind == kind && e.file_name == file_name))
+    {
         Some(i) => i,
         None => {
             manifest.entries.push(content::ContentEntry { file_name: file_name.clone(), kind, title: title.clone(), ..content::blank(kind) });
@@ -188,6 +197,37 @@ mod tests {
         assert!(entry.enabled);
         assert_eq!(entry.sha1, download::sha1_file(&dest).unwrap());
         assert!(!inst.game_dir().join("mods/dropped.jar.disabled").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn install_refuses_a_both_present_conflict_without_touching_either_copy() {
+        let dir = std::env::temp_dir().join(format!("ferro-local-conflict-{}", uuid::Uuid::new_v4().simple()));
+        let source_dir = dir.join("source");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let config = InstanceConfig {
+            name: "t".into(),
+            minecraft: "26.3".into(),
+            loader: Loader::Fabric { version: "0.20.1".into() },
+            java: Default::default(),
+            window: None,
+            modpack: None,
+            group: None,
+            created: 0,
+        };
+        let inst = Instance { id: "t".into(), dir: dir.join("instance"), config };
+        let mods = inst.game_dir().join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::write(mods.join("dropped.jar"), b"enabled").unwrap();
+        std::fs::write(mods.join("dropped.jar.disabled"), b"disabled").unwrap();
+        let source = source_dir.join("dropped.jar");
+        write_zip(&source, &["fabric.mod.json"]);
+
+        let err = install(&inst, &source).unwrap_err();
+        assert_eq!(err.to_string(), "Both dropped.jar and dropped.jar.disabled exist in mods; delete one of them in the folder first.");
+        assert_eq!(std::fs::read(mods.join("dropped.jar")).unwrap(), b"enabled");
+        assert_eq!(std::fs::read(mods.join("dropped.jar.disabled")).unwrap(), b"disabled");
+        assert!(!mods.join("dropped.jar.part").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

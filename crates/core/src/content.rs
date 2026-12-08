@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use windows_sys::Wdk::System::SystemServices::RtlUpcaseUnicodeChar;
 
 use crate::download::{self, Download, ProgressFn, Verify};
 use crate::instance::{Instance, Loader};
@@ -84,11 +85,16 @@ pub struct ContentEntry {
     /// Download URL, when the file came from (or was identified on) Modrinth.
     pub url: Option<String>,
     pub enabled: bool,
+    #[serde(skip)]
+    pub duplicate_disabled: bool,
     /// Installed automatically because another entry requires it; removed again when nothing needs it.
     pub dependency: bool,
     /// Project ids this entry requires.
     #[serde(default)]
     pub requires: Vec<String>,
+    /// Loaders the installed version is published for; empty means unknown.
+    #[serde(default)]
+    pub loaders: Vec<String>,
     /// Already looked up on Modrinth by hash (so unknown local files aren't re-queried on every refresh).
     #[serde(default)]
     pub identified: bool,
@@ -112,6 +118,22 @@ pub struct Update {
     pub current: Option<String>,
     pub new_version_id: String,
     pub new_version_number: String,
+    pub duplicate_disabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SkippedUpdate {
+    pub file_name: String,
+    pub title: String,
+    pub kind: ContentKind,
+    pub project_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug)]
+pub struct UpdateReport {
+    pub manifest: ContentManifest,
+    pub skipped: Vec<SkippedUpdate>,
 }
 
 pub fn store_path(paths: &Paths, sha1: &str) -> PathBuf {
@@ -149,42 +171,229 @@ pub(crate) fn save(instance: &Instance, manifest: &ContentManifest) -> Result<()
     write_json(&manifest_path(instance), manifest)
 }
 
+/// Windows file lookups are case-insensitive. Match `CompareStringOrdinal(..., TRUE)`: uppercase each UTF-16
+/// code unit with Windows' simple 1:1 table rather than Rust's Unicode lowercase (which folds `ß` to `ss`).
+/// The folded key is only for comparison, never for the name shown or written.
+fn file_key(name: &str) -> String {
+    let wide: Vec<u16> = name.encode_utf16().map(|c| unsafe { RtlUpcaseUnicodeChar(c) }).collect();
+    String::from_utf16(&wide).expect("1:1 UTF-16 uppercasing keeps valid surrogate pairs")
+}
+
+const DISABLED_KEY: &str = ".DISABLED";
+const JAR_KEY: &str = ".JAR";
+const ZIP_KEY: &str = ".ZIP";
+
+pub(crate) fn has_disabled_suffix(name: &str) -> bool {
+    file_key(name).ends_with(DISABLED_KEY)
+}
+
+#[derive(Debug)]
+struct DiskFile {
+    /// The real on-disk base name, without `.disabled` and without case folding it.
+    file_name: String,
+    /// The real on-disk file name, including `.disabled` when present.
+    actual_name: String,
+    enabled: bool,
+    size: u64,
+}
+
+impl DiskFile {
+    fn path(&self, game: &Path, kind: ContentKind) -> PathBuf {
+        game.join(kind.dir()).join(&self.actual_name)
+    }
+}
+
+fn file_title(file_name: &str) -> String {
+    Path::new(file_name).file_stem().map_or_else(|| file_name.to_string(), |s| s.to_string_lossy().into_owned())
+}
+
+fn clear_identity(entry: &mut ContentEntry) {
+    entry.title = file_title(&entry.file_name);
+    entry.project_id = None;
+    entry.version_id = None;
+    entry.version_number = None;
+    entry.sha512 = None;
+    entry.url = None;
+    entry.dependency = false;
+    entry.requires.clear();
+    entry.loaders.clear();
+    entry.identified = false;
+    entry.icon_url = None;
+}
+
+fn copy_identity(entry: &mut ContentEntry, source: &ContentEntry) {
+    entry.title = source.title.clone();
+    entry.project_id = source.project_id.clone();
+    entry.version_id = source.version_id.clone();
+    entry.version_number = source.version_number.clone();
+    entry.sha512 = source.sha512.clone();
+    entry.url = source.url.clone();
+    entry.requires = source.requires.clone();
+    entry.loaders = source.loaders.clone();
+    entry.identified = source.identified;
+    entry.icon_url = source.icon_url.clone();
+}
+
+fn hash_matches(entry: &ContentEntry, sha1: &str) -> bool {
+    !entry.sha1.is_empty() && entry.sha1.eq_ignore_ascii_case(sha1)
+}
+
+fn manifest_identity<'a>(entries: &'a [ContentEntry], sha1: &str) -> Option<&'a ContentEntry> {
+    entries.iter().find(|e| e.project_id.is_some() && hash_matches(e, sha1))
+}
+
+#[derive(Debug)]
+pub(crate) struct ContentConflictError {
+    kind: ContentKind,
+    file_name: String,
+}
+
+impl std::fmt::Display for ContentConflictError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", conflict_message(self.kind, &self.file_name))
+    }
+}
+
+impl std::error::Error for ContentConflictError {}
+
+pub(crate) fn conflict_message(kind: ContentKind, file_name: &str) -> String {
+    format!("Both {file_name} and {file_name}.disabled exist in {}; delete one of them in the folder first.", kind.dir())
+}
+
+pub(crate) fn conflict_error(kind: ContentKind, file_name: &str) -> anyhow::Error {
+    ContentConflictError { kind, file_name: file_name.to_string() }.into()
+}
+
+fn ensure_not_conflicted(entry: &ContentEntry) -> Result<()> {
+    if entry.duplicate_disabled {
+        return Err(conflict_error(entry.kind, &entry.file_name));
+    }
+    Ok(())
+}
+
+pub(crate) fn is_content_conflict(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<ContentConflictError>().is_some()
+}
+
+fn place_on_disk(entry: &mut ContentEntry, disk: &DiskFile, sha1: Option<&str>, keep_identity: bool) {
+    entry.file_name = disk.file_name.clone();
+    entry.enabled = disk.enabled;
+    entry.duplicate_disabled = false;
+    entry.size = disk.size;
+    if let Some(sha1) = sha1 {
+        entry.sha1 = sha1.to_string();
+    }
+    if !keep_identity {
+        clear_identity(entry);
+    }
+}
+
+fn unknown_entry(kind: ContentKind, disk: &DiskFile, sha1: Option<&str>) -> ContentEntry {
+    let mut entry = blank(kind);
+    entry.file_name = disk.file_name.clone();
+    entry.title = file_title(&disk.file_name);
+    entry.enabled = disk.enabled;
+    entry.sha1 = sha1.unwrap_or_default().to_string();
+    entry.size = disk.size;
+    entry
+}
+
 /// Reconciles the manifest with what's on disk: picks up new files, drops deleted ones, notices renames to/from
-/// `.disabled`. Never touches the network.
-pub(crate) fn sync_local(instance: &Instance) -> Result<ContentManifest> {
+/// `.disabled`. Never touches the network or writes the manifest. When `x.jar` and `x.jar.disabled` both exist,
+/// the enabled copy is the one row because that is what the game loads; it keeps the manifest identity only when
+/// its own hash matches, and the stray disabled copy is only recorded as a conflict on that row.
+fn reconcile_local(instance: &Instance, hash_new: bool) -> Result<ContentManifest> {
     let game = instance.game_dir();
-    let mut manifest = load(instance);
-    let mut on_disk: HashMap<(ContentKind, String), bool> = HashMap::new();
+    let manifest = load(instance);
+    let mut on_disk: HashMap<(ContentKind, String, bool), DiskFile> = HashMap::new();
+    let mut disk_states: HashMap<(ContentKind, String), u8> = HashMap::new();
     for kind in ContentKind::ALL {
         let Ok(entries) = std::fs::read_dir(game.join(kind.dir())) else { continue };
         for e in entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())) {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let (name, enabled) = match name.strip_suffix(DISABLED) {
-                Some(n) => (n.to_string(), false),
-                None => (name, true),
+            let name = e.file_name();
+            let Some(actual_name) = name.to_str().map(ToOwned::to_owned) else { continue };
+            let (file_name, enabled) = if has_disabled_suffix(&actual_name) {
+                (actual_name[..actual_name.len() - DISABLED.len()].to_string(), false)
+            } else {
+                (actual_name.clone(), true)
             };
-            if name.ends_with(".jar") || name.ends_with(".zip") {
-                on_disk.insert((kind, name), enabled);
+            let key = file_key(&file_name);
+            if !(key.ends_with(JAR_KEY) || key.ends_with(ZIP_KEY)) {
+                continue;
             }
+            let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+            on_disk.insert((kind, key.clone(), enabled), DiskFile { file_name, actual_name, enabled, size });
+            *disk_states.entry((kind, key)).or_insert(0) |= if enabled { 1 } else { 2 };
         }
     }
-    manifest.entries.retain_mut(|e| match on_disk.remove(&(e.kind, e.file_name.clone())) {
-        Some(enabled) => {
-            e.enabled = enabled;
-            true
-        }
-        None => false,
-    });
-    for ((kind, file_name), enabled) in on_disk {
-        let entry = ContentEntry { file_name: file_name.clone(), kind, title: file_name, enabled, ..blank(kind) };
-        let path = entry.path(&game);
-        let sha1 = download::sha1_file(&path)?;
-        let size = std::fs::metadata(&path)?.len();
-        let title = Path::new(&entry.file_name).file_stem().map_or(entry.title.clone(), |s| s.to_string_lossy().into_owned());
-        manifest.entries.push(ContentEntry { sha1, size, title, ..entry });
+
+    let original = manifest.entries;
+    let mut enabled_rows = HashSet::new();
+    for entry in original.iter().filter(|e| e.enabled) {
+        enabled_rows.insert((entry.kind, file_key(&entry.file_name)));
     }
-    manifest.entries.sort_by_key(|e| (e.kind as u8, e.title.to_lowercase()));
-    Ok(manifest)
+
+    let mut reconciled = Vec::new();
+    let mut conflicts_done = HashSet::new();
+    for entry in &original {
+        let base = (entry.kind, file_key(&entry.file_name));
+        let states = disk_states.get(&base).copied().unwrap_or(0);
+        if states == 0 {
+            continue;
+        }
+        if states == 3 {
+            if conflicts_done.contains(&base) || (!entry.enabled && enabled_rows.contains(&base)) {
+                continue;
+            }
+            let Some(disk) = on_disk.remove(&(base.0, base.1.clone(), true)) else { continue };
+            on_disk.remove(&(base.0, base.1.clone(), false));
+            let sha1 = download::sha1_file(&disk.path(&game, base.0))?;
+            let keep_identity = hash_matches(entry, &sha1);
+            let mut entry = entry.clone();
+            place_on_disk(&mut entry, &disk, Some(&sha1), keep_identity);
+            entry.duplicate_disabled = true;
+            conflicts_done.insert(base);
+            reconciled.push(entry);
+            continue;
+        }
+        // With only one copy on disk, a manual rename keeps the row's identity as before.
+        let state_bit = if entry.enabled { 1 } else { 2 };
+        let wanted = if states & state_bit != 0 { entry.enabled } else { !entry.enabled };
+        let Some(disk) = on_disk.remove(&(base.0, base.1.clone(), wanted)) else { continue };
+        let mut entry = entry.clone();
+        place_on_disk(&mut entry, &disk, None, true);
+        reconciled.push(entry);
+    }
+
+    for ((kind, key, _), disk) in on_disk {
+        let both = disk_states.get(&(kind, key)).copied().unwrap_or(0) == 3;
+        if both && !disk.enabled {
+            continue;
+        }
+        let sha1 = if hash_new || both { Some(download::sha1_file(&disk.path(&game, kind))?) } else { None };
+        let mut entry = unknown_entry(kind, &disk, sha1.as_deref());
+        entry.duplicate_disabled = both;
+        if !disk.enabled
+            && let Some(hash) = sha1.as_deref()
+            && let Some(source) = manifest_identity(&original, hash)
+        {
+            copy_identity(&mut entry, source);
+        }
+        reconciled.push(entry);
+    }
+    reconciled.sort_by_key(|e| (e.kind as u8, e.title.to_lowercase()));
+    Ok(ContentManifest { entries: reconciled })
+}
+
+pub(crate) fn sync_local(instance: &Instance) -> Result<ContentManifest> {
+    reconcile_local(instance, true)
+}
+
+/// The read-only reconciliation preflight uses: deleted files disappear, `.disabled` renames are honoured, and
+/// newly dropped files stay unknown (and therefore unwarned about). Only the `x.jar`/`x.jar.disabled` ambiguity
+/// is hashed, because that hash decides which identity is honest.
+pub(crate) fn reconcile_for_preflight(instance: &Instance) -> Result<ContentManifest> {
+    reconcile_local(instance, false)
 }
 
 pub(crate) fn blank(kind: ContentKind) -> ContentEntry {
@@ -200,11 +409,102 @@ pub(crate) fn blank(kind: ContentKind) -> ContentEntry {
         size: 0,
         url: None,
         enabled: true,
+        duplicate_disabled: false,
         dependency: false,
         requires: vec![],
+        loaders: vec![],
         identified: false,
         icon_url: None,
     }
+}
+
+
+/// Required project dependencies of a version, using the same rule as installation: required dependencies are
+/// recorded/installed; optional, embedded and incompatible entries are not requirements. `requires` stores project
+/// ids, so a rare dependency pinned only by version id cannot be represented without another lookup.
+pub(crate) fn required_dependencies(version: &Version) -> Vec<String> {
+    version
+        .dependencies
+        .iter()
+        .filter(|d| d.dependency_type == DependencyType::Required)
+        .filter_map(|d| d.project_id.clone())
+        .collect()
+}
+
+/// Dependency metadata learned as a side effect of an update check. `None` fields mean the installed manifest
+/// already had a value; concurrent writers keep their newer value either way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MetadataBackfill {
+    file_name: String,
+    sha1: String,
+    project_id: String,
+    version_id: String,
+    requires: Option<Vec<String>>,
+    loaders: Option<Vec<String>>,
+}
+
+/// Finds loaders/requirements missing from a manifest written before they were recorded. The version must be the
+/// exact installed one; update checks already fetch those versions opportunistically, so preflight itself never
+/// has to ask Modrinth.
+pub(crate) fn metadata_backfill(entry: &ContentEntry, version: &Version) -> Option<MetadataBackfill> {
+    if entry.project_id.as_deref() != Some(version.project_id.as_str()) || entry.version_id.as_deref() != Some(version.id.as_str()) {
+        return None;
+    }
+    let requires = if entry.requires.is_empty() {
+        let requires = required_dependencies(version);
+        (!requires.is_empty()).then_some(requires)
+    } else {
+        None
+    };
+    let loaders = (entry.loaders.is_empty() && !version.loaders.is_empty()).then(|| version.loaders.clone());
+    if requires.is_none() && loaders.is_none() {
+        return None;
+    }
+    Some(MetadataBackfill {
+        file_name: entry.file_name.clone(),
+        sha1: entry.sha1.clone(),
+        project_id: version.project_id.clone(),
+        version_id: version.id.clone(),
+        requires,
+        loaders,
+    })
+}
+
+/// Applies metadata patches to a fresh read of content.json and returns whether it wrote anything. Update checks
+/// spend seconds in network requests after their first manifest read; merging here keeps another process's enabled,
+/// dependency, title, or file-list changes instead of writing the stale in-memory manifest back over them.
+pub(crate) fn save_metadata_backfills(instance: &Instance, backfills: &[MetadataBackfill]) -> Result<bool> {
+    if backfills.is_empty() {
+        return Ok(false);
+    }
+    let mut manifest = load(instance);
+    let mut changed = false;
+    for patch in backfills {
+        let Some(entry) = manifest.entries.iter_mut().find(|e| {
+            e.project_id.as_deref() == Some(patch.project_id.as_str())
+                && e.version_id.as_deref() == Some(patch.version_id.as_str())
+                && file_key(&e.file_name) == file_key(&patch.file_name)
+                && e.sha1 == patch.sha1
+        }) else {
+            continue;
+        };
+        if entry.requires.is_empty()
+            && let Some(requires) = &patch.requires
+        {
+            entry.requires = requires.clone();
+            changed = true;
+        }
+        if entry.loaders.is_empty()
+            && let Some(loaders) = &patch.loaders
+        {
+            entry.loaders = loaders.clone();
+            changed = true;
+        }
+    }
+    if changed {
+        save(instance, &manifest)?;
+    }
+    Ok(changed)
 }
 
 /// Local sync, then identifies unknown files on Modrinth by hash. Saves the result.
@@ -223,6 +523,8 @@ pub async fn sync(http: &reqwest::Client, instance: &Instance) -> Result<Content
                     e.project_id = Some(v.project_id.clone());
                     e.version_id = Some(v.id.clone());
                     e.version_number = Some(v.version_number.clone());
+                    e.loaders = v.loaders.clone();
+                    e.requires = required_dependencies(v);
                     e.url = file.map(|f| f.url.clone());
                     e.sha512 = file.and_then(|f| f.hashes.sha512.clone());
                 }
@@ -332,6 +634,12 @@ pub async fn install(
     }
     progress("resolving", 1, 1);
 
+    for p in &planned {
+        if let Some(old) = manifest.entries.iter().find(|e| e.project_id.as_ref() == Some(&p.version.project_id)) {
+            ensure_not_conflicted(old)?;
+        }
+    }
+
     let files: Vec<Download> = planned
         .iter()
         .map(|p| {
@@ -345,13 +653,14 @@ pub async fn install(
     for p in planned {
         let file = p.version.primary_file().expect("checked above");
         let existing = manifest.entries.iter().position(|e| e.project_id.as_ref() == Some(&p.version.project_id));
-        // Replacing an entry (an update) keeps whether it's enabled, and how it was installed unless the user
-        // explicitly asked for it now.
+        // Replacing an entry keeps how it was installed unless the user explicitly asked for it now. An explicit
+        // install of the requested project is also the fix offered for a disabled dependency, so it re-enables that
+        // file; transitive dependencies and updates deliberately keep the user's enabled/disabled choice.
         let (dependency, enabled) = match existing {
             Some(i) => {
                 let old = manifest.entries.remove(i);
                 let _ = std::fs::remove_file(old.path(&game));
-                (old.dependency && (p.dependency || !explicit), old.enabled)
+                (old.dependency && (p.dependency || !explicit), old.enabled || (explicit && !p.dependency))
             }
             None => (p.dependency, true),
         };
@@ -367,8 +676,10 @@ pub async fn install(
             size: file.size,
             url: Some(file.url.clone()),
             enabled,
+            duplicate_disabled: false,
             dependency,
             requires: p.requires,
+            loaders: p.version.loaders.clone(),
             identified: true,
             icon_url: Some(p.icon_url.unwrap_or_default()),
         };
@@ -384,11 +695,15 @@ pub async fn install(
 pub fn remove(instance: &Instance, kind: ContentKind, file_name: &str) -> Result<ContentManifest> {
     let game = instance.game_dir();
     let mut manifest = sync_local(instance)?;
+    let matches = |e: &ContentEntry| e.kind == kind && e.file_name == file_name;
+    // The enabled copy is the logical entry; a conflicted pair must be resolved in the folder first.
     let i = manifest
         .entries
         .iter()
-        .position(|e| e.kind == kind && e.file_name == file_name)
+        .position(|e| matches(e) && e.enabled)
+        .or_else(|| manifest.entries.iter().position(matches))
         .with_context(|| format!("{file_name} is not installed"))?;
+    ensure_not_conflicted(&manifest.entries[i])?;
     let mut removed = vec![manifest.entries.remove(i)];
     loop {
         let needed: HashSet<&String> = manifest.entries.iter().flat_map(|e| &e.requires).collect();
@@ -397,6 +712,9 @@ pub fn remove(instance: &Instance, kind: ContentKind, file_name: &str) -> Result
             Some(i) => removed.push(manifest.entries.remove(i)),
             None => break,
         }
+    }
+    if let Some(conflicted) = removed.iter().find(|e| e.duplicate_disabled) {
+        return Err(conflict_error(conflicted.kind, &conflicted.file_name));
     }
     for e in removed {
         let _ = std::fs::remove_file(e.path(&game));
@@ -409,15 +727,23 @@ pub fn remove(instance: &Instance, kind: ContentKind, file_name: &str) -> Result
 pub fn set_enabled(instance: &Instance, kind: ContentKind, file_name: &str, enabled: bool) -> Result<ContentManifest> {
     let game = instance.game_dir();
     let mut manifest = sync_local(instance)?;
-    let entry = manifest
+    let index = manifest
         .entries
-        .iter_mut()
-        .find(|e| e.kind == kind && e.file_name == file_name)
+        .iter()
+        .position(|e| e.kind == kind && e.file_name == file_name && e.enabled != enabled)
+        .or_else(|| manifest.entries.iter().position(|e| e.kind == kind && e.file_name == file_name))
         .with_context(|| format!("{file_name} is not installed"))?;
+    let entry = &mut manifest.entries[index];
+    ensure_not_conflicted(entry)?;
     if entry.enabled != enabled {
         let from = entry.path(&game);
         entry.enabled = enabled;
-        std::fs::rename(&from, entry.path(&game))?;
+        let to = entry.path(&game);
+        if to.exists() {
+            let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file_name.to_string());
+            bail!("{name} already exists; remove one copy first");
+        }
+        std::fs::rename(&from, &to)?;
     }
     save(instance, &manifest)?;
     Ok(manifest)
@@ -438,6 +764,7 @@ pub async fn check_updates(http: &reqwest::Client, instance: &Instance) -> Resul
     let mr = Modrinth { http };
     let game_version = instance.config.minecraft.as_str();
     let mut candidates = Vec::new();
+    let mut latest_versions = HashMap::new();
     for kind in ContentKind::ALL {
         let entries: Vec<&ContentEntry> = manifest.entries.iter().filter(|e| e.kind == kind && e.project_id.is_some()).collect();
         let hashes: Vec<String> = entries.iter().map(|e| e.sha1.clone()).collect();
@@ -447,12 +774,33 @@ pub async fn check_updates(http: &reqwest::Client, instance: &Instance) -> Resul
                 candidates.push((e.clone(), v.clone()));
             }
         }
+        latest_versions.extend(latest);
     }
     let projects: HashSet<String> = candidates.iter().map(|(_, v)| v.project_id.clone()).collect();
     let mut version_lists = HashMap::new();
     for project in projects {
         version_lists.insert(project.clone(), mr.project_versions(&project, &[], &[]).await?);
     }
+
+    // These responses are already here for update checking. When one describes the exact installed version, use it
+    // to fill fields missing from older manifests instead of making preflight fetch metadata later. Merge those
+    // patches into a fresh manifest read: the network window above is far too long to write the stale one back.
+    let mut backfills = Vec::new();
+    for entry in &manifest.entries {
+        if let Some(version) = latest_versions.get(&entry.sha1)
+            && let Some(patch) = metadata_backfill(entry, version)
+        {
+            backfills.push(patch);
+        }
+        if let Some(versions) = entry.project_id.as_ref().and_then(|id| version_lists.get(id))
+            && let Some(version) = entry.version_id.as_deref().and_then(|id| versions.iter().find(|v| v.id == id))
+            && let Some(patch) = metadata_backfill(entry, version)
+        {
+            backfills.push(patch);
+        }
+    }
+    save_metadata_backfills(instance, &backfills)?;
+
     let mut updates = Vec::new();
     for (e, v) in candidates {
         let newer = e.version_id.as_deref().is_none_or(|current| {
@@ -467,6 +815,7 @@ pub async fn check_updates(http: &reqwest::Client, instance: &Instance) -> Resul
                 current: e.version_number.clone(),
                 new_version_id: v.id.clone(),
                 new_version_number: v.version_number.clone(),
+                duplicate_disabled: e.duplicate_disabled,
             });
         }
     }
@@ -474,15 +823,37 @@ pub async fn check_updates(http: &reqwest::Client, instance: &Instance) -> Resul
 }
 
 /// Applies every available update (new required dependencies come along too).
-pub async fn apply_updates(http: &reqwest::Client, paths: &Paths, instance: &Instance, progress: &ProgressFn) -> Result<ContentManifest> {
+pub async fn apply_updates(http: &reqwest::Client, paths: &Paths, instance: &Instance, progress: &ProgressFn) -> Result<UpdateReport> {
     let updates = check_updates(http, instance).await?;
     let total = updates.len() as u64;
+    let mut skipped = Vec::new();
     for (i, u) in updates.iter().enumerate() {
         progress("updating", i as u64, total);
-        install(http, paths, instance, Some(&u.project_id), Some(&u.new_version_id), false, progress).await?;
+        if u.duplicate_disabled {
+            skipped.push(SkippedUpdate {
+                file_name: u.file_name.clone(),
+                title: u.title.clone(),
+                kind: u.kind,
+                project_id: u.project_id.clone(),
+                reason: conflict_message(u.kind, &u.file_name),
+            });
+            continue;
+        }
+        match install(http, paths, instance, Some(&u.project_id), Some(&u.new_version_id), false, progress).await {
+            Ok(_) => {}
+            Err(e) if is_content_conflict(&e) => skipped.push(SkippedUpdate {
+                file_name: u.file_name.clone(),
+                title: u.title.clone(),
+                kind: u.kind,
+                project_id: u.project_id.clone(),
+                reason: e.to_string(),
+            }),
+            Err(e) => return Err(e),
+        }
     }
     progress("updating", total, total);
-    sync(http, instance).await
+    let manifest = sync(http, instance).await?;
+    Ok(UpdateReport { manifest, skipped })
 }
 
 /// Forgets the manifest entries for instance-relative paths (for example `mods/a.jar`), so the next sync
@@ -540,12 +911,194 @@ mod tests {
     }
 
     #[test]
+    fn version_metadata_records_required_dependencies_and_backfills_only_the_exact_version() {
+        let dependency = |project_id: Option<&str>, dependency_type: DependencyType| crate::modrinth::Dependency {
+            version_id: None,
+            project_id: project_id.map(str::to_string),
+            dependency_type,
+        };
+        let mut v = version("v1", "2026-11-20T00:00:00Z");
+        v.loaders = vec!["fabric".into()];
+        v.dependencies = vec![
+            dependency(Some("required-lib"), DependencyType::Required),
+            dependency(Some("optional-lib"), DependencyType::Optional),
+            dependency(Some("embedded-lib"), DependencyType::Embedded),
+            dependency(Some("incompatible-lib"), DependencyType::Incompatible),
+            dependency(None, DependencyType::Required),
+        ];
+        assert_eq!(required_dependencies(&v), ["required-lib"]);
+
+        let e = ContentEntry { project_id: Some("project".into()), version_id: Some("v1".into()), ..blank(ContentKind::Mod) };
+        let patch = metadata_backfill(&e, &v).expect("exact installed version backfills");
+        assert_eq!(patch.requires.as_deref(), Some(&["required-lib".to_string()][..]));
+        assert_eq!(patch.loaders.as_deref(), Some(&["fabric".to_string()][..]));
+
+        let other = ContentEntry { project_id: Some("project".into()), version_id: Some("v0".into()), ..blank(ContentKind::Mod) };
+        assert!(metadata_backfill(&other, &v).is_none(), "never copy facts from a different installed version");
+    }
+
+    #[test]
+    fn metadata_backfill_merges_into_a_concurrently_changed_manifest() {
+        let dir = std::env::temp_dir().join(format!("ferro-content-backfill-{}", uuid::Uuid::new_v4().simple()));
+        let inst = instance(&dir);
+        let mut installed = entry("mod.jar", "project", false, &[]);
+        installed.version_id = Some("v1".into());
+        installed.sha1 = "abc".into();
+        save(&inst, &ContentManifest { entries: vec![installed.clone()] }).unwrap();
+
+        let mut v = version("v1", "2026-11-20T00:00:00Z");
+        v.loaders = vec!["fabric".into()];
+        v.dependencies = vec![crate::modrinth::Dependency { version_id: None, project_id: Some("required-lib".into()), dependency_type: DependencyType::Required }];
+        let patch = metadata_backfill(&installed, &v).unwrap();
+
+        // Another process writes the manifest between the update check's first read and its post-network save.
+        let mut concurrent = load(&inst);
+        concurrent.entries[0].enabled = false;
+        concurrent.entries[0].dependency = true;
+        concurrent.entries[0].title = "Concurrent title".into();
+        concurrent.entries[0].version_number = Some("concurrent".into());
+        save(&inst, &concurrent).unwrap();
+
+        assert!(save_metadata_backfills(&inst, std::slice::from_ref(&patch)).unwrap());
+        let merged = load(&inst);
+        assert_eq!(merged.entries[0].requires, ["required-lib"]);
+        assert_eq!(merged.entries[0].loaders, ["fabric"]);
+        assert!(!merged.entries[0].enabled, "the concurrent enabled state is not clobbered");
+        assert!(merged.entries[0].dependency, "the concurrent dependency state is not clobbered");
+        assert_eq!(merged.entries[0].title, "Concurrent title");
+        assert_eq!(merged.entries[0].version_number.as_deref(), Some("concurrent"));
+        assert!(!save_metadata_backfills(&inst, &[patch]).unwrap(), "a second merge has nothing to write");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn update_candidates_must_be_newer_than_the_installed_version() {
         let beta = version("beta", "2026-11-20T00:00:00Z");
         let release = version("release", "2026-11-10T00:00:00Z");
         let versions = vec![beta.clone(), release.clone()];
         assert!(!version_is_newer(&versions, "beta", &release), "the latest release must not downgrade a newer beta");
         assert!(version_is_newer(&versions, "release", &beta));
+    }
+
+    #[test]
+    fn file_key_matches_windows_ordinal_ignore_case() {
+        use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+
+        fn equal_ordinal_ignore_case(a: &str, b: &str) -> bool {
+            let a: Vec<u16> = a.encode_utf16().collect();
+            let b: Vec<u16> = b.encode_utf16().collect();
+            unsafe { CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) == CSTR_EQUAL }
+        }
+
+        for (a, b) in [
+            ("ẞ-mod.jar", "ß-mod.jar"),
+            ("loom-api.jar", "LOOM-API.JAR"),
+            ("loom-api-ünïcode.jar", "LOOM-API-ÜNÏCODE.JAR"),
+        ] {
+            assert_eq!(file_key(a) == file_key(b), equal_ordinal_ignore_case(a, b), "{a} vs {b}");
+        }
+        assert_ne!(file_key("ẞ-mod.jar"), file_key("ß-mod.jar"));
+        assert_eq!(file_key("loom-api.jar"), file_key("LOOM-API.JAR"));
+        assert_eq!(file_key("loom-api-ünïcode.jar"), file_key("LOOM-API-ÜNÏCODE.JAR"));
+    }
+
+    fn both_copies_instance(name: &str) -> (PathBuf, Instance, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ferro-content-{name}-{}", uuid::Uuid::new_v4().simple()));
+        let inst = instance(&dir);
+        let mods = inst.game_dir().join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::write(mods.join("x.jar"), b"enabled").unwrap();
+        std::fs::write(mods.join("x.jar.disabled"), b"disabled").unwrap();
+        (dir, inst, mods)
+    }
+
+    #[test]
+    fn local_sync_conflicted_copies_are_one_enabled_row() {
+        let (dir, inst, mods) = both_copies_instance("conflict-row");
+        let mut manifest_entry = entry("x.jar", "x", false, &["library"]);
+        manifest_entry.loaders = vec!["fabric".into()];
+        manifest_entry.sha1 = download::sha1_file(&mods.join("x.jar.disabled")).unwrap();
+        save(&inst, &ContentManifest { entries: vec![manifest_entry] }).unwrap();
+
+        let synced = sync_local(&inst).unwrap();
+        assert_eq!(synced.entries.len(), 1, "the conflict is one row, not two");
+        let row = &synced.entries[0];
+        assert_eq!(row.file_name, "x.jar");
+        assert!(row.enabled);
+        assert!(row.duplicate_disabled);
+        assert_eq!(row.sha1, download::sha1_file(&mods.join("x.jar")).unwrap());
+        assert_eq!(row.project_id, None, "different bytes cannot keep the manifest identity");
+        assert!(row.requires.is_empty() && row.loaders.is_empty());
+
+        std::fs::write(mods.join("x.jar"), b"disabled").unwrap();
+        let synced = sync_local(&inst).unwrap();
+        assert_eq!(synced.entries.len(), 1);
+        assert!(synced.entries[0].duplicate_disabled);
+        assert_eq!(synced.entries[0].project_id.as_deref(), Some("x"), "matching enabled bytes keep the manifest identity");
+        assert_eq!(synced.entries[0].requires, ["library"]);
+        assert_eq!(synced.entries[0].loaders, ["fabric"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn conflicted_toggle_and_remove_are_refused_without_touching_either_copy() {
+        let (dir, inst, mods) = both_copies_instance("toggle-remove");
+        save(&inst, &ContentManifest { entries: vec![entry("x.jar", "x", false, &[])] }).unwrap();
+        let want = conflict_message(ContentKind::Mod, "x.jar");
+
+        let err = set_enabled(&inst, ContentKind::Mod, "x.jar", false).unwrap_err();
+        assert_eq!(err.to_string(), want, "{err:#}");
+        assert_eq!(std::fs::read(mods.join("x.jar")).unwrap(), b"enabled");
+        assert_eq!(std::fs::read(mods.join("x.jar.disabled")).unwrap(), b"disabled");
+
+        let err = remove(&inst, ContentKind::Mod, "x.jar").unwrap_err();
+        assert_eq!(err.to_string(), want, "{err:#}");
+        assert_eq!(std::fs::read(mods.join("x.jar")).unwrap(), b"enabled");
+        assert_eq!(std::fs::read(mods.join("x.jar.disabled")).unwrap(), b"disabled");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn non_unicode_file_names_are_skipped_by_reconciliation() {
+        use std::os::windows::ffi::OsStringExt;
+
+        let dir = std::env::temp_dir().join(format!("ferro-content-surrogate-{}", uuid::Uuid::new_v4().simple()));
+        let inst = instance(&dir);
+        let mods = inst.game_dir().join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::write(mods.join("ok.jar"), b"ok").unwrap();
+        let bad = std::ffi::OsString::from_wide(&[0xd800, 0x002e, 0x006a, 0x0061, 0x0072]);
+        std::fs::write(mods.join(PathBuf::from(bad)), b"not unicode").unwrap();
+
+        for manifest in [sync_local(&inst).unwrap(), reconcile_for_preflight(&inst).unwrap()] {
+            assert_eq!(manifest.entries.len(), 1);
+            assert_eq!(manifest.entries[0].file_name, "ok.jar");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn local_sync_matches_case_insensitively_and_keeps_the_disk_spelling() {
+        let dir = std::env::temp_dir().join(format!("ferro-content-case-{}", uuid::Uuid::new_v4().simple()));
+        let inst = instance(&dir);
+        let mods = inst.game_dir().join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let manifest_name = "loom-api-ünïcode-2.0.0.jar";
+        let disk_name = "LOOM-API-ÜNÏCODE-2.0.0.JAR";
+        std::fs::write(mods.join(disk_name), b"library").unwrap();
+        save(&inst, &ContentManifest { entries: vec![entry(manifest_name, "loom-api", false, &[])] }).unwrap();
+
+        let synced = sync_local(&inst).unwrap();
+        assert_eq!(synced.entries.len(), 1, "a case-only rename must not drop the manifest entry");
+        assert_eq!(synced.entries[0].file_name, disk_name, "comparison folding never rewrites the real name");
+        assert_eq!(synced.entries[0].project_id.as_deref(), Some("loom-api"));
+        assert!(synced.entries[0].enabled);
+
+        std::fs::rename(mods.join(disk_name), mods.join(format!("{disk_name}.DISABLED"))).unwrap();
+        let synced = sync_local(&inst).unwrap();
+        assert_eq!(synced.entries.len(), 1);
+        assert!(!synced.entries[0].enabled, "the disabled suffix is case-insensitive too");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

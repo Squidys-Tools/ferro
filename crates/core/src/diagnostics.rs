@@ -109,7 +109,7 @@ pub struct SystemInfo {
     pub arch: String,
     pub cpu: String,
     pub cpu_cores: usize,
-    pub memory_mb: u32,
+    pub memory_mb: Option<u32>,
     pub gpus: Vec<String>,
 }
 
@@ -6177,7 +6177,7 @@ fn collect_with_redactor(
         arch: std::env::consts::ARCH.to_string(),
         cpu: redactor.redact(&cpu),
         cpu_cores,
-        memory_mb: crate::win::total_memory_mb(),
+        memory_mb: crate::win::physical_memory_mb(),
         gpus: crate::win::gpu_names().into_iter().map(|g| redactor.redact(&g)).collect(),
     };
 
@@ -6376,7 +6376,7 @@ pub fn suggested_title(report: &DiagnosticsReport) -> String {
 pub fn summary_line(report: &DiagnosticsReport) -> String {
     let mut parts = vec![
         report.system.os.clone(),
-        format!("{} GB RAM", (report.system.memory_mb as f64 / 1024.0).round() as u32),
+        report.system.memory_mb.map_or_else(|| "unknown RAM".to_string(), |mb| format!("{} GB RAM", (mb as f64 / 1024.0).round() as u32)),
     ];
     if let Some(inst) = &report.instance {
         parts.push(format!("{} mods", inst.mod_count));
@@ -6401,7 +6401,10 @@ fn push_environment_and_analysis(out: &mut String, report: &DiagnosticsReport) {
     out.push_str(&format!("- **Launcher:** {} {}{demo_tag}\n", report.system.launcher_name, report.system.launcher_version));
     out.push_str(&format!("- **OS:** {} ({})\n", report.system.os, report.system.arch));
     out.push_str(&format!("- **CPU:** {} ({} cores)\n", report.system.cpu, report.system.cpu_cores));
-    out.push_str(&format!("- **Memory:** {} MB\n", report.system.memory_mb));
+    out.push_str(&match report.system.memory_mb {
+        Some(mb) => format!("- **Memory:** {mb} MB\n"),
+        None => "- **Memory:** unknown\n".to_string(),
+    });
     if !report.system.gpus.is_empty() {
         out.push_str(&format!("- **GPU:** {}\n", report.system.gpus.join(", ")));
     }

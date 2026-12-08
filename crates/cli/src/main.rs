@@ -65,7 +65,12 @@ enum Cmd {
         /// Return as soon as the game starts instead of waiting for it to exit.
         #[arg(long)]
         detach: bool,
+        /// Launch even when blocking pre-launch problems are found.
+        #[arg(long)]
+        ignore_checks: bool,
     },
+    /// Run the pre-launch checks for an instance.
+    Check { instance: String },
     /// Search Modrinth.
     Search {
         #[arg(default_value = "")]
@@ -396,7 +401,7 @@ fn human(bytes: u64) -> String {
 
 fn print_content(m: &ContentManifest) {
     for e in &m.entries {
-        let flags = format!("{}{}", if e.enabled { "" } else { " [disabled]" }, if e.dependency { " [dependency]" } else { "" });
+        let flags = format!("{}{}{}", if e.enabled { "" } else { " [disabled]" }, if e.dependency { " [dependency]" } else { "" }, if e.duplicate_disabled { " [conflict]" } else { "" });
         println!("{:<13} {:<32} {:<28} {}{flags}", e.kind.dir(), e.title, e.version_number.as_deref().unwrap_or("-"), e.file_name);
     }
 }
@@ -449,6 +454,20 @@ impl LoaderChoice {
             LoaderChoice::Neoforge => Some(LoaderKind::NeoForge),
             LoaderChoice::Forge => Some(LoaderKind::Forge),
         }
+    }
+}
+
+fn print_launch_check(check: &ferro_core::preflight::LaunchCheck) {
+    if check.problems.is_empty() {
+        println!("pre-launch checks: no problems");
+        return;
+    }
+    for p in &check.problems {
+        let severity = match p.severity {
+            ferro_core::preflight::Severity::Blocking => "blocking",
+            ferro_core::preflight::Severity::Warning => "warning",
+        };
+        println!("{severity}: {} — {}", p.title, p.detail);
     }
 }
 
@@ -537,10 +556,22 @@ async fn main() -> Result<()> {
                 println!("default account set");
             }
         },
-        Cmd::Launch { instance, account, server, verify, detach } => {
+        Cmd::Launch { instance, account, server, verify, detach, ignore_checks } => {
             let verify = if verify { Verify::Strict } else { Verify::Size };
-            let mut launched = core.launch(&instance, account.as_deref(), server.as_deref(), verify, &progress_bar()).await?;
+            let mut launched = match core.launch(&instance, account.as_deref(), server.as_deref(), verify, ignore_checks, &progress_bar()).await {
+                Ok(launched) => launched,
+                Err(err) => {
+                    if let Some(check) = err.downcast_ref::<ferro_core::preflight::LaunchCheckError>() {
+                        print_launch_check(&check.check);
+                        anyhow::bail!("launch cancelled by blocking pre-launch problems (use --ignore-checks to override)");
+                    }
+                    return Err(err);
+                }
+            };
             let _ = core.record_play(&instance, None);
+            if let Some(check) = launched.check.as_ref().filter(|c| !c.problems.is_empty()) {
+                print_launch_check(check);
+            }
             let t = launched.timings;
             eprintln!(
                 "\nlaunched pid {} ({} path, prepare {} ms, spawn {} ms)",
@@ -554,6 +585,13 @@ async fn main() -> Result<()> {
                 let status = tokio::task::spawn_blocking(move || launched.child.wait()).await??;
                 let _ = core.record_play(&instance, Some(started.elapsed().as_secs()));
                 eprintln!("game exited: {status}");
+            }
+        }
+        Cmd::Check { instance } => {
+            let check = core.launch_check(&instance).await?;
+            print_launch_check(&check);
+            if check.has_blocking() {
+                anyhow::bail!("blocking pre-launch problems found");
             }
         }
         Cmd::Search { query, kind, instance } => {
@@ -578,7 +616,11 @@ async fn main() -> Result<()> {
             }
             eprintln!("{} update(s)", updates.len());
             if apply && !updates.is_empty() {
-                print_content(&core.apply_updates(&instance, &progress_bar()).await?);
+                let report = core.apply_updates(&instance, &progress_bar()).await?;
+                for skipped in &report.skipped {
+                    eprintln!("\nskipped {}: {}", skipped.title, skipped.reason);
+                }
+                print_content(&report.manifest);
             }
         }
         Cmd::Delete { instance, yes } => {

@@ -54,15 +54,32 @@ pub fn recycle(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// Physical memory installed, in MiB.
-pub fn total_memory_mb() -> u32 {
+/// Physical memory installed, in MiB; `None` when Windows cannot report it.
+pub fn physical_memory_mb() -> Option<u32> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
-        return 8192;
+        return None;
     }
-    (status.ullTotalPhys / (1024 * 1024)) as u32
+    Some((status.ullTotalPhys / (1024 * 1024)) as u32)
+}
+
+/// Physical memory with a conservative fallback for UI-side memory clamps. Checks that make factual statements
+/// about the machine must use `physical_memory_mb` instead and treat `None` as unknown.
+pub fn total_memory_mb() -> u32 {
+    physical_memory_mb().unwrap_or(8192)
+}
+
+/// Free bytes available to the current user on the volume containing `path`.
+pub fn free_disk_bytes(path: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let absolute = std::path::absolute(path).ok()?;
+    let wide: Vec<u16> = absolute.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut free = 0u64;
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(free)
 }
 
 /// Number of hard links to a file.

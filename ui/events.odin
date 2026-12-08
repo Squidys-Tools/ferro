@@ -64,7 +64,7 @@ Account :: struct {
 
 Content_Entry :: struct {
 	file_name, kind, title, version, project_id, icon_url: string,
-	enabled, dependency:                         bool,
+	enabled, dependency, duplicate_disabled:         bool,
 }
 
 Update_Info :: struct {
@@ -94,9 +94,11 @@ Operation :: struct {
 }
 
 Launch :: struct {
-	request:  u64,
-	instance: string, // id of the instance being launched or last launched
-	stage:    string,
+	request:       u64,
+	check_request: u64,
+	instance:      string, // id of the instance being launched or last launched
+	server:        string, // direct-join address to keep across the pre-launch check
+	stage:         string,
 	done:    u64,
 	total:   u64,
 	running: bool,
@@ -104,6 +106,10 @@ Launch :: struct {
 
 Version_Row :: struct {
 	id, number, kind, games, loaders, date: string,
+}
+
+Launch_Check_Problem :: struct {
+	id, severity, title, detail, action, project_id, project: string,
 }
 
 Dialog_Kind :: enum {
@@ -121,6 +127,7 @@ Dialog_Kind :: enum {
 	Delete_Skin, // confirm deleting the skin whose id is `project_id`
 	Export, // export options for `instance`
 	Report_Problem, // redacted diagnostics preview, zip export, and GitCafe issue link
+	Launch_Check, // pre-launch problems for `instance`; details live in `problems`
 }
 
 Dialog :: struct {
@@ -132,6 +139,7 @@ Dialog :: struct {
 	server_index: int,
 	loading:    bool,
 	rows:       [dynamic]Version_Row,
+	problems:   [dynamic]Launch_Check_Problem,
 	store:      Store,
 }
 
@@ -144,9 +152,11 @@ open_dialog :: proc(kind: Dialog_Kind, title: string, instance := "", project_id
 	app.dialog.server_index = -1
 	app.dialog.loading = kind == .Versions
 	clear(&app.dialog.rows)
+	clear(&app.dialog.problems)
 	if kind == .Duplicate {app.duplicate_worlds = true}
 	ui.focus = 0
 	scroll_reset("versions")
+	scroll_reset("launch-check")
 	if kind == .Versions {
 		app.dialog.request = send(struct {
 			op, project_id: string,
@@ -160,6 +170,13 @@ close_dialog :: proc() {
 	app.dialog.request = 0
 	app.diag.request = 0
 	app.diag.loading = false
+	// Dialog rows and their strings are only valid while the dialog is open. The row backing arrays use the ordinary
+	// allocator rather than the dialog arena, so keeping them after close retains the largest dialog ever shown.
+	delete(app.dialog.rows)
+	app.dialog.rows = nil
+	delete(app.dialog.problems)
+	app.dialog.problems = nil
+	store_reset(&app.dialog.store)
 }
 
 format_bytes :: proc(n: u64) -> string {
@@ -405,7 +422,24 @@ handle_event :: proc(e: json.Object) {
 		}
 		if matched {
 			if project == "" {
-				clear(&app.updates)
+				skipped := jarr(e, "skipped_updates")
+				if len(skipped) == 0 {
+					clear(&app.updates)
+				} else {
+					for i := len(app.updates) - 1; i >= 0; i -= 1 {
+						keep := false
+						for v in skipped {
+							if o := v.(json.Object) or_else nil; o != nil && jstr(o, "project_id") == app.updates[i].project_id {keep = true}
+						}
+						if !keep {ordered_remove(&app.updates, i)}
+					}
+				}
+				for v in skipped {
+					if o := v.(json.Object) or_else nil; o != nil {
+						title, reason := jstr(o, "title"), jstr(o, "reason")
+						if reason != "" {queue_status(concat({"Skipped ", title, ": ", reason}))}
+					}
+				}
 			} else {
 				remove := -1
 				for u, i in app.updates {
@@ -427,6 +461,7 @@ handle_event :: proc(e: json.Object) {
 				icon_url = strings.clone(jstr(o, "icon_url"), a),
 				enabled = jbool(o, "enabled"),
 				dependency = jbool(o, "dependency"),
+				duplicate_disabled = jbool(o, "duplicate_disabled"),
 			})
 		}
 	case "local_content_installed":
@@ -632,6 +667,33 @@ handle_event :: proc(e: json.Object) {
 			replace(&app.op_stage, stage)
 			app.op.done, app.op.total = done, total
 		}
+	case "launch_check":
+		from_check := request == app.launch.check_request
+		from_launch := request == app.launch.request
+		if !from_check && !from_launch {return}
+		if from_check {app.launch.check_request = 0}
+		if from_launch {app.launch.request = 0}
+		rows := jarr(e, "problems")
+		if len(rows) == 0 {
+			if from_check {start_launch(false)}
+			return
+		}
+		inst, _ := instance_by_id(jstr(e, "instance"))
+		open_dialog(.Launch_Check, inst.name, inst.id)
+		a := store_allocator(&app.dialog.store)
+		for v in rows {
+			o := v.(json.Object) or_continue
+			action := o["action"].(json.Object) or_else nil
+			append(&app.dialog.problems, Launch_Check_Problem {
+				id = strings.clone(jstr(o, "id"), a),
+				severity = strings.clone(jstr(o, "severity"), a),
+				title = strings.clone(jstr(o, "title"), a),
+				detail = strings.clone(jstr(o, "detail"), a),
+				action = strings.clone(jstr(action, "type"), a),
+				project_id = strings.clone(jstr(action, "project_id"), a),
+				project = strings.clone(jstr(action, "name"), a),
+			})
+		}
 	case "launched":
 		t := e["timings"].(json.Object) or_else nil
 		inst, _ := instance_by_id(app.launch.instance)
@@ -678,6 +740,7 @@ handle_event :: proc(e: json.Object) {
 		if request == app.saves.backup {app.saves.backup = 0; replace(&app.saves.backing, "")}
 		if request == app.saves.restore {app.saves.restore = 0; replace(&app.saves.restoring, "")}
 		if request == app.launch.request {app.launch.request = 0}
+		if request == app.launch.check_request {app.launch.check_request = 0}
 		if request == app.op.request {app.op.request = 0}
 		if request == app.java_request {app.java_request = 0}
 		if request == app.form.java_req {app.form.java_req = 0}

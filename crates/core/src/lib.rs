@@ -23,6 +23,7 @@ pub mod modrinth;
 pub mod mrpack;
 pub mod nbt;
 pub mod paths;
+pub mod preflight;
 pub mod rules;
 pub mod saves;
 pub mod servers;
