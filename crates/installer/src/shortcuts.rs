@@ -104,21 +104,19 @@ pub fn desktop_shortcut() -> Result<PathBuf> {
 }
 
 pub fn create_shortcuts(target: &Path, desktop: bool) -> Result<()> {
-    let target = canonicalize_path(target)?;
     let start = start_menu_shortcut()?;
     if let Some(parent) = start.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("couldn't create Start menu folder {}", parent.display()))?;
     }
-    create_shortcut(&start, &target)?;
+    create_shortcut(&start, target)?;
     if desktop {
-        create_shortcut(&desktop_shortcut()?, &target)?;
+        create_shortcut(&desktop_shortcut()?, target)?;
     }
     Ok(())
 }
 
 pub fn remove_shortcuts(target: &Path) -> Result<()> {
-    let target = canonicalize_path(target)?;
     let expected = target.join("ferro-ui.exe");
     let mut errors = Vec::new();
     for path in [start_menu_shortcut(), desktop_shortcut()] {
@@ -173,9 +171,12 @@ fn with_shell_link<T>(
 }
 
 fn create_shortcut(path: &Path, target: &Path) -> Result<()> {
+    // The shell-link write is the production boundary: shortcuts always store the same long-form target spelling,
+    // regardless of whether the installer was handed an 8.3, differently-cased, relative, or otherwise aliased path.
+    let target = canonicalize_path(target)?;
     with_shell_link(|object, link_vtable| {
         let exe = wide_path(&target.join("ferro-ui.exe"));
-        let working_dir = wide_path(target);
+        let working_dir = wide_path(&target);
         check(
             unsafe { (link_vtable.set_path)(object, exe.as_ptr()) },
             "setting the shortcut target",
@@ -261,7 +262,6 @@ mod tests {
         let root = temp_test_dir("shortcut");
         let install = root.join("install");
         std::fs::create_dir_all(&install).unwrap();
-        let install = canonicalize_path(&install).unwrap();
         let shortcut = root.join("Ferro.lnk");
         create_shortcut(&shortcut, &install).unwrap();
         let target = read_shortcut_target(&shortcut).unwrap();

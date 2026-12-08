@@ -30,6 +30,15 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
+/// Windows file lookups are case-insensitive. Match `CompareStringOrdinal(..., TRUE)`: uppercase each UTF-16
+/// code unit with Windows' simple 1:1 table rather than Rust's Unicode lowercase (which folds `ß` to `ss`).
+/// The folded key is only for comparison, never for the name shown or written.
+pub(crate) fn windows_uppercase(text: &str) -> String {
+    use windows_sys::Wdk::System::SystemServices::RtlUpcaseUnicodeChar;
+    let wide: Vec<u16> = text.encode_utf16().map(|c| unsafe { RtlUpcaseUnicodeChar(c) }).collect();
+    String::from_utf16(&wide).expect("1:1 UTF-16 uppercasing keeps valid surrogate pairs")
+}
+
 pub(crate) fn extended_path(path: &Path) -> std::io::Result<PathBuf> {
     use std::path::{Component, Prefix};
     let verbatim = matches!(

@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use windows_sys::Wdk::System::SystemServices::RtlUpcaseUnicodeChar;
 
 use crate::download::{self, Download, ProgressFn, Verify};
 use crate::instance::{Instance, Loader};
@@ -171,12 +170,8 @@ pub(crate) fn save(instance: &Instance, manifest: &ContentManifest) -> Result<()
     write_json(&manifest_path(instance), manifest)
 }
 
-/// Windows file lookups are case-insensitive. Match `CompareStringOrdinal(..., TRUE)`: uppercase each UTF-16
-/// code unit with Windows' simple 1:1 table rather than Rust's Unicode lowercase (which folds `ß` to `ss`).
-/// The folded key is only for comparison, never for the name shown or written.
 fn file_key(name: &str) -> String {
-    let wide: Vec<u16> = name.encode_utf16().map(|c| unsafe { RtlUpcaseUnicodeChar(c) }).collect();
-    String::from_utf16(&wide).expect("1:1 UTF-16 uppercasing keeps valid surrogate pairs")
+    crate::fs::windows_uppercase(name)
 }
 
 const DISABLED_KEY: &str = ".DISABLED";

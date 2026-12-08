@@ -376,24 +376,88 @@ fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
-fn uses_reparse_path(path: &Path, target: &Path) -> bool {
+/// One filesystem location in the only representation import policy may compare. `locate` is the only resolving
+/// constructor: it resolves the deepest existing ancestor to its final path (expanding 8.3 aliases and reparse
+/// points), then re-appends the missing tail. `key` is the Windows case-folded form used for identity checks. Keep
+/// this type private: serialized candidates and user input stay paths at the boundary, while every policy decision
+/// inside the module receives an already-located value.
+#[derive(Clone, Debug)]
+struct Location {
+    path: PathBuf,
+    key: PathBuf,
+}
+
+impl Location {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn key(&self) -> &Path {
+        &self.key
+    }
+
+    fn join(&self, path: impl AsRef<Path>) -> Self {
+        locate(&self.path.join(path))
+    }
+}
+
+impl PartialEq for Location {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+impl Eq for Location {}
+
+impl AsRef<Path> for Location {
+    fn as_ref(&self) -> &Path {
+        self.path()
+    }
+}
+
+impl std::hash::Hash for Location {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key.hash(state);
+    }
+}
+
+fn locate(path: &Path) -> Location {
+    let path = canonical_or_absolute(path);
+    let key = path_key(&path);
+    Location { path, key }
+}
+
+/// Normalizes a path that is already a final detected/canonical target without resolving it again. This is only
+/// for serialized approval fingerprints: resolving a stored target at import time would follow a replacement
+/// junction and erase precisely the retargeting those fingerprints exist to reject.
+fn locate_final(path: &Path) -> Location {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let key = path_key(&path);
+    Location { path, key }
+}
+
+/// Reparse detection intentionally compares the user-visible spelling with the final located target. This is the
+/// one place where spelling is semantic: resolving the input would erase the junction/symlink being detected and
+/// weaken the import security policy. `long_path_name` expands only spelling aliases, so `locate_final` preserves
+/// the reparse spelling while normalising identity casing and separators.
+fn uses_reparse_path(path: &Path, target: &Location) -> bool {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     if absolute.ancestors().any(is_link) {
         return true;
     }
-    // Canonicalising both sides would erase the difference this function looks for: a junctioned spelling and its
-    // target canonically are the same final location. Expand only spelling aliases (8.3 names) instead, then compare
-    // case-insensitively with the canonical target. GetLongPathNameW does not resolve reparse points, so a junction
-    // still compares different here even when the ancestor scan above cannot identify its reparse type.
     let spelling = crate::fs::long_path_name(&absolute).unwrap_or(absolute);
-    !same_path(&spelling, target)
+    !same_path(&locate_final(&spelling), target)
 }
 
-
-/// A path as users should read it: canonical Windows paths carry a `\\?\` or `\\?\UNC\` prefix that the UI hides,
-/// and display consistently uses Windows separators even when a launcher config used `/`.
+/// Display text preserves a plain user-facing spelling rather than the canonical verbatim representation. It is
+/// never used for identity or policy decisions.
 pub fn display_path(path: &Path) -> String {
-    let text = path.to_string_lossy();
+    let expanded = if path.is_absolute() {
+        crate::fs::long_path_name(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let text = expanded.to_string_lossy();
     let stripped = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{rest}")
     } else if let Some(rest) = text.strip_prefix(r"\\?\") {
@@ -410,10 +474,10 @@ fn game_root_logical(game: &Path) -> String {
     game.file_name().map_or_else(|| ".".to_string(), |n| n.to_string_lossy().into_owned())
 }
 
-/// Windows paths compare case-insensitively in practice. Canonical verbatim paths still preserve whatever casing
-/// the first lookup produced, so path policy decisions use this normalised form rather than raw `starts_with`.
+/// Windows path identity uses the same simple UTF-16 uppercase folding as NTFS/`CompareStringOrdinal`, not Unicode
+/// lowercase expansion. Verbatim prefixes are spelling, not identity, so they are stripped after separator folding.
 fn path_key(path: &Path) -> PathBuf {
-    let mut key = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    let mut key = crate::fs::windows_uppercase(&path.to_string_lossy().replace('/', "\\"));
     if let Some(rest) = key.strip_prefix(r"\\?\UNC\") {
         key = format!(r"\\{rest}");
     } else if let Some(rest) = key.strip_prefix(r"\\?\") {
@@ -422,39 +486,38 @@ fn path_key(path: &Path) -> PathBuf {
     PathBuf::from(key)
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
-    path_key(a) == path_key(b)
+fn same_path(a: &Location, b: &Location) -> bool {
+    a.key() == b.key()
 }
 
-fn path_within(path: &Path, root: &Path) -> bool {
-    path_key(path).starts_with(path_key(root))
+fn path_within(path: &Location, root: &Location) -> bool {
+    path.key().starts_with(root.key())
 }
 
-/// A case-insensitive, verbatim-prefix-insensitive relative path for policy checks. Raw `strip_prefix` would miss
-/// the same location when one side is canonical (`\\?\C:\...`) and the other is not.
-fn relative_path_within(path: &Path, root: &Path) -> Option<PathBuf> {
-    path_key(path).strip_prefix(path_key(root)).ok().map(Path::to_path_buf)
+/// A case-insensitive relative path for policy checks. Both sides are already located; the key still strips the
+/// canonical verbatim prefix because `Path` treats that prefix as part of the path.
+fn relative_path_within(path: &Location, root: &Location) -> Option<PathBuf> {
+    path.key().strip_prefix(root.key()).ok().map(Path::to_path_buf)
 }
 
-fn path_overlaps(a: &Path, b: &Path) -> bool {
+fn path_overlaps(a: &Location, b: &Location) -> bool {
     path_within(a, b) || path_within(b, a)
 }
 
-fn volume_key(path: &Path) -> String {
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let Some(Component::Prefix(prefix)) = absolute.components().next() else {
-        return path_key(&absolute).to_string_lossy().into_owned();
+fn volume_key(path: &Location) -> String {
+    let Some(Component::Prefix(prefix)) = path.key().components().next() else {
+        return path.key().to_string_lossy().into_owned();
     };
     match prefix.kind() {
         Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => format!("disk:{}", (letter as char).to_ascii_lowercase()),
         Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
-            format!("unc:{}\\{}", server.to_string_lossy().to_lowercase(), share.to_string_lossy().to_lowercase())
+            format!("unc:{}\\{}", crate::fs::windows_uppercase(&server.to_string_lossy()), crate::fs::windows_uppercase(&share.to_string_lossy()))
         }
         other => format!("prefix:{other:?}"),
     }
 }
 
-fn same_volume(a: &Path, b: &Path) -> bool {
+fn same_volume(a: &Location, b: &Location) -> bool {
     volume_key(a) == volume_key(b)
 }
 
@@ -474,10 +537,10 @@ fn free_space_near(path: &Path) -> Result<u64> {
     crate::fs::free_disk_space(&probe).with_context(|| format!("checking free disk space near {}", display_path(&probe)))
 }
 
-fn is_volume_root(path: &Path) -> bool {
+fn is_volume_root(path: &Location) -> bool {
     let mut prefix = false;
     let mut root = false;
-    for component in path.components() {
+    for component in path.key().components() {
         match component {
             Component::Prefix(_) if !prefix && !root => prefix = true,
             Component::RootDir if prefix && !root => root = true,
@@ -487,7 +550,7 @@ fn is_volume_root(path: &Path) -> bool {
     prefix && root
 }
 
-fn user_root_paths() -> Vec<PathBuf> {
+fn user_root_paths() -> Vec<Location> {
     let mut roots = vec![PathBuf::from(r"C:\Users")];
     if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
         if let Some(parent) = profile.parent() {
@@ -498,12 +561,12 @@ fn user_root_paths() -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     roots
         .into_iter()
-        .map(|p| canonical_or_absolute(&p))
-        .filter(|p| seen.insert(path_key(p)))
+        .map(|p| locate(&p))
+        .filter(|p| seen.insert(p.key().to_path_buf()))
         .collect()
 }
 
-fn system_root_paths() -> Vec<PathBuf> {
+fn system_root_paths() -> Vec<Location> {
     let mut roots = Vec::new();
     for (var, fallback) in [
         ("WINDIR", r"C:\Windows"),
@@ -516,26 +579,24 @@ fn system_root_paths() -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     roots
         .into_iter()
-        .map(|p| canonical_or_absolute(&p))
-        .filter(|p| seen.insert(path_key(p)))
+        .map(|p| locate(&p))
+        .filter(|p| seen.insert(p.key().to_path_buf()))
         .collect()
 }
 
 /// Returns true when `boundary` is equal to or an ancestor of a root that must never become an automatic-follow
 /// boundary. Descendants of those roots are still valid boundaries; the target policy decides the rest.
-fn forbidden_boundary_ancestor(boundary: &Path, ferro_root: Option<&Path>, destination: Option<&Path>) -> bool {
-    let boundary = canonical_or_absolute(boundary);
-    if is_volume_root(&boundary) {
+fn forbidden_boundary_ancestor(boundary: &Location, ferro_root: Option<&Location>, destination: Option<&Location>) -> bool {
+    if is_volume_root(boundary) {
         return true;
     }
     for root in user_root_paths() {
-        if path_within(&root, &boundary) {
+        if path_within(&root, boundary) {
             return true;
         }
     }
     for sensitive in [ferro_root, destination].into_iter().flatten() {
-        let sensitive = canonical_or_absolute(sensitive);
-        if path_within(&sensitive, &boundary) {
+        if path_within(sensitive, boundary) {
             return true;
         }
     }
@@ -544,13 +605,14 @@ fn forbidden_boundary_ancestor(boundary: &Path, ferro_root: Option<&Path>, desti
 
 /// Targets in this list are never copied or measured, even when the user explicitly asks for external links.
 /// `destination` is absent during detection because the ferro instance has not been created yet.
-fn forbidden_target_reason(target: &Path, ferro_root: Option<&Path>, destination: Option<&Path>, demo_root: Option<&Path>) -> Option<String> {
+fn forbidden_target_reason(target: &Location, ferro_root: Option<&Location>, destination: Option<&Location>, demo_root: Option<&Location>) -> Option<String> {
     if is_volume_root(target) {
         return Some("a drive or share root".into());
     }
+    let windows_users = locate(Path::new(r"C:\Users"));
     for root in user_root_paths() {
         if same_path(target, &root) {
-            if same_path(&root, Path::new(r"C:\Users")) {
+            if same_path(&root, &windows_users) {
                 return Some("the Windows Users directory".into());
             }
             return Some("the Windows user profile root".into());
@@ -563,14 +625,14 @@ fn forbidden_target_reason(target: &Path, ferro_root: Option<&Path>, destination
     }
     // Demo launcher fixtures live inside the demo ferro root so the offline demo can be self-contained. That one
     // tree is exempt from the ferro-root rule; real source links into ferro data remain forbidden.
-    let demo_fixture = demo_root.map(canonical_or_absolute).is_some_and(|demo| path_within(target, &demo.join("import-sources")));
+    let demo_fixture = demo_root.is_some_and(|demo| path_within(target, &demo.join("import-sources")));
     if !demo_fixture
-        && let Some(root) = ferro_root.map(canonical_or_absolute)
-        && path_overlaps(target, &root) {
+        && let Some(root) = ferro_root
+        && path_overlaps(target, root) {
             return Some("the ferro data root".into());
         }
-    if let Some(destination) = destination.map(canonical_or_absolute)
-        && path_overlaps(target, &destination) {
+    if let Some(destination) = destination
+        && path_overlaps(target, destination) {
             return Some("the destination instance".into());
         }
     None
@@ -588,7 +650,7 @@ fn chromium_profile_root(path: &Path) -> bool {
 /// is deliberately absent: it is a game root, not an Electron/launcher account store, and the file exclusions
 /// below cover its credential files. CurseForge instance roots are `<app>/minecraft/Instances`, so the application
 /// root is two levels up; Prism/MultiMC and Modrinth instance roots sit directly below theirs.
-fn launcher_application_roots(demo_root: Option<&Path>) -> Vec<PathBuf> {
+fn launcher_application_roots(demo_root: Option<&Path>) -> Vec<Location> {
     let (mmc_roots, cf_roots, _, modrinth_roots) = default_locations(demo_root);
     let mut roots = Vec::new();
     for (instances, _) in mmc_roots {
@@ -609,8 +671,8 @@ fn launcher_application_roots(demo_root: Option<&Path>) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     roots
         .into_iter()
-        .map(|p| canonical_or_absolute(&p))
-        .filter(|p| seen.insert(path_key(p)))
+        .map(|p| locate(&p))
+        .filter(|p| seen.insert(p.key().to_path_buf()))
         .collect()
 }
 
@@ -639,15 +701,16 @@ fn curseforge_launcher_root(path: &Path) -> bool {
 /// Broad roots are never recognised as launcher application roots, no matter what launcher markers they appear to
 /// carry. They are already forbidden as link targets; treating them as overlapping launcher roots would make most
 /// of the machine sensitive.
-fn launcher_application_root_allowed(path: &Path) -> bool {
-    let path = canonical_or_absolute(path);
-    !is_volume_root(&path) && !user_root_paths().iter().any(|user_root| same_path(&path, user_root))
+fn launcher_application_root_allowed(path: &Location) -> bool {
+    !is_volume_root(path) && !user_root_paths().iter().any(|user_root| same_path(path, user_root))
 }
 
 /// Launcher application roots that can be recognised from their on-disk shape, without relying on the well-known
 /// installation locations.
 fn structural_launcher_application_root(path: &Path) -> bool {
-    launcher_application_root_allowed(path) && (chromium_or_launcher_state_root(path) || curseforge_launcher_root(path))
+    let location = locate(path);
+    launcher_application_root_allowed(&location)
+        && (chromium_or_launcher_state_root(location.path()) || curseforge_launcher_root(location.path()))
 }
 
 /// Any component that is browser profile state or a launcher account/credential file. Unlike a basename check,
@@ -666,15 +729,13 @@ fn path_has_browser_or_account_state_component(path: &Path) -> bool {
 /// of a known launcher root overlap are sensitive: descending into the root exposes its state, while a target
 /// above the root would recursively reach it. The official launcher's `.minecraft` remains a game root and is
 /// deliberately not an application root here.
-fn path_is_in_launcher_or_browser_state(canonical: &Path, launcher_roots: &[PathBuf]) -> bool {
-    let canonical = canonical_or_absolute(canonical);
-    path_has_browser_or_account_state_component(&canonical)
-        || canonical.ancestors().any(structural_launcher_application_root)
-        || launcher_roots.iter().any(|root| path_overlaps(&canonical, root))
+fn path_is_in_launcher_or_browser_state(canonical: &Location, launcher_roots: &[Location]) -> bool {
+    path_has_browser_or_account_state_component(canonical.path())
+        || canonical.path().ancestors().any(structural_launcher_application_root)
+        || launcher_roots.iter().any(|root| path_overlaps(canonical, root))
 }
 
-fn push_launcher_root(roots: &mut Vec<PathBuf>, root: &Path) {
-    let root = canonical_or_absolute(root);
+fn push_launcher_root(roots: &mut Vec<Location>, root: Location) {
     if !roots.iter().any(|existing| same_path(existing, &root)) {
         roots.push(root);
     }
@@ -718,21 +779,22 @@ fn curseforge_root_from_instances(path: &Path) -> Option<PathBuf> {
 /// imported. Re-infer the application root next to the candidate's container/profile path only when launcher files
 /// corroborate it, and carry that root into scan and copy policies. Without corroboration the container stays an
 /// ordinary boundary, so sibling folders use the normal external-link approval policy.
-fn inferred_custom_launcher_roots<P>(source: ImportSource, paths: impl IntoIterator<Item = P>) -> Vec<PathBuf>
+fn inferred_custom_launcher_roots<P>(source: ImportSource, paths: impl IntoIterator<Item = P>) -> Vec<Location>
 where
     P: AsRef<Path>,
 {
     let mut roots = Vec::new();
     for path in paths {
-        for ancestor in path.as_ref().ancestors() {
+        let path = locate(path.as_ref());
+        for ancestor in path.path().ancestors() {
             let inferred = match source {
                 ImportSource::Prism | ImportSource::Multimc => mmc_root_from_instances(ancestor),
                 ImportSource::Modrinth => modrinth_root_from_profiles(ancestor),
                 ImportSource::Curseforge => curseforge_root_from_instances(ancestor),
                 ImportSource::Official => None,
             };
-            if let Some(root) = inferred.filter(|root| launcher_application_root_allowed(root)) {
-                push_launcher_root(&mut roots, &root);
+            if let Some(root) = inferred.filter(|root| launcher_application_root_allowed(&locate(root))) {
+                push_launcher_root(&mut roots, locate(&root));
             }
         }
     }
@@ -741,53 +803,52 @@ where
 
 #[derive(Debug, Clone)]
 struct ScanContext {
-    boundary_roots: Vec<PathBuf>,
-    ferro_root: Option<PathBuf>,
-    demo_root: Option<PathBuf>,
-    launcher_roots: Vec<PathBuf>,
+    boundary_roots: Vec<Location>,
+    ferro_root: Option<Location>,
+    demo_root: Option<Location>,
+    launcher_roots: Vec<Location>,
 }
 
 impl ScanContext {
-    fn new(boundary_roots: Vec<PathBuf>, ferro_root: Option<PathBuf>, demo_root: Option<PathBuf>) -> Self {
+    fn new(boundary_roots: Vec<PathBuf>, ferro_root: Option<Location>, demo_root: Option<Location>) -> Self {
         Self::new_with_launcher_roots(boundary_roots, ferro_root, demo_root, Vec::new())
     }
 
     fn new_with_launcher_roots(
         boundary_roots: Vec<PathBuf>,
-        ferro_root: Option<PathBuf>,
-        demo_root: Option<PathBuf>,
-        extra_launcher_roots: Vec<PathBuf>,
+        ferro_root: Option<Location>,
+        demo_root: Option<Location>,
+        extra_launcher_roots: Vec<Location>,
     ) -> Self {
-        let ferro_root = ferro_root.as_deref().map(canonical_or_absolute);
         let mut seen = HashSet::new();
-        let boundary_roots: Vec<PathBuf> = boundary_roots
+        let boundary_roots: Vec<Location> = boundary_roots
             .into_iter()
             .filter(|p| !is_link(p))
-            .map(|p| canonical_or_absolute(&p))
-            .filter(|p| seen.insert(path_key(p)))
-            .filter(|p| !forbidden_boundary_ancestor(p, ferro_root.as_deref(), None))
+            .map(|p| locate(&p))
+            .filter(|p| seen.insert(p.key().to_path_buf()))
+            .filter(|p| !forbidden_boundary_ancestor(p, ferro_root.as_ref(), None))
             .collect();
-        let mut launcher_roots = launcher_application_roots(demo_root.as_deref());
+        let mut launcher_roots = launcher_application_roots(demo_root.as_ref().map(Location::path));
         for root in extra_launcher_roots {
-            push_launcher_root(&mut launcher_roots, &root);
+            push_launcher_root(&mut launcher_roots, root);
         }
         Self {
             boundary_roots,
             ferro_root,
-            demo_root: demo_root.as_deref().map(canonical_or_absolute),
+            demo_root,
             launcher_roots,
         }
     }
 
-    fn follows_automatically(&self, target: &Path) -> bool {
+    fn follows_automatically(&self, target: &Location) -> bool {
         follows_within(&self.boundary_roots, target)
     }
 
-    fn forbidden(&self, target: &Path) -> Option<String> {
-        forbidden_target_reason(target, self.ferro_root.as_deref(), None, self.demo_root.as_deref())
+    fn forbidden(&self, target: &Location) -> Option<String> {
+        forbidden_target_reason(target, self.ferro_root.as_ref(), None, self.demo_root.as_ref())
     }
 
-    fn in_launcher_or_browser_state(&self, target: &Path) -> bool {
+    fn in_launcher_or_browser_state(&self, target: &Location) -> bool {
         path_is_in_launcher_or_browser_state(target, &self.launcher_roots)
     }
 }
@@ -820,29 +881,29 @@ impl<'a> GameScanState<'a> {
     }
 
     fn visit_link(&mut self, link: &Path, logical: &Path) {
-        let Ok(target) = std::fs::canonicalize(link) else { return };
+        let Ok(target) = std::fs::canonicalize(link).map(|target| locate(&target)) else { return };
+        let target_path = target.path().to_path_buf();
         let forbidden = self.ctx.forbidden(&target);
         if forbidden.is_some() {
             if !self.ctx.follows_automatically(&target) {
-                self.external_links.push(ImportExternalLink { path: logical_path(logical), target, size: 0, size_capped: false, refused: true });
+                self.external_links.push(ImportExternalLink { path: logical_path(logical), target: target_path.clone(), size: 0, size_capped: false, refused: true });
             }
             return;
         }
         if self.ctx.in_launcher_or_browser_state(&target) {
-            self.external_links.push(ImportExternalLink { path: logical_path(logical), target, size: 0, size_capped: false, refused: true });
+            self.external_links.push(ImportExternalLink { path: logical_path(logical), target: target_path.clone(), size: 0, size_capped: false, refused: true });
             return;
         }
         if self.ctx.follows_automatically(&target) {
-            self.visit_target(&target, logical);
+            self.visit_target(target.path(), logical);
             return;
         }
         let measured = measure_link_target(&target, self.ctx);
-        self.external_links.push(ImportExternalLink { path: logical_path(logical), target, size: measured.size, size_capped: measured.capped, refused: false });
+        self.external_links.push(ImportExternalLink { path: logical_path(logical), target: target_path, size: measured.size, size_capped: measured.capped, refused: false });
     }
 
     fn visit_dir(&mut self, actual_dir: &Path, logical_dir: &Path) {
-        let canonical = path_key(&canonical_or_absolute(actual_dir));
-        if !self.visited.insert(canonical) {
+        if !self.visited.insert(locate(actual_dir).key().to_path_buf()) {
             return;
         }
         let Ok(read) = std::fs::read_dir(actual_dir) else { return };
@@ -865,9 +926,9 @@ impl<'a> GameScanState<'a> {
 
 /// Measures the game tree as the default import policy sees it: real files plus links whose targets stay inside
 /// the source launcher's root. External links are reported separately and are not part of the default total.
-fn scan_game_dir(game: &Path, ctx: &ScanContext) -> GameScan {
+fn scan_game_dir(game: &Location, ctx: &ScanContext) -> GameScan {
     let mut state = GameScanState { ctx, size: 0, external_links: Vec::new(), visited: HashSet::new() };
-    state.visit_dir(game, Path::new(""));
+    state.visit_dir(game.path(), Path::new(""));
     GameScan { size: state.size, external_links: state.external_links }
 }
 
@@ -875,20 +936,15 @@ fn scan_game_dir(game: &Path, ctx: &ScanContext) -> GameScan {
 /// instance folder that holds it) is a junction or symlink, the root is reported as one external link instead, and
 /// forbidden targets are reported as refused without being measured.
 fn scan_game_root(game: &Path, ctx: &ScanContext) -> GameScan {
-    let Ok(target) = std::fs::canonicalize(game) else {
+    let Ok(target) = std::fs::canonicalize(game).map(|target| locate(&target)) else {
         return GameScan::default();
     };
+    let target_path = target.path().to_path_buf();
     let path = game_root_logical(game);
     if ctx.forbidden(&target).is_some() {
         return GameScan {
             size: 0,
-            external_links: vec![ImportExternalLink {
-                path,
-                target,
-                size: 0,
-                size_capped: false,
-                refused: true,
-            }],
+            external_links: vec![ImportExternalLink { path, target: target_path, size: 0, size_capped: false, refused: true }],
         };
     }
     if !uses_reparse_path(game, &target) {
@@ -897,25 +953,13 @@ fn scan_game_root(game: &Path, ctx: &ScanContext) -> GameScan {
     if ctx.in_launcher_or_browser_state(&target) {
         return GameScan {
             size: 0,
-            external_links: vec![ImportExternalLink {
-                path,
-                target,
-                size: 0,
-                size_capped: false,
-                refused: true,
-            }],
+            external_links: vec![ImportExternalLink { path, target: target_path, size: 0, size_capped: false, refused: true }],
         };
     }
     let measured = measure_link_target(&target, ctx);
     GameScan {
         size: 0,
-        external_links: vec![ImportExternalLink {
-            path,
-            target,
-            size: measured.size,
-            size_capped: measured.capped,
-            refused: false,
-        }],
+        external_links: vec![ImportExternalLink { path, target: target_path, size: measured.size, size_capped: measured.capped, refused: false }],
     }
 }
 
@@ -962,8 +1006,7 @@ impl<'a> MeasureState<'a> {
         if self.hit_cap() {
             return 0;
         }
-        let canonical = path_key(&canonical_or_absolute(dir));
-        if !self.visited.insert(canonical) {
+        if !self.visited.insert(locate(dir).key().to_path_buf()) {
             return 0;
         }
         let Ok(read) = std::fs::read_dir(dir) else { return 0 };
@@ -981,10 +1024,10 @@ impl<'a> MeasureState<'a> {
             let path = entry.path();
             let Ok(file_type) = entry.file_type() else { continue };
             if file_type.is_symlink() {
-                if let Ok(target) = std::fs::canonicalize(&path)
+                if let Ok(target) = std::fs::canonicalize(&path).map(|target| locate(&target))
                     && self.ctx.forbidden(&target).is_none()
                     && !self.ctx.in_launcher_or_browser_state(&target) {
-                        size = size.saturating_add(self.measure_target(&target));
+                        size = size.saturating_add(self.measure_target(target.path()));
                     }
             } else if file_type.is_dir() {
                 size = size.saturating_add(self.measure_dir(&path));
@@ -997,27 +1040,27 @@ impl<'a> MeasureState<'a> {
     }
 }
 
-fn measure_link_target_with_limit_and_progress(target: &Path, ctx: &ScanContext, max_entries: usize, max_duration: Duration, progress: Option<ProgressFn>) -> LinkMeasure {
+fn measure_link_target_with_limit_and_progress(target: &Location, ctx: &ScanContext, max_entries: usize, max_duration: Duration, progress: Option<ProgressFn>) -> LinkMeasure {
     if ctx.forbidden(target).is_some() {
         return LinkMeasure::default();
     }
     let mut state = MeasureState { ctx, visited: HashSet::new(), entries: 0, max_entries, started: Instant::now(), max_duration, capped: false, progress };
-    let size = state.measure_target(target);
+    let size = state.measure_target(target.path());
     LinkMeasure { size, capped: state.capped }
 }
 
-fn measure_link_target_with_limit(target: &Path, ctx: &ScanContext, max_entries: usize, max_duration: Duration) -> LinkMeasure {
+fn measure_link_target_with_limit(target: &Location, ctx: &ScanContext, max_entries: usize, max_duration: Duration) -> LinkMeasure {
     measure_link_target_with_limit_and_progress(target, ctx, max_entries, max_duration, None)
 }
 
-fn measure_link_target_uncapped(target: &Path, ctx: &ScanContext, progress: &ProgressFn) -> LinkMeasure {
+fn measure_link_target_uncapped(target: &Location, ctx: &ScanContext, progress: &ProgressFn) -> LinkMeasure {
     measure_link_target_with_limit_and_progress(target, ctx, usize::MAX, Duration::MAX, Some(progress.clone()))
 }
 
 /// Sizes an external link by following it. Forbidden roots are not entered even here: measuring `C:\` would scan
 /// the user's whole drive, which is precisely the behaviour this policy exists to prevent. Large trees are capped;
 /// their size is a lower bound and the UI shows it as such.
-fn measure_link_target(target: &Path, ctx: &ScanContext) -> LinkMeasure {
+fn measure_link_target(target: &Location, ctx: &ScanContext) -> LinkMeasure {
     measure_link_target_with_limit(target, ctx, MEASURE_LINK_MAX_ENTRIES, MEASURE_LINK_MAX_DURATION)
 }
 
@@ -1027,8 +1070,8 @@ fn contained_file(base: &Path, candidate: &Path) -> Option<PathBuf> {
     if !candidate.is_file() {
         return None;
     }
-    let base = std::fs::canonicalize(base).ok()?;
-    let target = std::fs::canonicalize(candidate).ok()?;
+    let base = locate(base);
+    let target = locate(candidate);
     path_within(&target, &base).then(|| candidate.to_path_buf())
 }
 
@@ -1293,7 +1336,7 @@ fn check_zip_copy_space(size: u64, temp_root: &Path, destination_root: Option<&P
         return validate_copy_free_space(size, temp_free, "extracting the exported zip");
     };
     let destination_free = free_space_near(destination_root)?;
-    if same_volume(temp_root, destination_root) {
+    if same_volume(&locate(temp_root), &locate(destination_root)) {
         validate_copy_free_space(size.saturating_mul(2), temp_free.min(destination_free), "extracting and copying the exported zip")
     } else {
         validate_copy_free_space(size, temp_free, "extracting the exported zip")?;
@@ -1555,7 +1598,7 @@ fn official_game_dir_warnings(size: u64) -> Vec<String> {
     Vec::new()
 }
 
-fn scan_official(root: &Path, ferro_root: Option<&Path>, demo_root: Option<&Path>) -> Vec<ImportCandidate> {
+fn scan_official(root: &Path, ferro_root: Option<&Location>, demo_root: Option<&Location>) -> Vec<ImportCandidate> {
     if std::fs::metadata(root.join("launcher_profiles.json")).is_ok_and(|m| m.len() > MAX_CONFIG_BYTES) {
         return vec![error_candidate(ImportSource::Official, root.to_path_buf(), Some(root.to_path_buf()), None, "metadata too large")];
     }
@@ -1594,7 +1637,7 @@ fn scan_official(root: &Path, ferro_root: Option<&Path>, demo_root: Option<&Path
         if icon.is_none() && icon_text.is_some_and(|i| !i.is_empty()) {
             warnings.push("the launcher's built-in icon can't be copied".into());
         }
-        let ctx = ScanContext::new(vec![root.to_path_buf(), game_dir.clone()], ferro_root.map(Path::to_path_buf), demo_root.map(Path::to_path_buf));
+        let ctx = ScanContext::new(vec![root.to_path_buf(), game_dir.clone()], ferro_root.cloned(), demo_root.cloned());
         let scan = scan_game_root(&game_dir, &ctx);
         if scan.external_links.iter().any(|link| link.refused && link.path == game_root_logical(&game_dir)) {
             warnings.push("the game folder is a forbidden root; its size was not measured".into());
@@ -1695,11 +1738,12 @@ fn official_launcher_root(path: &Path) -> bool {
 /// A scan root may be its own boundary because it only holds candidate instance folders. A parent of an
 /// `instances` folder is much broader, so it is a boundary only when launcher metadata proves it is the launcher
 /// root; otherwise each instance folder is its own boundary.
-fn scan_boundary_valid(source: ImportSource, boundary: &Path, scan_root: &Path, ferro_root: Option<&Path>) -> bool {
-    if forbidden_boundary_ancestor(boundary, ferro_root, None) {
+fn scan_boundary_valid(source: ImportSource, boundary: &Path, scan_root: &Path, ferro_root: Option<&Location>) -> bool {
+    let boundary_location = locate(boundary);
+    if forbidden_boundary_ancestor(&boundary_location, ferro_root, None) {
         return false;
     }
-    if same_path(&canonical_or_absolute(boundary), &canonical_or_absolute(scan_root)) {
+    if same_path(&boundary_location, &locate(scan_root)) {
         return true;
     }
     match source {
@@ -1709,11 +1753,12 @@ fn scan_boundary_valid(source: ImportSource, boundary: &Path, scan_root: &Path, 
     }
 }
 
-fn candidate_boundary_valid(sel: &ImportCandidate, boundary: &Path, ferro_root: Option<&Path>, destination: Option<&Path>) -> bool {
-    if forbidden_boundary_ancestor(boundary, ferro_root, destination) {
+fn candidate_boundary_valid(sel: &ImportCandidate, boundary: &Path, ferro_root: Option<&Location>, destination: Option<&Location>) -> bool {
+    let boundary_location = locate(boundary);
+    if forbidden_boundary_ancestor(&boundary_location, ferro_root, destination) {
         return false;
     }
-    if sel.path.is_dir() && same_path(&canonical_or_absolute(boundary), &canonical_or_absolute(&sel.path)) {
+    if sel.path.is_dir() && same_path(&boundary_location, &locate(&sel.path)) {
         return true;
     }
     match sel.source {
@@ -1723,7 +1768,7 @@ fn candidate_boundary_valid(sel: &ImportCandidate, boundary: &Path, ferro_root: 
     }
 }
 
-fn scan_instance_dirs(root: &Path, source: ImportSource, boundary_root: Option<&Path>, ferro_root: Option<&Path>, demo_root: Option<&Path>, parse: ParseWithContext) -> Vec<ImportCandidate> {
+fn scan_instance_dirs(root: &Path, source: ImportSource, boundary_root: Option<&Path>, ferro_root: Option<&Location>, demo_root: Option<&Location>, parse: ParseWithContext) -> Vec<ImportCandidate> {
     let Ok(entries) = std::fs::read_dir(root) else { return vec![] };
     let mut out = Vec::new();
     for entry in entries.flatten() {
@@ -1739,8 +1784,8 @@ fn scan_instance_dirs(root: &Path, source: ImportSource, boundary_root: Option<&
         let custom_launcher_roots = inferred_custom_launcher_roots(source, scan_roots.iter());
         let ctx = ScanContext::new_with_launcher_roots(
             scan_roots,
-            ferro_root.map(Path::to_path_buf),
-            demo_root.map(Path::to_path_buf),
+            ferro_root.cloned(),
+            demo_root.cloned(),
             custom_launcher_roots,
         );
         match parse(&dir, &ctx) {
@@ -1786,13 +1831,13 @@ fn default_locations(demo_root: Option<&Path>) -> DefaultLocations {
     (mmc, cf, official, modrinth)
 }
 
-fn scan_direct_instance(path: &Path, source: ImportSource, ferro_root: Option<&Path>, demo_root: Option<&Path>, parse: ParseWithContext, out: &mut Vec<ImportCandidate>) {
+fn scan_direct_instance(path: &Path, source: ImportSource, ferro_root: Option<&Location>, demo_root: Option<&Location>, parse: ParseWithContext, out: &mut Vec<ImportCandidate>) {
     let scan_roots = vec![path.to_path_buf()];
     let custom_launcher_roots = inferred_custom_launcher_roots(source, scan_roots.iter());
     let ctx = ScanContext::new_with_launcher_roots(
         scan_roots,
-        ferro_root.map(Path::to_path_buf),
-        demo_root.map(Path::to_path_buf),
+        ferro_root.cloned(),
+        demo_root.cloned(),
         custom_launcher_roots,
     );
     match parse(path, &ctx) {
@@ -1802,7 +1847,7 @@ fn scan_direct_instance(path: &Path, source: ImportSource, ferro_root: Option<&P
     }
 }
 
-fn scan_custom(path: &Path, ferro_root: Option<&Path>, demo_root: Option<&Path>) -> Vec<ImportCandidate> {
+fn scan_custom(path: &Path, ferro_root: Option<&Location>, demo_root: Option<&Location>) -> Vec<ImportCandidate> {
     let mut out = Vec::new();
     if path.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
         if let Ok(parsed) = parse_mmc_zip(path, false, None) {
@@ -1862,26 +1907,28 @@ fn scan_custom(path: &Path, ferro_root: Option<&Path>, demo_root: Option<&Path>)
 }
 
 pub fn detect(extra_paths: &[PathBuf], demo_root: Option<&Path>, ferro_root: &Path) -> Result<Vec<ImportCandidate>> {
-    let (mmc_roots, cf_roots, official_roots, modrinth_roots) = default_locations(demo_root);
+    let ferro_root = locate(ferro_root);
+    let demo_root = demo_root.map(locate);
+    let (mmc_roots, cf_roots, official_roots, modrinth_roots) = default_locations(demo_root.as_ref().map(Location::path));
     let mut out = Vec::new();
     for (root, source) in mmc_roots {
         let boundary = root.parent().unwrap_or(&root).to_path_buf();
-        out.extend(scan_instance_dirs(&root, source, Some(&boundary), Some(ferro_root), demo_root, parse_mmc_folder_with_context));
+        out.extend(scan_instance_dirs(&root, source, Some(&boundary), Some(&ferro_root), demo_root.as_ref(), parse_mmc_folder_with_context));
     }
     for root in cf_roots {
-        out.extend(scan_instance_dirs(&root, ImportSource::Curseforge, Some(&root), Some(ferro_root), demo_root, parse_curseforge_folder_with_context));
+        out.extend(scan_instance_dirs(&root, ImportSource::Curseforge, Some(&root), Some(&ferro_root), demo_root.as_ref(), parse_curseforge_folder_with_context));
     }
     for root in official_roots {
-        out.extend(scan_official(&root, Some(ferro_root), demo_root));
+        out.extend(scan_official(&root, Some(&ferro_root), demo_root.as_ref()));
     }
     for root in modrinth_roots {
-        out.extend(scan_instance_dirs(&root, ImportSource::Modrinth, Some(&root), Some(ferro_root), demo_root, parse_modrinth_profile_with_context));
+        out.extend(scan_instance_dirs(&root, ImportSource::Modrinth, Some(&root), Some(&ferro_root), demo_root.as_ref(), parse_modrinth_profile_with_context));
     }
     for path in extra_paths {
-        out.extend(scan_custom(path, Some(ferro_root), demo_root));
+        out.extend(scan_custom(path, Some(&ferro_root), demo_root.as_ref()));
     }
     let mut seen = HashSet::new();
-    out.retain(|c| seen.insert((c.source, c.path.clone(), c.profile.clone())));
+    out.retain(|c| seen.insert((c.source, locate(&c.path).key().to_path_buf(), c.profile.clone())));
     out.sort_by_key(|c| (c.source, c.name.to_lowercase()));
     Ok(out)
 }
@@ -1900,7 +1947,7 @@ fn candidate_boundary_roots(sel: &ImportCandidate) -> Vec<PathBuf> {
 /// A link is followed without approval only when it points strictly inside a boundary root. A
 /// target that is a boundary root itself, or an ancestor of one (such as the launcher root, which
 /// contains the instance and the launcher's own `accounts.json`), always needs approval.
-fn follows_within(boundary_roots: &[PathBuf], target: &Path) -> bool {
+fn follows_within(boundary_roots: &[Location], target: &Location) -> bool {
     boundary_roots.iter().any(|root| path_within(target, root))
         && !boundary_roots.iter().any(|root| path_within(root, target))
 }
@@ -1916,12 +1963,14 @@ fn demo_root_of(paths: &Paths) -> Option<PathBuf> {
 }
 
 fn candidate_scan_context(sel: &ImportCandidate, paths: &Paths) -> ScanContext {
+    let ferro_root = locate(&paths.root);
+    let demo_root = demo_root_of(paths).map(|root| locate(&root));
     let roots: Vec<PathBuf> = candidate_boundary_roots(sel)
         .into_iter()
-        .filter(|root| candidate_boundary_valid(sel, root, Some(&paths.root), None))
+        .filter(|root| candidate_boundary_valid(sel, root, Some(&ferro_root), None))
         .collect();
     let custom_launcher_roots = inferred_custom_launcher_roots(sel.source, roots.iter());
-    ScanContext::new_with_launcher_roots(roots, Some(paths.root.clone()), demo_root_of(paths), custom_launcher_roots)
+    ScanContext::new_with_launcher_roots(roots, Some(ferro_root), demo_root, custom_launcher_roots)
 }
 
 fn parse_candidate(paths: &Paths, sel: &ImportCandidate, extract_zip: bool) -> Result<ParsedImport> {
@@ -1941,7 +1990,7 @@ fn parse_candidate(paths: &Paths, sel: &ImportCandidate, extract_zip: bool) -> R
             let text = config_text(&root.join("launcher_profiles.json"))?;
             let v: serde_json::Value = serde_json::from_str(&text)?;
             let profile = v.get("profiles").and_then(|p| p.get(&profile_id)).context("official launcher profile no longer exists")?;
-            scan_official(&root, Some(&paths.root), demo_root_of(paths).as_deref()).into_iter().find(|c| c.profile.as_deref() == Some(profile_id.as_str())).context("official launcher profile is not importable")?;
+            scan_official(&root, ctx.ferro_root.as_ref(), ctx.demo_root.as_ref()).into_iter().find(|c| c.profile.as_deref() == Some(profile_id.as_str())).context("official launcher profile is not importable")?;
             let version_id = profile.get("lastVersionId").and_then(|x| x.as_str()).context("profile has no lastVersionId")?;
             let mut warnings = Vec::new();
             let (minecraft, loader) = parse_version_id(&root, version_id, &mut warnings)?;
@@ -1971,13 +2020,13 @@ fn parse_candidate(paths: &Paths, sel: &ImportCandidate, extract_zip: bool) -> R
             // than link fingerprints so a profile edited after detection cannot silently retarget the import from
             // a real folder A to a real folder B. This applies equally when either spelling is a junction: both
             // sides are compared after resolving links.
-            let detected_root = canonical_or_absolute(&sel.path);
-            let current_root = canonical_or_absolute(&game_dir);
+            let detected_root = locate(&sel.path);
+            let current_root = locate(&game_dir);
             if !same_path(&detected_root, &current_root) {
                 bail!(
                     "the official launcher profile changed since it was detected ({} is now {}); refresh the import list and retry",
-                    display_path(&detected_root),
-                    display_path(&current_root)
+                    display_path(detected_root.path()),
+                    display_path(current_root.path())
                 );
             }
             if !game_dir.is_dir() {
@@ -2058,42 +2107,50 @@ fn browser_data_skip_warning(path: &Path) -> String {
     format!("{} looks like browser data; skipped it", path.display())
 }
 
-fn approved_link_key(path: &str, target: &Path) -> (String, String) {
-    let logical = path.replace('\\', "/").to_lowercase();
-    let target = path_key(target).to_string_lossy().into_owned();
+fn logical_link_key(path: &str) -> String {
+    crate::fs::windows_uppercase(&path.replace('\\', "/"))
+}
+
+fn approved_link_key(path: &str, target: &Location) -> (String, String) {
+    let logical = logical_link_key(path);
+    let target = target.key().to_string_lossy().into_owned();
     (logical, target)
 }
 
+fn approved_wire_link_key(path: &str, target: &Path) -> (String, String) {
+    approved_link_key(path, &locate_final(target))
+}
+
 fn approved_link_keys(links: &[ImportExternalLink]) -> HashSet<(String, String)> {
-    links.iter().filter(|link| !link.refused).map(|link| approved_link_key(&link.path, &link.target)).collect()
+    links.iter().filter(|link| !link.refused).map(|link| approved_wire_link_key(&link.path, &link.target)).collect()
 }
 
 #[derive(Debug, Clone)]
 struct LinkPolicy {
-    boundary_roots: Vec<PathBuf>,
+    boundary_roots: Vec<Location>,
     approved_external: HashSet<(String, String)>,
-    ferro_root: PathBuf,
-    destination: PathBuf,
-    demo_root: Option<PathBuf>,
-    launcher_roots: Vec<PathBuf>,
+    ferro_root: Location,
+    destination: Location,
+    demo_root: Option<Location>,
+    launcher_roots: Vec<Location>,
 }
 
 impl LinkPolicy {
     fn new(paths: &Paths, destination: &Path, sel: &ImportCandidate) -> Self {
-        let demo_root = demo_root_of(paths);
-        let ferro_root = canonical_or_absolute(&paths.root);
-        let destination = canonical_or_absolute(destination);
+        let demo_root = demo_root_of(paths).map(|root| locate(&root));
+        let ferro_root = locate(&paths.root);
+        let destination = locate(destination);
         let candidate_roots = candidate_boundary_roots(sel);
         let custom_launcher_roots = inferred_custom_launcher_roots(sel.source, candidate_roots.iter());
-        let boundary_roots = candidate_roots
+        let boundary_roots: Vec<Location> = candidate_roots
             .into_iter()
             .filter(|root| !is_link(root))
             .filter(|root| candidate_boundary_valid(sel, root, Some(&ferro_root), Some(&destination)))
-            .map(|p| canonical_or_absolute(&p))
+            .map(|p| locate(&p))
             .collect();
-        let mut launcher_roots = launcher_application_roots(demo_root.as_deref());
+        let mut launcher_roots = launcher_application_roots(demo_root.as_ref().map(Location::path));
         for root in custom_launcher_roots {
-            push_launcher_root(&mut launcher_roots, &root);
+            push_launcher_root(&mut launcher_roots, root);
         }
         Self {
             boundary_roots,
@@ -2105,38 +2162,38 @@ impl LinkPolicy {
         }
     }
 
-    fn follows_automatically(&self, target: &Path) -> bool {
+    fn follows_automatically(&self, target: &Location) -> bool {
         follows_within(&self.boundary_roots, target)
     }
 
-    fn forbidden(&self, target: &Path) -> Option<String> {
-        forbidden_target_reason(target, Some(&self.ferro_root), Some(&self.destination), self.demo_root.as_deref())
+    fn forbidden(&self, target: &Location) -> Option<String> {
+        forbidden_target_reason(target, Some(&self.ferro_root), Some(&self.destination), self.demo_root.as_ref())
     }
 
-    fn in_launcher_or_browser_state(&self, target: &Path) -> bool {
+    fn in_launcher_or_browser_state(&self, target: &Location) -> bool {
         path_is_in_launcher_or_browser_state(target, &self.launcher_roots)
     }
 
-    fn approved(&self, logical: &str, target: &Path) -> bool {
+    fn approved(&self, logical: &str, target: &Location) -> bool {
         self.approved_external.contains(&approved_link_key(logical, target))
     }
 
-    fn approved_path_has_other_target(&self, logical: &str, target: &Path) -> bool {
-        let logical = logical.replace('\\', "/").to_lowercase();
+    fn approved_path_has_other_target(&self, logical: &str, target: &Location) -> bool {
+        let logical = logical_link_key(logical);
         let target = approved_link_key(&logical, target).1;
         self.approved_external.iter().any(|(path, approved_target)| path.as_str() == logical && approved_target.as_str() != target.as_str())
     }
 }
 
-fn followed_link_target(label: &Path, path: &Path, policy: &LinkPolicy, warnings: &mut Vec<String>) -> Option<PathBuf> {
-    let target = match std::fs::canonicalize(path) {
+fn followed_link_target(label: &Path, path: &Path, policy: &LinkPolicy, warnings: &mut Vec<String>) -> Option<Location> {
+    let target = match std::fs::canonicalize(path).map(|target| locate(&target)) {
         Ok(target) => target,
         Err(e) => {
             warnings.push(format!("{} is a link, but its target can't be resolved: {e}", label.display()));
             return None;
         }
     };
-    let shown = display_path(&target);
+    let shown = display_path(target.path());
     if let Some(reason) = policy.forbidden(&target) {
         warnings.push(format!("{} is a link to {shown}; refusing to follow it because it is {reason}", label.display()));
         return None;
@@ -2149,11 +2206,7 @@ fn followed_link_target(label: &Path, path: &Path, policy: &LinkPolicy, warnings
         ));
         return None;
     }
-    if policy.follows_automatically(&target) {
-        warnings.push(format!("{} is a link to {shown}; copied its contents", label.display()));
-        return Some(target);
-    }
-    if policy.approved(&logical, &target) {
+    if policy.follows_automatically(&target) || policy.approved(&logical, &target) {
         warnings.push(format!("{} is a link to {shown}; copied its contents", label.display()));
         return Some(target);
     }
@@ -2173,23 +2226,25 @@ fn followed_link_target(label: &Path, path: &Path, policy: &LinkPolicy, warnings
 /// file copies are then handle-verified against their allowed source roots, so the residual risk is unwanted
 /// metadata scanning, not copying files from outside the approved tree.
 struct PinnedRoot {
-    path: PathBuf,
+    location: Location,
 }
 
 fn revalidate_pinned_root(root: &PinnedRoot) -> Result<()> {
-    if is_link(&root.path) {
+    let path = root.location.path();
+    if is_link(path) {
         bail!(
             "the game folder {} changed into a link during the import; refusing to continue",
-            display_path(&root.path)
+            display_path(path)
         );
     }
-    let current = std::fs::canonicalize(&root.path)
-        .with_context(|| format!("revalidating the game folder {}", display_path(&root.path)))?;
-    if !same_path(&current, &root.path) {
+    let current = std::fs::canonicalize(path)
+        .map(|current| locate(&current))
+        .with_context(|| format!("revalidating the game folder {}", display_path(path)))?;
+    if !same_path(&current, &root.location) {
         bail!(
             "the game folder {} now resolves to {} during the import; refusing to continue",
-            display_path(&root.path),
-            display_path(&current)
+            display_path(path),
+            display_path(current.path())
         );
     }
     Ok(())
@@ -2200,14 +2255,12 @@ fn revalidate_pinned_root(root: &PinnedRoot) -> Result<()> {
 /// recomputed at import time, compared with detection when the client round-tripped it, and an unapproved external
 /// or refused root is skipped with a warning (settings-only import).
 fn root_link<'a>(links: &'a [ImportExternalLink], logical: &str) -> Option<&'a ImportExternalLink> {
-    let logical = logical.replace('\\', "/").to_lowercase();
-    links
-        .iter()
-        .find(|link| link.path.replace('\\', "/").to_lowercase() == logical)
+    let logical = logical_link_key(logical);
+    links.iter().find(|link| logical_link_key(&link.path) == logical)
 }
 
 fn root_link_fingerprint(link: &ImportExternalLink) -> (String, String, bool) {
-    let (logical, target) = approved_link_key(&link.path, &link.target);
+    let (logical, target) = approved_wire_link_key(&link.path, &link.target);
     (logical, target, link.refused)
 }
 
@@ -2220,12 +2273,13 @@ fn resolve_game_root(
     warnings: &mut Vec<String>,
 ) -> Result<Option<PinnedRoot>> {
     let target = std::fs::canonicalize(game_dir)
+        .map(|target| locate(&target))
         .with_context(|| format!("resolving the game folder {}", display_path(game_dir)))?;
-    let shown = display_path(&target);
+    let shown = display_path(target.path());
     if let Some(temp) = zip_temp {
-        let temp = std::fs::canonicalize(temp).context("resolving the zip extraction folder")?;
+        let temp = std::fs::canonicalize(temp).map(|temp| locate(&temp)).context("resolving the zip extraction folder")?;
         if path_within(&target, &temp) {
-            return Ok(Some(PinnedRoot { path: target }));
+            return Ok(Some(PinnedRoot { location: target }));
         }
         bail!(
             "the extracted game folder resolves to {shown}, outside the extraction folder; refusing to import it"
@@ -2267,7 +2321,7 @@ fn resolve_game_root(
         );
     }
     if !linked_root || policy.approved(&logical, &target) {
-        return Ok(Some(PinnedRoot { path: target }));
+        return Ok(Some(PinnedRoot { location: target }));
     }
     if current_root_link.is_some() {
         warnings.push(skip_warning("outside the launcher's folder"));
@@ -2282,7 +2336,7 @@ fn resolve_game_root(
 struct CopyFile {
     source: PathBuf,
     rel: PathBuf,
-    allowed_root: PathBuf,
+    allowed_root: Location,
 }
 
 #[derive(Debug)]
@@ -2304,7 +2358,7 @@ struct VerifiedSource {
 
 fn open_verified_source(
     path: &Path,
-    allowed_root: &Path,
+    allowed_root: &Location,
     label: &Path,
 ) -> std::result::Result<VerifiedSource, CopyFileError> {
     let file = crate::fs::open_file_no_reparse(path)?;
@@ -2321,7 +2375,7 @@ fn open_verified_source(
             label.display()
         )));
     }
-    let final_path = crate::fs::final_path_by_handle(&file)?;
+    let final_path = locate(&crate::fs::final_path_by_handle(&file)?);
     if !path_within(&final_path, allowed_root) {
         return Err(CopyFileError::Policy(format!(
             "{} now resolves outside its approved source; skipped it",
@@ -2355,7 +2409,7 @@ fn copy_from_verified_source(source: &mut std::fs::File, target: &Path) -> std::
 fn copy_verified_file(
     path: &Path,
     target: &Path,
-    allowed_root: &Path,
+    allowed_root: &Location,
     label: &Path,
 ) -> std::result::Result<(), CopyFileError> {
     let mut verified = open_verified_source(path, allowed_root, label)?;
@@ -2371,9 +2425,8 @@ struct CopyScan<'a> {
 }
 
 impl<'a> CopyScan<'a> {
-    fn visit_dir(&mut self, actual_dir: &Path, logical_dir: &Path, allowed_root: &Path) {
-        let canonical = path_key(&canonical_or_absolute(actual_dir));
-        if !self.visited.insert(canonical) {
+    fn visit_dir(&mut self, actual_dir: &Path, logical_dir: &Path, allowed_root: &Location) {
+        if !self.visited.insert(locate(actual_dir).key().to_path_buf()) {
             if !logical_dir.as_os_str().is_empty() {
                 self.warnings.push(format!("{} reaches a directory that was already copied; skipped it to avoid a link cycle", logical_dir.display()));
             }
@@ -2422,7 +2475,7 @@ impl<'a> CopyScan<'a> {
                 .unwrap_or("");
             let depth = rel.components().count();
             let mut path = entry.path();
-            let mut entry_allowed_root = allowed_root.to_path_buf();
+            let mut entry_allowed_root = allowed_root.clone();
             let file_type = match entry.file_type() {
                 Ok(t) => t,
                 Err(e) => {
@@ -2437,8 +2490,8 @@ impl<'a> CopyScan<'a> {
                 else {
                     continue;
                 };
-                path = target;
-                entry_allowed_root = path.clone();
+                path = target.path().to_path_buf();
+                entry_allowed_root = target;
             }
             let metadata = match std::fs::metadata(&path) {
                 Ok(metadata) => metadata,
@@ -2513,7 +2566,7 @@ fn copy_game_tree(
         visited: HashSet::new(),
         policy,
     };
-    scan.visit_dir(&root.path, Path::new(""), &root.path);
+    scan.visit_dir(root.location.path(), Path::new(""), &root.location);
     let files = scan.files;
     let total = files.len() as u64;
     progress("copying", 0, total);
@@ -2600,16 +2653,16 @@ fn import_content_files(
         file_name: String,
         enabled: bool,
         kind: ContentKind,
-        allowed_root: PathBuf,
+        allowed_root: Location,
     }
 
     let mut warnings = Vec::new();
     let mut entries = Vec::new();
     let game = instance.game_dir();
     let mut source_files = Vec::new();
-    let source_root = root.path.clone();
+    let source_root = root.location.clone();
     for folder_kind in ContentKind::ALL {
-        let mut folder = root.path.join(folder_kind.dir());
+        let mut folder = root.location.path().join(folder_kind.dir());
         if !folder.exists() {
             continue;
         }
@@ -2620,8 +2673,8 @@ fn import_content_files(
             else {
                 continue;
             };
-            folder = target;
-            folder_allowed_root = folder.clone();
+            folder = target.path().to_path_buf();
+            folder_allowed_root = target;
         }
         if !folder.is_dir() {
             continue;
@@ -2648,8 +2701,8 @@ fn import_content_files(
                 else {
                     continue;
                 };
-                path = target;
-                allowed_root = path.clone();
+                path = target.path().to_path_buf();
+                allowed_root = target;
             }
             if !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
                 continue;
@@ -2828,7 +2881,7 @@ fn estimated_copy_bytes(parsed: &ParsedImport, sel: &ImportCandidate) -> u64 {
     let external = parsed
         .external_links
         .iter()
-        .filter(|link| approved.contains(&approved_link_key(&link.path, &link.target)))
+        .filter(|link| approved.contains(&approved_wire_link_key(&link.path, &link.target)))
         .fold(0u64, |total, link| total.saturating_add(link.size));
     parsed.size.saturating_add(external)
 }
@@ -2844,13 +2897,13 @@ fn remeasure_capped_approved_links(
         .approved_external_links
         .iter()
         .filter(|link| !link.refused && link.size_capped)
-        .map(|link| approved_link_key(&link.path, &link.target))
+        .map(|link| approved_wire_link_key(&link.path, &link.target))
         .collect();
     let total = parsed
         .external_links
         .iter()
         .filter(|link| {
-            let key = approved_link_key(&link.path, &link.target);
+            let key = approved_wire_link_key(&link.path, &link.target);
             approved.contains(&key) && (link.size_capped || capped_at_detection.contains(&key))
         })
         .count();
@@ -2863,12 +2916,12 @@ fn remeasure_capped_approved_links(
         .join(crate::demo::MARKER)
         .is_file()
         .then(|| paths.root.clone());
-    let ctx = ScanContext::new(Vec::new(), Some(paths.root.clone()), demo_root);
+    let ctx = ScanContext::new(Vec::new(), Some(locate(&paths.root)), demo_root.map(|root| locate(&root)));
     let mut done = 0u64;
     for link in &mut parsed.external_links {
-        let key = approved_link_key(&link.path, &link.target);
+        let key = approved_wire_link_key(&link.path, &link.target);
         if approved.contains(&key) && (link.size_capped || capped_at_detection.contains(&key)) {
-            let measured = measure_link_target_uncapped(&link.target, &ctx, progress);
+            let measured = measure_link_target_uncapped(&locate(&link.target), &ctx, progress);
             link.size = measured.size;
             link.size_capped = measured.capped;
             done += 1;
@@ -3006,11 +3059,54 @@ fn prepare_import_inner(paths: &Paths, sel: &ImportCandidate, progress: &Progres
 mod tests {
     use super::*;
 
+    // Tests deliberately exercise the same raw spellings users and launcher configs can supply. These adapters
+    // perform the production boundary conversion once; policy code itself remains typed over Location.
+    fn test_same_path(a: impl AsRef<Path>, b: impl AsRef<Path>) -> bool {
+        same_path(&locate(a.as_ref()), &locate(b.as_ref()))
+    }
+    fn test_launcher_state<P: AsRef<Path>>(path: impl AsRef<Path>, roots: &[P]) -> bool {
+        let roots: Vec<Location> = roots.iter().map(|root| locate(root.as_ref())).collect();
+        path_is_in_launcher_or_browser_state(&locate(path.as_ref()), &roots)
+    }
+    fn test_launcher_root_allowed(path: impl AsRef<Path>) -> bool {
+        launcher_application_root_allowed(&locate(path.as_ref()))
+    }
+    fn test_forbidden_boundary(
+        boundary: impl AsRef<Path>,
+        ferro_root: Option<&PathBuf>,
+        destination: Option<&PathBuf>,
+    ) -> bool {
+        let ferro = ferro_root.map(|p| locate(p));
+        let destination = destination.map(|p| locate(p));
+        forbidden_boundary_ancestor(&locate(boundary.as_ref()), ferro.as_ref(), destination.as_ref())
+    }
+    fn test_candidate_boundary_valid(
+        sel: &ImportCandidate,
+        boundary: impl AsRef<Path>,
+        ferro_root: Option<&PathBuf>,
+        destination: Option<&PathBuf>,
+    ) -> bool {
+        let ferro = ferro_root.map(|p| locate(p));
+        let destination = destination.map(|p| locate(p));
+        candidate_boundary_valid(sel, boundary.as_ref(), ferro.as_ref(), destination.as_ref())
+    }
+    fn test_scan_official(root: &Path, ferro_root: Option<&PathBuf>, demo_root: Option<&PathBuf>) -> Vec<ImportCandidate> {
+        let ferro = ferro_root.map(|p| locate(p));
+        let demo = demo_root.map(|p| locate(p));
+        scan_official(root, ferro.as_ref(), demo.as_ref())
+    }
+
     struct TestDir(PathBuf);
 
     impl std::ops::Deref for TestDir {
         type Target = Path;
         fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TestDir {
+        fn as_ref(&self) -> &Path {
             &self.0
         }
     }
@@ -3179,7 +3275,7 @@ mod tests {
                 return;
             }
         };
-        if same_path(&short, &source) {
+        if short.as_os_str() == source.as_os_str() {
             eprintln!("skipping short-path import regression: the volume did not return an 8.3 name for {}", display_path(&source));
             return;
         }
@@ -3195,15 +3291,24 @@ mod tests {
 
         let link = dir.join("link");
         junction(&link, &real);
-        assert_eq!(canonical_or_absolute(&link.join("missing/child")), canonical_real.join("missing").join("child"));
+        let through_link = link.join("missing/child");
+        let final_link = canonical_real.join("missing").join("child");
+        assert_eq!(canonical_or_absolute(&through_link), final_link);
+        assert_eq!(locate(&through_link), locate(&final_link));
 
         if let Ok(short) = crate::fs::short_path_name(&real) {
-            assert_eq!(canonical_or_absolute(&short.join("missing")), canonical_real.join("missing"));
+            let through_short = short.join("missing");
+            let final_short = canonical_real.join("missing");
+            assert_eq!(canonical_or_absolute(&through_short), final_short);
+            assert_eq!(locate(&through_short), locate(&final_short));
         }
 
         let file = real.join("file.txt");
         std::fs::write(&file, "x").unwrap();
-        assert_eq!(canonical_or_absolute(&file.join("missing")), canonical_real.join("file.txt").join("missing"));
+        let through_file = file.join("missing");
+        let final_file = canonical_real.join("file.txt").join("missing");
+        assert_eq!(canonical_or_absolute(&through_file), final_file);
+        assert_eq!(locate(&through_file), locate(&final_file));
     }
 
     #[test]
@@ -3229,7 +3334,7 @@ mod tests {
         let game_json = game.to_string_lossy().replace("\\", "\\\\");
         let profiles = include_str!("../fixtures/launcher_import/official/launcher_profiles.json").replace("{{GAME_DIR}}", &game_json);
         std::fs::write(root.join("launcher_profiles.json"), profiles).unwrap();
-        let found = scan_official(&root, None, None);
+        let found = test_scan_official(&root, None, None);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "Fabric Game");
         assert_eq!(found[0].minecraft, "1.20.1");
@@ -3517,7 +3622,7 @@ mod tests {
         let profiles = include_str!("../fixtures/launcher_import/official/launcher_profiles.json").replace("{{GAME_DIR}}", &game_json);
         std::fs::write(launcher.join("launcher_profiles.json"), profiles).unwrap();
 
-        let found = scan_official(&launcher, Some(&paths.root), None);
+        let found = test_scan_official(&launcher, Some(&paths.root), None);
         assert_eq!(found.len(), 1);
         assert!(found[0].external_links.iter().any(|link| link.refused), "{:?}", found[0].external_links);
         let (instance, warnings) = prepare_import(&paths, &found[0], &quiet_progress()).unwrap();
@@ -3530,7 +3635,7 @@ mod tests {
         assert!(game.join("secret.txt").exists(), "the source folder must not be changed");
         let warning = warnings.iter().find(|w| w.contains("settings only")).unwrap_or_else(|| panic!("missing settings-only warning: {warnings:?}"));
         assert!(warning.contains("ferro data root"), "{warning}");
-        assert!(warning.contains(&display_path(&canonical_or_absolute(&game))), "{warning}");
+        assert!(warning.contains(&display_path(&game)), "{warning}");
         assert!(warning.contains("skipped"), "{warning}");
     }
 
@@ -3551,7 +3656,7 @@ mod tests {
             .replace("{{GAME_DIR}}", &game_json);
         std::fs::write(launcher.join("launcher_profiles.json"), profiles).unwrap();
 
-        let found = scan_official(&launcher, Some(&paths.root), None);
+        let found = test_scan_official(&launcher, Some(&paths.root), None);
         assert_eq!(found.len(), 1);
         let detected = &found[0];
         let link = detected
@@ -3682,7 +3787,7 @@ mod tests {
         let profiles = include_str!("../fixtures/launcher_import/official/launcher_profiles.json")
             .replace("{{GAME_DIR}}", &game_json);
         std::fs::write(launcher.join("launcher_profiles.json"), profiles).unwrap();
-        let found = scan_official(&launcher, Some(&paths.root), None);
+        let found = test_scan_official(&launcher, Some(&paths.root), None);
         assert_eq!(found.len(), 1);
         assert!(
             found[0].external_links.is_empty(),
@@ -3711,7 +3816,7 @@ mod tests {
         let game_json = game.to_string_lossy().replace('\\', "\\\\");
         let profiles = include_str!("../fixtures/launcher_import/official/launcher_profiles.json").replace("{{GAME_DIR}}", &game_json);
         std::fs::write(root.join("launcher_profiles.json"), profiles).unwrap();
-        let mut found = scan_official(&root, None, None);
+        let mut found = test_scan_official(&root, None, None);
         assert_eq!(found.len(), 1);
         let mut selected = found.remove(0);
         selected.path = root.join("wrong-path");
@@ -3740,7 +3845,7 @@ mod tests {
         let profiles_path = launcher.join("launcher_profiles.json");
         std::fs::write(&profiles_path, profiles).unwrap();
 
-        let found = scan_official(&launcher, Some(&paths.root), None);
+        let found = test_scan_official(&launcher, Some(&paths.root), None);
         assert_eq!(found.len(), 1);
         assert!(found[0].external_links.is_empty(), "a real game root carries no link fingerprint: {:?}", found[0].external_links);
         // This is the UI's round trip: path A and an empty external-link list come back exactly as detection
@@ -4019,27 +4124,27 @@ mod tests {
             base.join("curseforge"),
             base.join("modrinth"),
         ] {
-            assert!(roots.iter().any(|root| same_path(root, &canonical_or_absolute(&expected))), "{expected:?} not in {roots:?}");
+            assert!(roots.iter().any(|root| test_same_path(root, &expected)), "{expected:?} not in {roots:?}");
         }
-        assert!(!roots.iter().any(|root| same_path(root, &base.join("official/.minecraft"))), "the official game root is not launcher application state");
+        assert!(!roots.iter().any(|root| test_same_path(root, base.join("official/.minecraft"))), "the official game root is not launcher application state");
 
         let prism = dir.join("portable-prism");
         std::fs::create_dir_all(&prism).unwrap();
         std::fs::write(prism.join("prismlauncher.cfg"), "").unwrap();
         assert!(structural_launcher_application_root(&prism));
-        assert!(path_is_in_launcher_or_browser_state(&prism.join("shared-game"), &[]), "any linked descendant of a launcher root is refused");
+        assert!(test_launcher_state(prism.join("shared-game"), &[] as &[PathBuf]), "any linked descendant of a launcher root is refused");
 
         let electron = dir.join("portable-electron");
         std::fs::create_dir_all(electron.join("Local Storage")).unwrap();
         std::fs::write(electron.join("Local State"), "{}").unwrap();
         assert!(structural_launcher_application_root(&electron));
-        assert!(path_is_in_launcher_or_browser_state(&electron.join("Local Storage/leveldb/000003.log"), &[]));
+        assert!(test_launcher_state(electron.join("Local Storage/leveldb/000003.log"), &[] as &[PathBuf]));
 
         let modrinth = dir.join("portable-modrinth");
         std::fs::create_dir_all(modrinth.join("profiles")).unwrap();
         std::fs::write(modrinth.join("app.db"), "accounts").unwrap();
         assert!(modrinth_launcher_root(&modrinth));
-        assert!(path_is_in_launcher_or_browser_state(&modrinth.join("profiles/Custom MR"), &[]));
+        assert!(test_launcher_state(modrinth.join("profiles/Custom MR"), &[] as &[PathBuf]));
 
         let curseforge = dir.join("portable-curseforge");
         let curseforge_instance = curseforge.join("minecraft/Instances/Game");
@@ -4050,23 +4155,23 @@ mod tests {
             !curseforge_launcher_root(&curseforge),
             "a copied instance tree carries its own metadata, so that is not corroboration"
         );
-        assert!(!path_is_in_launcher_or_browser_state(&curseforge.join("shared-saves"), &[]));
+        assert!(!test_launcher_state(curseforge.join("shared-saves"), &[] as &[PathBuf]));
         std::fs::create_dir_all(curseforge.join("Local Storage")).unwrap();
         std::fs::write(curseforge.join("Local State"), "{}").unwrap();
         assert!(curseforge_launcher_root(&curseforge));
-        assert!(path_is_in_launcher_or_browser_state(&curseforge.join("minecraft/Instances/Game"), &[]));
+        assert!(test_launcher_state(curseforge.join("minecraft/Instances/Game"), &[] as &[PathBuf]));
 
         let known = dir.join("known-launcher");
-        let known_roots = vec![canonical_or_absolute(&known)];
-        assert!(path_is_in_launcher_or_browser_state(&known, &known_roots));
-        assert!(path_is_in_launcher_or_browser_state(&dir, &known_roots), "a parent of a launcher root contains it");
-        assert!(path_is_in_launcher_or_browser_state(&known.join("shared-game"), &known_roots), "a descendant of a launcher root is sensitive");
-        assert!(!path_is_in_launcher_or_browser_state(&dir.join("unrelated/shared-game"), &known_roots));
+        let known_roots = vec![known.clone()];
+        assert!(test_launcher_state(&known, &known_roots));
+        assert!(test_launcher_state(&dir, &known_roots), "a parent of a launcher root contains it");
+        assert!(test_launcher_state(known.join("shared-game"), &known_roots), "a descendant of a launcher root is sensitive");
+        assert!(!test_launcher_state(dir.join("unrelated/shared-game"), &known_roots));
 
-        assert!(launcher_application_root_allowed(&dir));
-        assert!(!launcher_application_root_allowed(Path::new(r"C:\")));
+        assert!(test_launcher_root_allowed(&dir));
+        assert!(!test_launcher_root_allowed(Path::new(r"C:\")));
         if let Some(profile) = std::env::var_os("USERPROFILE") {
-            assert!(!launcher_application_root_allowed(Path::new(&profile)));
+            assert!(!test_launcher_root_allowed(Path::new(&profile)));
         }
     }
 
@@ -4259,7 +4364,7 @@ mod tests {
 
         let policy = LinkPolicy::new(&paths, &dir.join("destination"), &found[0]);
         assert!(
-            policy.launcher_roots.iter().any(|root| same_path(root, &canonical_or_absolute(&custom))),
+            policy.launcher_roots.iter().any(|root| test_same_path(root, &custom)),
             "custom Modrinth root was not carried into the link policy: {:?}",
             policy.launcher_roots
         );
@@ -4498,15 +4603,15 @@ mod tests {
         let dir = temp("unsafe-boundaries");
         let ferro = dir.join("ferro");
         let destination = dir.join("destination");
-        assert!(forbidden_boundary_ancestor(Path::new(r"C:\\"), None, None));
-        assert!(forbidden_boundary_ancestor(Path::new(r"C:\Users"), None, None));
+        assert!(test_forbidden_boundary(Path::new(r"C:\\"), None, None));
+        assert!(test_forbidden_boundary(Path::new(r"C:\Users"), None, None));
         if let Some(profile) = std::env::var_os("USERPROFILE") {
-            assert!(forbidden_boundary_ancestor(Path::new(&profile), None, None));
+            assert!(test_forbidden_boundary(Path::new(&profile), None, None));
         }
-        assert!(forbidden_boundary_ancestor(&dir, Some(&ferro), None));
-        assert!(forbidden_boundary_ancestor(&ferro, Some(&ferro), None));
-        assert!(forbidden_boundary_ancestor(&dir, None, Some(&destination)));
-        assert!(!forbidden_boundary_ancestor(&dir.join("ordinary"), Some(&ferro), Some(&destination)));
+        assert!(test_forbidden_boundary(&dir, Some(&ferro), None));
+        assert!(test_forbidden_boundary(&ferro, Some(&ferro), None));
+        assert!(test_forbidden_boundary(&dir, None, Some(&destination)));
+        assert!(!test_forbidden_boundary(dir.join("ordinary"), Some(&ferro), Some(&destination)));
     }
 
     #[test]
@@ -4623,7 +4728,7 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(real.join("ordinary.txt"), "ordinary").unwrap();
         std::fs::write(outside.join("secret.txt"), "secret").unwrap();
-        let pinned = PinnedRoot { path: std::fs::canonicalize(&real).unwrap() };
+        let pinned = PinnedRoot { location: locate(&std::fs::canonicalize(&real).unwrap()) };
 
         std::fs::remove_dir_all(&real).unwrap();
         junction(&real, &outside);
@@ -4633,8 +4738,8 @@ mod tests {
         let policy = LinkPolicy {
             boundary_roots: Vec::new(),
             approved_external: HashSet::new(),
-            ferro_root: canonical_or_absolute(&ferro_root),
-            destination: canonical_or_absolute(&destination),
+            ferro_root: locate(&ferro_root),
+            destination: locate(&destination),
             demo_root: None,
             launcher_roots: Vec::new(),
         };
@@ -4741,11 +4846,11 @@ mod tests {
                 error: None,
             };
             assert!(
-                !candidate_boundary_valid(&sel, &boundary, Some(&ferro), Some(&destination)),
+                !test_candidate_boundary_valid(&sel, &boundary, Some(&ferro), Some(&destination)),
                 "{container}"
             );
             assert!(
-                candidate_boundary_valid(&sel, &instance_path, Some(&ferro), Some(&destination)),
+                test_candidate_boundary_valid(&sel, &instance_path, Some(&ferro), Some(&destination)),
                 "{container}"
             );
         }
@@ -4762,15 +4867,22 @@ mod tests {
             std::fs::write(target.join(format!("{index}.txt")), "x").unwrap();
         }
         let ctx = ScanContext::new(vec![dir.to_path_buf()], None, None);
-        let measured = measure_link_target_with_limit(&target, &ctx, 3, Duration::from_secs(60));
+        let measured = measure_link_target_with_limit(&locate(&target), &ctx, 3, Duration::from_secs(60));
         assert!(measured.capped);
         assert!(measured.size <= 3, "{measured:?}");
     }
 
     #[test]
+    fn path_keys_use_windows_simple_case_folding() {
+        assert_eq!(path_key(Path::new(r"C:\Game")), path_key(Path::new(r"c:\game")));
+        assert_eq!(path_key(Path::new(r"C:\Game")), path_key(Path::new(r"\\?\C:\GAME")));
+        assert_ne!(path_key(Path::new(r"C:\ß")), path_key(Path::new(r"C:\ss")), "Unicode lowercase expansion must not fold ß to ss");
+    }
+
+    #[test]
     fn windows_system_roots_are_refused_external_targets() {
         for root in system_root_paths() {
-            assert!(forbidden_target_reason(&root, None, None, None).is_some(), "{}", root.display());
+            assert!(forbidden_target_reason(&root, None, None, None).is_some(), "{}", root.path().display());
         }
     }
 
@@ -4834,7 +4946,7 @@ mod tests {
         let links = &found[0].external_links;
         assert_eq!(links.len(), 1, "{links:?}");
         assert_eq!(links[0].path, ".minecraft");
-        assert!(same_path(&links[0].target, &canonical_or_absolute(&documents)), "{links:?}");
+        assert!(test_same_path(&links[0].target, &documents), "{links:?}");
         assert!(!links[0].refused);
         assert_eq!(links[0].size, 7);
         assert_eq!(found[0].size, 0, "the external root is not part of the default total");
@@ -4935,7 +5047,7 @@ mod tests {
             let links = &found[0].external_links;
             assert_eq!(links.len(), 1, "{scan_path:?}: {links:?}");
             assert_eq!(links[0].path, ".minecraft");
-            assert!(same_path(&links[0].target, &canonical_or_absolute(&profile.join(".minecraft"))), "{links:?}");
+            assert!(test_same_path(&links[0].target, profile.join(".minecraft")), "{links:?}");
             let (instance, warnings) = prepare_import(&paths, &found[0], &quiet_progress()).unwrap();
             assert!(!instance.game_dir().join("Documents/tax-return.pdf").exists(), "{scan_path:?}");
             assert!(warnings.iter().any(|w| w.contains("settings only")), "{warnings:?}");
