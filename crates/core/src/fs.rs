@@ -13,7 +13,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileAttributeTagInfo, GetDiskFreeSpaceExW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetFullPathNameW,
+    FileAttributeTagInfo, GetDiskFreeSpaceExW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetFullPathNameW, GetLongPathNameW,
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, READ_CONTROL, VOLUME_NAME_DOS, WRITE_DAC, WRITE_OWNER,
 };
 
@@ -54,6 +54,45 @@ pub(crate) fn extended_path(path: &Path) -> std::io::Result<PathBuf> {
         capacity = len.saturating_add(1);
     };
     Ok(path_from_wide(&add_verbatim_prefix(&absolute)))
+}
+
+/// The long-file-name spelling of an existing path. Unlike `canonicalize`, this expands 8.3 aliases without
+/// resolving junctions or symbolic links, so callers can tell spelling aliases apart from reparse traversal.
+pub(crate) fn long_path_name(path: &Path) -> std::io::Result<PathBuf> {
+    let input = wide_null(path);
+    let mut capacity = 512usize;
+    loop {
+        let mut output = vec![0u16; capacity];
+        let len = unsafe { GetLongPathNameW(input.as_ptr(), output.as_mut_ptr(), output.len() as u32) } as usize;
+        if len == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if len < output.len() {
+            output.truncate(len);
+            return Ok(path_from_wide(&output));
+        }
+        capacity = len.saturating_add(1);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn short_path_name(path: &Path) -> std::io::Result<PathBuf> {
+    let input = wide_null(path);
+    let mut capacity = 512usize;
+    loop {
+        let mut output = vec![0u16; capacity];
+        let len = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(input.as_ptr(), output.as_mut_ptr(), output.len() as u32)
+        } as usize;
+        if len == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if len < output.len() {
+            output.truncate(len);
+            return Ok(path_from_wide(&output));
+        }
+        capacity = len.saturating_add(1);
+    }
 }
 
 fn add_verbatim_prefix(absolute: &[u16]) -> Vec<u16> {

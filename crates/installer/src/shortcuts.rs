@@ -261,6 +261,7 @@ mod tests {
         let root = temp_test_dir("shortcut");
         let install = root.join("install");
         std::fs::create_dir_all(&install).unwrap();
+        let install = canonicalize_path(&install).unwrap();
         let shortcut = root.join("Ferro.lnk");
         create_shortcut(&shortcut, &install).unwrap();
         let target = read_shortcut_target(&shortcut).unwrap();
