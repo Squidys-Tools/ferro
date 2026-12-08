@@ -5,7 +5,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result};
 use ferro_installer::args::{self, Args};
-use ferro_installer::install::{install_now, uninstall_now};
+use ferro_installer::install::{UPGRADE_JOURNAL_WAIT_MESSAGE, install_now, uninstall_now};
 use ferro_installer::paths::{
     choose_install_target, choose_uninstall_target, default_target, same_process_path,
     validate_install_dir,
@@ -52,7 +52,13 @@ fn run() -> Result<()> {
             return Ok(());
         }
         if args.silent {
-            let mut progress = |_: &str, _: usize, _: usize| {};
+            let mut wait_reported = false;
+            let mut progress = |label: &str, _: usize, _: usize| {
+                if label == UPGRADE_JOURNAL_WAIT_MESSAGE && !wait_reported {
+                    eprintln!("Waiting for antivirus to release installer files...");
+                    wait_reported = true;
+                }
+            };
             uninstall_now(&target, args.delete_data, &mut progress)?;
         } else {
             ui::run_uninstall(target)?;

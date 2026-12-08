@@ -522,7 +522,7 @@ fn canonical_path_form(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::create_junction;
+    use crate::util::{create_junction, temp_test_dir};
     use windows_sys::Win32::Storage::FileSystem::{
         GetShortPathNameW, GetVolumeNameForVolumeMountPointW,
     };
@@ -807,17 +807,5 @@ mod tests {
         std::fs::create_dir_all(root.join("instances")).unwrap();
         assert!(is_plausible_ferro_data_root(&root));
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    pub fn temp_test_dir(name: &str) -> PathBuf {
-        let unique = format!(
-            "ferro-installer-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        std::env::temp_dir().join(unique)
     }
 }
