@@ -10,7 +10,10 @@ pub struct Paths {
 
 impl Paths {
     /// Explicit root, then `FERRO_HOME`, then portable mode (`portable.txt` next to the exe), then `%APPDATA%\ferro`.
-    /// The root is made absolute because the game runs with its own working directory.
+    /// The root is made absolute because the game runs with its own working directory. It is deliberately not
+    /// canonicalized here: the root commonly does not exist yet, users may intentionally reach it through a junction,
+    /// and the verbatim spelling produced by canonicalization is unsuitable for JVM arguments and game working
+    /// directories. Subsystems that compare locations normalize their own inputs at their trust boundaries.
     pub fn resolve(root: Option<PathBuf>) -> Result<Self> {
         if let Some(root) = root.or_else(|| std::env::var_os("FERRO_HOME").map(PathBuf::from)) {
             return Ok(Self { root: std::path::absolute(&root).with_context(|| format!("resolving {}", root.display()))? });
