@@ -914,6 +914,11 @@ fn generate_import_sources(paths: &Paths, cat: &Catalog) -> Result<()> {
         use base64::Engine;
         base64::engine::general_purpose::STANDARD.encode(icon_png(77, 64))
     };
+    // Outside import-sources but inside the demo data root, so the ferro-root safety policy refuses it. Importing
+    // this profile exercises the settings-only path without ever touching a real launcher folder.
+    let refused_game = paths.root.join("official-refused-game");
+    std::fs::create_dir_all(&refused_game)?;
+    write_lines(&refused_game.join("do-not-copy.txt"), &["this folder must stay out of imports".into()])?;
     write_lines(&official_root.join("launcher_profiles.json"), &[serde_json::to_string_pretty(&json!({
         "profiles": {
             "official-demo": {
@@ -924,6 +929,14 @@ fn generate_import_sources(paths: &Paths, cat: &Catalog) -> Result<()> {
                 "javaArgs": "-XX:+UseZGC",
                 "resolution": {"width": 1600, "height": 900},
                 "icon": format!("data:image/png;base64,{icon}")
+            },
+            "official-refused": {
+                "name": "Official Refused Import",
+                "type": "custom",
+                "lastVersionId": version_id,
+                "gameDir": refused_game.to_string_lossy(),
+                "javaArgs": "-XX:+UseZGC -Drefused=demo",
+                "resolution": {"width": 1280, "height": 720}
             },
             "not-importable": {
                 "name": "Default profile",

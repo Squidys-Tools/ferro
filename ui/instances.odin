@@ -281,6 +281,8 @@ start_selected_import :: proc() {
 			path = c.path,
 			source_root = c.source_root if c.source_root != "" else nil,
 			profile = c.profile if c.profile != "" else nil,
+			name = c.name,
+			external_links = c.external_links,
 			approved_external_links = approved,
 			include_external_links = c.include_external_links,
 		})
@@ -319,7 +321,7 @@ import_actionable_link_count :: proc(links: []Import_External_Link) -> int {
 }
 
 import_row_height :: proc(scale: f32, link_count, actionable_count: int) -> f32 {
-	// One header line ("Linked folders outside the instance:") and then one line per link.
+	// One header line ("Linked folders outside the launcher's folder:") and then one line per link.
 	lines := link_count + (1 if link_count > 0 else 0)
 	height := (58 + f32(lines) * 20) * scale
 	if actionable_count > 0 {height += 28 * scale}
@@ -474,7 +476,7 @@ dialog_new_instance :: proc(panel: Rect) {
 					}
 					if len(cand.external_links) > 0 {
 						links_y := row.y + 16 * s + fonts.strong.height + fonts.body.height
-						muted("Linked folders outside the instance:", row.x + 14 * s, links_y)
+						muted("Linked folders outside the launcher's folder:", row.x + 14 * s, links_y)
 						inner := Rect{row.x + 38 * s, links_y, row.w - 38 * s - 14 * s, 0}
 						arrow := " -> "
 						for link, link_index in cand.external_links {

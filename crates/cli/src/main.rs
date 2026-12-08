@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -9,7 +9,7 @@ use ferro_core::content::{ContentKind, ContentManifest};
 use ferro_core::core::SearchKind;
 use ferro_core::download::{ProgressFn, Verify};
 use ferro_core::instance::LoaderKind;
-use ferro_core::launcher_import::{ImportCandidate, ImportSource};
+use ferro_core::launcher_import::{ImportCandidate, ImportSource, display_path};
 
 mod ui_control;
 
@@ -228,47 +228,66 @@ enum ImportCmd {
     /// Import one Prism Launcher instance by name or path.
     Prism {
         target: String,
-        /// Copy detected linked folders outside the source launcher.
+        /// Copy detected linked folders outside the launcher's folder.
         #[arg(long)]
         include_external_links: bool,
     },
     /// Import one MultiMC instance by name or path.
     Multimc {
         target: String,
-        /// Copy detected linked folders outside the source launcher.
+        /// Copy detected linked folders outside the launcher's folder.
         #[arg(long)]
         include_external_links: bool,
     },
     /// Import one CurseForge instance by name or path.
     Curseforge {
         target: String,
-        /// Copy detected linked folders outside the source launcher.
+        /// Copy detected linked folders outside the launcher's folder.
         #[arg(long)]
         include_external_links: bool,
     },
     /// Import one official Minecraft Launcher profile by name or path.
     Official {
         target: String,
-        /// Copy detected linked folders outside the source launcher.
+        /// Copy detected linked folders outside the launcher's folder.
         #[arg(long)]
         include_external_links: bool,
     },
     /// Import one Modrinth App profile by name or path.
     Modrinth {
         target: String,
-        /// Copy detected linked folders outside the source launcher.
+        /// Copy detected linked folders outside the launcher's folder.
         #[arg(long)]
         include_external_links: bool,
     },
 }
 
+fn import_candidate_lines(c: &ImportCandidate) -> Vec<String> {
+    let loader = match &c.loader_version {
+        Some(v) => format!("{} {v}", c.loader),
+        None => c.loader.clone(),
+    };
+    let mut lines = vec![format!("{:<18} {:<28} {:<10} {:<18} {:>9}  {}", c.source.label(), c.name, c.minecraft, loader, human(c.size), display_path(&c.path))];
+    for link in &c.external_links {
+        let mut size = human(link.size);
+        if link.size_capped {
+            size = format!(">= {size}");
+        }
+        let status = if link.refused { "refused" } else { "approval needed" };
+        lines.push(format!(
+            "  external link ({status}): {} -> {} ({size})",
+            display_path(Path::new(&link.path)),
+            display_path(&link.target)
+        ));
+    }
+    lines
+}
+
 fn print_import_candidates(candidates: &[ImportCandidate]) {
     for c in candidates {
-        let loader = match &c.loader_version {
-            Some(v) => format!("{} {v}", c.loader),
-            None => c.loader.clone(),
-        };
-        println!("{:<18} {:<28} {:<10} {:<18} {:>9}  {}", c.source.label(), c.name, c.minecraft, loader, human(c.size), c.path.display());
+        for line in import_candidate_lines(c) {
+            println!("{line}");
+        }
     }
 }
 
@@ -701,4 +720,57 @@ created `{}` at {}", i.id, i.dir.display());
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferro_core::launcher_import::ImportExternalLink;
+
+    fn import_candidate(path: &str) -> ImportCandidate {
+        ImportCandidate {
+            source: ImportSource::Prism,
+            path: PathBuf::from(path),
+            source_root: None,
+            profile: None,
+            name: "Modded".into(),
+            minecraft: "1.20.1".into(),
+            loader: "fabric".into(),
+            loader_version: Some("0.16.9".into()),
+            size: 0,
+            warnings: Vec::new(),
+            external_links: Vec::new(),
+            external_links_detected: true,
+            approved_external_links: Vec::new(),
+            include_external_links: false,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn import_list_normalises_windows_separators_and_lists_external_links() {
+        let mut candidate = import_candidate(r"C:\launchers\prism/instances/Modded");
+        candidate.external_links = vec![
+            ImportExternalLink {
+                path: "saves/shared".into(),
+                target: PathBuf::from(r"\\?\C:\shared/saves"),
+                size: 2048,
+                size_capped: true,
+                refused: false,
+            },
+            ImportExternalLink {
+                path: "drive".into(),
+                target: PathBuf::from(r"C:/"),
+                size: 0,
+                size_capped: false,
+                refused: true,
+            },
+        ];
+
+        let lines = import_candidate_lines(&candidate);
+        assert!(lines[0].ends_with(r"C:\launchers\prism\instances\Modded"), "{}", lines[0]);
+        assert!(!lines[0].contains("prism/instances"), "{}", lines[0]);
+        assert_eq!(lines[1], r"  external link (approval needed): saves\shared -> C:\shared\saves (>= 2.0 KB)");
+        assert_eq!(lines[2], r"  external link (refused): drive -> C:\ (0.0 KB)");
+    }
 }

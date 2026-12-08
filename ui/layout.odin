@@ -571,9 +571,12 @@ toasts :: proc(W, H, pad: f32) {
 		}
 	}
 	if app.status != "" && time.duration_seconds(time.tick_since(app.status_at)) < STATUS_SECONDS {
-		r := toast(x, &y, w, 1)
+		lines := wrap_text(&fonts.body, app.status, w - 60 * s, 2)
+		r := toast(x, &y, w, len(lines))
 		glyph(g, .Check, r.x + 22 * s, r.y + r.h / 2, c.success)
-		draw_text(g, &fonts.body, fit_text(&fonts.body, app.status, r.w - 60 * s), r.x + 42 * s, r.y + 14 * s, c.text)
+		for line, i in lines {
+			draw_text(g, &fonts.body, line, r.x + 42 * s, r.y + 14 * s + f32(i) * fonts.body.height, c.text)
+		}
 	}
 }
 
