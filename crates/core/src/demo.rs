@@ -1461,6 +1461,13 @@ fn extras(paths: &Paths, cat: &Catalog, instance: &Instance, played: bool) -> Re
         "Mod Hoarder" => {
             write_lines(&game.join("crash-reports").join("crash-2026-09-02_22.10.51-client.txt"), &crash_report(&instance, "oom"))?;
         }
+        "NeoForge Adventures" => {
+            write_lines(&game.join("crash-reports").join("crash-2026-10-04_20.15.30-client.txt"), &crash_report(&instance, "neoforge-pipes"))?;
+        }
+        "Forge Classics" => {
+            write_lines(&game.join("crash-reports").join("crash-2026-10-05_21.16.31-client.txt"), &crash_report(&instance, "forge-modern"))?;
+            write_lines(&game.join("crash-reports").join("crash-2026-10-06_21.16.31-client.txt"), &crash_report(&instance, "forge-112"))?;
+        }
         "Kitchen Sink" | "Skyblock Remastered" => {
             write_lines(&game.join("config").join("user-added.toml"), &["# written by the player, not the pack".into(), "keep_me = true".into()])?;
         }
@@ -1591,6 +1598,7 @@ fn game_log(instance: &Instance, manifest: &ContentManifest, start: u64) -> Vec<
     out.extend([
         format!("[{}] [main/DEBUG]: Loaded mappings in 412ms", t(1)),
         format!("[{}] [Render thread/INFO]: Environment: Environment[sessionHost=https://sessionserver.mojang.com, name=PROD]", t(2)),
+        format!("[{}] [Render thread/INFO]: Environment: authHost='https://authserver.mojang.com', accountsHost='https://api.mojang.com', sessionHost='https://sessionserver.mojang.com', servicesHost='https://api.minecraftservices.com', name='PROD'", t(2)),
         format!("[{}] [Render thread/INFO]: Setting user: DemoPlayer", t(2)),
         format!("[{}] [Render thread/INFO]: Backend library: LWJGL version 3.3.3+5", t(3)),
         format!("[{}] [Render thread/DEBUG]: GL_VENDOR: NVIDIA Corporation, GL_RENDERER: NVIDIA GeForce RTX 4070/PCIe/SSE2", t(3)),
@@ -1679,6 +1687,39 @@ fn crash_report(instance: &Instance, kind: &str) -> Vec<String> {
         String::new(),
         if kind == "oom" { "Suspected Mods: None".into() } else { "Suspected Mods: Ore Glow (ore-glow)".into() },
         String::new(),
+    ]);
+    match kind {
+        "neoforge-pipes" => out.extend([
+            "Mod List:".into(),
+            "	example.jar |Example |examplemod |0.92.2+1.21.1 |Manifest: NOSIGNATURE".into(),
+            "	jei-1.21.1-neoforge-19.21.0.247.jar |Just Enough Items |jei |19.21.0.247 |Manifest: NOSIGNATURE".into(),
+            String::new(),
+        ]),
+        "forge-modern" => out.extend([
+            "Mod List:".into(),
+            "	example.jar |Example |examplemod |mc1.20.1-0.5.8 |COMMON_SET|Manifest: NOSIGNATURE".into(),
+            "	jei-1.20.1-forge-15.3.0.4.jar |Just Enough Items |jei |15.3.0.4 |COMMON_SET|Manifest: NOSIGNATURE".into(),
+            String::new(),
+        ]),
+        "forge-112" => out.extend([
+            "-- Mod List --".into(),
+            "	| State | ID | Version | Source | Signature |".into(),
+            "	|:-----|:-----|:--------|:-------|:----------|".into(),
+            "	| LCHIJA | FML | 8.0.99.99 | forge.jar | None |".into(),
+            "	| LCHIJA | examplemod | mc1.12.2-1.0.0 | example.jar | NONE |".into(),
+            String::new(),
+        ]),
+        _ if instance.config.loader.kind_and_version().is_some_and(|(k, _)| k == LoaderKind::Fabric) => out.extend([
+            "Fabric Mods:".into(),
+            "	examplemod: Example Mod 0.92.2+1.20.1".into(),
+            "	imm_ptl_core: Immersive Portals 4.0.0-beta.3+build.12".into(),
+            String::new(),
+            "MixinApplyError: Mixin [imm_ptl_core.mixins.json:common.entity_mixin.MixinEntity] from phase: DEFAULT cannot apply to method: move (Lnet/minecraft/world/entity/Entity;)V".into(),
+            String::new(),
+        ]),
+        _ => {}
+    }
+    out.extend([
         "-- System Details --".into(),
         format!("\tMinecraft Version: {}", instance.config.minecraft),
         "\tOperating System: Windows 11 (amd64) version 10.0".into(),
