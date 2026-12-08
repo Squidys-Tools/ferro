@@ -2,7 +2,7 @@
 #
 # The cron ticks every hour, and each tick decides for itself whether a nightly is due: at least
 # MIN_GAP_MINUTES since the previous nightly was created, and main has commits that nightly lacks.
-# A dropped or late tick is simply caught by the next one, so nightlies land about every 4 hours
+# A dropped or late tick is simply caught by the next one, so nightlies land about every 6 hours
 # while main is moving and not at all while it is quiet (same approach as pingdotgg/t3code).
 #
 # Set the repository variable PAUSE_NIGHTLY=true to pause scheduled nightlies. A manual run with
@@ -29,7 +29,9 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   ODIN_RELEASE: dev-2026-12
-  MIN_GAP_MINUTES: "195"
+  # 6 hours minus slack: the gap is measured from when the previous release was created, which is the
+  # build time after its tick, so the tick 6 hours later must still count as due.
+  MIN_GAP_MINUTES: "330"
   KEEP_NIGHTLIES: "30"
 
 jobs:
