@@ -6,6 +6,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{self, Account, AccountStore, DeviceCode};
+use crate::blocked::{self, Watch};
+use crate::curseforge::{self, CurseForge};
 use crate::content::{self, ContentKind, ContentManifest, Update, UpdateReport};
 use crate::demo::{self, Catalog};
 use crate::diagnostics::{self, DiagnosticsReport, ErrorLog};
@@ -24,11 +26,12 @@ use crate::logs;
 use crate::saves;
 use crate::servers;
 use crate::skins::{self, SkinEntry, SkinLibrary, SkinModel};
-use crate::modrinth::{Modrinth, SearchFilter, SearchResults, Version};
+use crate::modrinth::{Modrinth, Project, SearchFilter, SearchResults, Version};
 use crate::mrpack::{self, ExportOptions, ModpackUpdate};
 use crate::paths::Paths;
 use crate::preflight::{self, JavaFacts, JavaSource, LaunchCheck, ModFacts};
 use crate::settings::{self, InstanceChanges};
+use crate::source::{Source, Sources};
 
 /// Folder inside `instances/` that deleted instances are moved to before removal.
 const TRASH: &str = ".trash";
@@ -79,6 +82,9 @@ pub struct Config {
     /// Check GitCafe once when the UI starts; only a link is shown, nothing is downloaded.
     #[serde(default = "default_check_updates")]
     pub check_updates: bool,
+    /// Overrides the CurseForge API key built into this binary. `FERRO_CURSEFORGE_API_KEY` overrides both.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub curseforge_api_key: Option<String>,
 }
 
 fn default_check_updates() -> bool {
@@ -95,6 +101,7 @@ impl Default for Config {
             demo: false,
             instances_sort: InstancesSort::default(),
             check_updates: default_check_updates(),
+            curseforge_api_key: None,
         }
     }
 }
@@ -168,6 +175,8 @@ impl DiagnosticsSnapshots {
 pub struct Core {
     pub paths: Paths,
     http: std::sync::OnceLock<reqwest::Client>,
+    /// CurseForge client, `None` when no API key is available (CurseForge is then simply unavailable).
+    curseforge: std::sync::OnceLock<Option<CurseForge>>,
     config: std::sync::Mutex<Config>,
     accounts_lock: tokio::sync::Mutex<()>,
     /// Serialises edits to instance content manifests.
@@ -202,6 +211,7 @@ impl Core {
         Ok(Self {
             paths,
             http: Default::default(),
+            curseforge: Default::default(),
             config: std::sync::Mutex::new(config),
             accounts_lock: Default::default(),
             content_lock: Default::default(),
@@ -221,6 +231,35 @@ impl Core {
 
     fn http(&self) -> &reqwest::Client {
         self.http.get_or_init(crate::download::client)
+    }
+
+    fn curseforge(&self) -> Option<&CurseForge> {
+        self.curseforge
+            .get_or_init(|| curseforge::resolve_key(self.config().curseforge_api_key.as_deref()).map(CurseForge::new))
+            .as_ref()
+    }
+
+    /// True when CurseForge can be browsed (a key is available, or demo data answers offline).
+    pub fn curseforge_available(&self) -> bool {
+        self.demo.is_some() || self.curseforge().is_some()
+    }
+
+    /// Where blocked CurseForge files are looked for when the caller didn't say: the demo root's fake Downloads
+    /// folder on demo data, otherwise the user's Downloads folder.
+    pub fn default_downloads_dir(&self) -> Option<PathBuf> {
+        if self.demo.is_some() { Some(demo::downloads_dir(&self.paths)) } else { blocked::downloads_dir() }
+    }
+
+    fn watch_with_defaults(&self, watch: &Watch) -> Watch {
+        let mut watch = watch.clone();
+        if watch.dirs.is_empty() {
+            watch.dirs.extend(self.default_downloads_dir());
+        }
+        watch
+    }
+
+    fn sources<'a>(&'a self, watch: &'a Watch) -> Sources<'a> {
+        Sources { http: self.http(), cf: self.curseforge(), watch }
     }
 
     fn instance_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -551,8 +590,8 @@ impl Core {
         instance::find(&self.paths, id)
     }
 
-    /// Searches Modrinth. With an instance, results are limited to its Minecraft version and loader.
-    pub async fn search(&self, query: &str, kind: SearchKind, instance: Option<&str>, offset: u32) -> Result<SearchResults> {
+    /// Searches Modrinth or CurseForge. With an instance, results are limited to its Minecraft version and loader.
+    pub async fn search(&self, source: Source, query: &str, kind: SearchKind, instance: Option<&str>, offset: u32) -> Result<SearchResults> {
         let instance = instance.map(|i| self.instance(i)).transpose()?;
         let (project_type, loaders): (&str, &[&str]) = match (kind, &instance) {
             (SearchKind::Modpack, _) => ("modpack", &["fabric", "quilt", "neoforge", "forge"]),
@@ -563,7 +602,14 @@ impl Core {
         };
         let game_version = instance.as_ref().filter(|_| kind != SearchKind::Modpack).map(|i| i.config.minecraft.as_str());
         if let Some(cat) = &self.demo {
-            return Ok(cat.search(query, project_type, game_version, loaders, offset, 20));
+            return Ok(cat.search(source, query, project_type, game_version, loaders, offset, 20));
+        }
+        if source == Source::Curseforge {
+            let cf = self.curseforge().context(crate::source::CURSEFORGE_UNAVAILABLE)?;
+            let class = curseforge::class_for(project_type).context("unknown project type")?;
+            // CurseForge filters by one loader. A Quilt instance's list ends with Fabric, which has far more mods.
+            let loader = if kind == SearchKind::Mod && game_version.is_some() { loaders.last().copied() } else { None };
+            return cf.search(query, class, game_version, loader, offset, 20).await;
         }
         let filter = SearchFilter { project_type, game_version, loaders };
         Modrinth { http: self.http() }.search(query, &filter, offset, 20).await
@@ -577,17 +623,19 @@ impl Core {
             content::save(&instance, &manifest)?;
             return Ok(manifest);
         }
-        content::sync(self.http(), &instance).await
+        let watch = Watch::none();
+        content::sync(&self.sources(&watch), &instance).await
     }
 
-    pub async fn install_content(&self, instance: &str, project: &str, version: Option<&str>, progress: &ProgressFn) -> Result<ContentManifest> {
+    pub async fn install_content(&self, instance: &str, project: &str, version: Option<&str>, watch: &Watch, progress: &ProgressFn) -> Result<ContentManifest> {
         let instance = self.instance(instance)?;
+        let watch = self.watch_with_defaults(watch);
         let manifest = {
             let _storage = self.storage_lock.read().await;
             let _guard = self.content_lock.lock().await;
             match &self.demo {
-                Some(cat) => demo::install(cat, &self.paths, &instance, project, version, true)?,
-                None => content::install(self.http(), &self.paths, &instance, Some(project), version, true, progress).await?,
+                Some(cat) => demo::install_watched(cat, &self.paths, &instance, project, version, true, &watch).await?,
+                None => content::install(&self.sources(&watch), &self.paths, &instance, Some(project), version, true, progress).await?,
             }
         };
         self.clean_store().await?;
@@ -615,18 +663,19 @@ impl Core {
         let _guard = self.content_lock.lock().await;
         match &self.demo {
             Some(cat) => demo::check_updates(cat, &instance),
-            None => content::check_updates(self.http(), &instance).await,
+            None => content::check_updates(&self.sources(&Watch::none()), &instance).await,
         }
     }
 
-    pub async fn apply_updates(&self, instance: &str, progress: &ProgressFn) -> Result<UpdateReport> {
+    pub async fn apply_updates(&self, instance: &str, watch: &Watch, progress: &ProgressFn) -> Result<UpdateReport> {
         let instance = self.instance(instance)?;
+        let watch = self.watch_with_defaults(watch);
         let report = {
             let _storage = self.storage_lock.read().await;
             let _guard = self.content_lock.lock().await;
             match &self.demo {
-                Some(cat) => demo::apply_updates(cat, &self.paths, &instance, progress)?,
-                None => content::apply_updates(self.http(), &self.paths, &instance, progress).await?,
+                Some(cat) => demo::apply_updates_watched(cat, &self.paths, &instance, &watch, progress).await?,
+                None => content::apply_updates(&self.sources(&watch), &self.paths, &instance, progress).await?,
             }
         };
         self.clean_store().await?;
@@ -634,25 +683,28 @@ impl Core {
     }
 
     /// Applies one update; dependencies stay dependencies.
-    pub async fn apply_update(&self, instance: &str, project: &str, version: &str, progress: &ProgressFn) -> Result<ContentManifest> {
+    pub async fn apply_update(&self, instance: &str, project: &str, version: &str, watch: &Watch, progress: &ProgressFn) -> Result<ContentManifest> {
         let instance = self.instance(instance)?;
+        let watch = self.watch_with_defaults(watch);
         let manifest = {
             let _storage = self.storage_lock.read().await;
             let _guard = self.content_lock.lock().await;
             match &self.demo {
-                Some(cat) => demo::install(cat, &self.paths, &instance, project, Some(version), false)?,
-                None => content::install(self.http(), &self.paths, &instance, Some(project), Some(version), false, progress).await?,
+                Some(cat) => demo::install_watched(cat, &self.paths, &instance, project, Some(version), false, &watch).await?,
+                None => content::install(&self.sources(&watch), &self.paths, &instance, Some(project), Some(version), false, progress).await?,
             }
         };
         self.clean_store().await?;
         Ok(manifest)
     }
 
-    pub async fn import_modpack(&self, path: &std::path::Path, progress: &ProgressFn) -> Result<Instance> {
+    /// Creates an instance from a `.mrpack` or a CurseForge modpack zip.
+    pub async fn import_modpack(&self, path: &std::path::Path, watch: &Watch, progress: &ProgressFn) -> Result<Instance> {
+        let watch = self.watch_with_defaults(watch);
         let _storage = self.storage_lock.read().await;
         match &self.demo {
-            Some(cat) => demo::import_modpack(cat, &self.paths, path, progress),
-            None => mrpack::import(self.http(), &self.paths, path, None, false, progress).await,
+            Some(cat) => demo::import_modpack_watched(cat, &self.paths, path, &watch, progress).await,
+            None => mrpack::import(&self.sources(&watch), &self.paths, path, None, progress).await,
         }
     }
 
@@ -689,10 +741,10 @@ impl Core {
                     Ok((instance, mut warnings)) => {
                         let sync = match &self.demo {
                             Some(cat) => demo::sync_catalog(cat, &instance),
-                            None => content::sync(self.http(), &instance).await,
+                            None => content::sync(&self.sources(&Watch::none()), &instance).await,
                         };
                         if let Err(e) = sync {
-                            warnings.push(format!("couldn't match imported files against Modrinth: {e:#}"));
+                            warnings.push(format!("couldn't match imported files against Modrinth or CurseForge: {e:#}"));
                         }
                         Ok((instance, warnings))
                     }
@@ -728,15 +780,16 @@ impl Core {
         Ok((manifest, install))
     }
 
-    pub async fn install_modpack(&self, project: &str, version: Option<&str>, progress: &ProgressFn) -> Result<Instance> {
+    pub async fn install_modpack(&self, project: &str, version: Option<&str>, watch: &Watch, progress: &ProgressFn) -> Result<Instance> {
+        let watch = self.watch_with_defaults(watch);
         let instance = {
             let _storage = self.storage_lock.read().await;
             match &self.demo {
-                Some(cat) => demo::install_modpack(cat, &self.paths, project, version, progress)?,
-                None => mrpack::install_from_modrinth(self.http(), &self.paths, project, version, progress).await?,
+                Some(cat) => demo::install_modpack_watched(cat, &self.paths, project, version, &watch, progress).await?,
+                None => mrpack::install_from_source(&self.sources(&watch), &self.paths, project, version, progress).await?,
             }
         };
-        // The downloaded .mrpack itself is no longer needed.
+        // The downloaded pack archive itself is no longer needed.
         self.clean_store().await?;
         Ok(instance)
     }
@@ -752,12 +805,13 @@ impl Core {
         let instance = self.instance(instance)?;
         match &self.demo {
             Some(cat) => demo::check_modpack_update(cat, &instance),
-            None => mrpack::check_update(self.http(), &self.paths, &instance, progress).await,
+            None => mrpack::check_update(&self.sources(&Watch::none()), &self.paths, &instance, progress).await,
         }
     }
 
-    pub async fn apply_modpack_update(&self, instance: &str, version: &str, progress: &ProgressFn) -> Result<Instance> {
+    pub async fn apply_modpack_update(&self, instance: &str, version: &str, watch: &Watch, progress: &ProgressFn) -> Result<Instance> {
         let instance = self.instance(instance)?;
+        let watch = self.watch_with_defaults(watch);
         let instance_lock = self.instance_lock(&instance.id);
         let _instance_guard = instance_lock.lock().await;
         if instance::game_is_running(&instance) {
@@ -770,8 +824,8 @@ impl Core {
             let _storage = self.storage_lock.read().await;
             let _guard = self.content_lock.lock().await;
             match &self.demo {
-                Some(cat) => demo::apply_modpack_update(cat, &self.paths, &instance, version, progress)?,
-                None => mrpack::apply_update(self.http(), &self.paths, &instance, version, progress).await?,
+                Some(cat) => demo::apply_modpack_update_watched(cat, &self.paths, &instance, version, &watch, progress).await?,
+                None => mrpack::apply_update(&self.sources(&watch), &self.paths, &instance, version, progress).await?,
             }
         };
         self.clean_store().await?;
@@ -830,13 +884,37 @@ impl Core {
             let loaders = ContentKind::from_project_type(&p.hit.project_type).map_or(&[][..], |k| k.loaders(&instance.config.loader));
             return cat.versions(project, loaders, Some(&instance.config.minecraft));
         }
-        let mr = Modrinth { http: self.http() };
+        let watch = Watch::none();
+        let src = self.sources(&watch);
         let Some(instance) = instance.map(|i| self.instance(i)).transpose()? else {
-            return mr.project_versions(project, &[], &[]).await;
+            return src.versions(project, &[], None).await;
         };
-        let p = mr.project(project).await?;
+        let p = src.project(project).await?;
         let loaders = ContentKind::from_project_type(&p.project_type).map_or(&[][..], |k| k.loaders(&instance.config.loader));
-        mr.project_versions(&p.id, loaders, &[&instance.config.minecraft]).await
+        src.versions(&p.id, loaders, Some(&instance.config.minecraft)).await
+    }
+
+    /// Finds a project by id or slug on one source (`cf:<id>`, a numeric CurseForge id, or a slug).
+    pub async fn resolve_project(&self, source: Source, id_or_slug: &str) -> Result<Project> {
+        let id_or_slug = id_or_slug.trim();
+        if let Some(cat) = &self.demo {
+            return cat.find_project(source, id_or_slug).map(|p| p.to_project());
+        }
+        let watch = Watch::none();
+        let src = self.sources(&watch);
+        match source {
+            Source::Modrinth => src.project(id_or_slug).await,
+            Source::Curseforge => {
+                if curseforge::is_curseforge(id_or_slug) {
+                    return src.project(id_or_slug).await;
+                }
+                if let Ok(id) = id_or_slug.parse::<u32>() {
+                    return src.project(&curseforge::prefixed(id)).await;
+                }
+                let cf = src.curseforge()?;
+                Ok(cf.find_slug(id_or_slug).await?.with_context(|| format!("CurseForge has no project `{id_or_slug}`"))?.to_project())
+            }
+        }
     }
 
     pub async fn icon(&self, url: &str, size: u32) -> Result<icons::Icon> {
@@ -957,10 +1035,11 @@ impl Core {
         let recent = self.error_log.snapshot();
         let extra = extra_errors.to_vec();
         let mut literal_secrets = Vec::new();
-        if let Some(id) = self.config().msa_client_id
-            && !id.trim().is_empty()
-        {
-            literal_secrets.push(id);
+        let config = self.config();
+        for secret in [config.msa_client_id, config.curseforge_api_key].into_iter().flatten() {
+            if !secret.trim().is_empty() {
+                literal_secrets.push(secret.trim().to_string());
+            }
         }
         tokio::task::spawn_blocking(move || diagnostics::collect(demo, &java, inst.as_ref(), &recent, &extra, &literal_secrets))
             .await
@@ -1385,7 +1464,7 @@ mod tests {
             .unwrap();
 
         let err = core
-            .apply_modpack_update("kitchen-sink", &update.new_version_id, &silent)
+            .apply_modpack_update("kitchen-sink", &update.new_version_id, &Watch::none(), &silent)
             .await
             .unwrap_err();
         assert!(
@@ -1397,7 +1476,7 @@ mod tests {
 
         drop(locked);
         let updated = core
-            .apply_modpack_update("kitchen-sink", &update.new_version_id, &silent)
+            .apply_modpack_update("kitchen-sink", &update.new_version_id, &Watch::none(), &silent)
             .await
             .unwrap();
         assert_eq!(updated.config.modpack.as_ref().unwrap().version, update.new_version_number);
@@ -1526,7 +1605,7 @@ mod tests {
             .await
             .unwrap();
         let err = core
-            .apply_modpack_update("kitchen-sink", &update.new_version_id, &silent)
+            .apply_modpack_update("kitchen-sink", &update.new_version_id, &Watch::none(), &silent)
             .await
             .unwrap_err();
         assert!(

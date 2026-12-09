@@ -10,11 +10,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::blocked::{self, BlockedFile};
+use crate::curseforge::{self, is_curseforge, numeric_id, prefixed};
 use crate::download::{self, Download, ProgressFn, Verify};
 use crate::instance::{Instance, Loader};
 use crate::meta::{read_json, write_json};
-use crate::modrinth::{DependencyType, Modrinth, Version, pick_version};
+use crate::modrinth::{DependencyType, Version, pick_version};
 use crate::paths::Paths;
+use crate::source::{Source, Sources};
 
 const MANIFEST: &str = "content.json";
 const DISABLED: &str = ".disabled";
@@ -152,6 +155,11 @@ pub fn link_from_store(src: &Path, dest: &Path) -> Result<()> {
 }
 
 impl ContentEntry {
+    /// Where the entry was installed from or identified on (`cf:` ids are CurseForge). `None` for local files.
+    pub fn source(&self) -> Option<Source> {
+        self.project_id.as_deref().map(Source::of)
+    }
+
     pub fn path(&self, game_dir: &Path) -> PathBuf {
         let name = if self.enabled { self.file_name.clone() } else { format!("{}{DISABLED}", self.file_name) };
         game_dir.join(self.kind.dir()).join(name)
@@ -502,47 +510,100 @@ pub(crate) fn save_metadata_backfills(instance: &Instance, backfills: &[Metadata
     Ok(changed)
 }
 
-/// Local sync, then identifies unknown files on Modrinth by hash. Saves the result.
-pub async fn sync(http: &reqwest::Client, instance: &Instance) -> Result<ContentManifest> {
+/// Records which published version a file on disk is.
+fn apply_version(e: &mut ContentEntry, v: &Version) {
+    let file = v.files.iter().find(|f| f.hashes.sha1 == e.sha1).or_else(|| v.primary_file());
+    e.project_id = Some(v.project_id.clone());
+    e.version_id = Some(v.id.clone());
+    e.version_number = Some(v.version_number.clone());
+    e.loaders = v.loaders.clone();
+    e.requires = required_dependencies(v);
+    e.url = file.map(|f| f.url.clone()).filter(|u| !u.is_empty());
+    e.sha512 = file.and_then(|f| f.hashes.sha512.clone());
+}
+
+/// CurseForge fingerprints of instance files, computed off the async threads. Unreadable files are skipped.
+async fn fingerprints(files: Vec<(usize, PathBuf)>) -> Vec<(usize, u32)> {
+    tokio::task::spawn_blocking(move || files.into_iter().filter_map(|(i, p)| curseforge::fingerprint_file(&p).ok().map(|f| (i, f))).collect())
+        .await
+        .unwrap_or_default()
+}
+
+/// Local sync, then identifies unknown files by hash: on Modrinth first, then by fingerprint on CurseForge (which is
+/// where hand-downloaded CurseForge-only files are recognised). Saves the result.
+pub async fn sync(src: &Sources<'_>, instance: &Instance) -> Result<ContentManifest> {
+    sync_known(src, instance, &HashMap::new()).await
+}
+
+/// `sync`, with identities already known by SHA-1 (a CurseForge modpack names each file's project and file id), so
+/// those files are recorded as what the pack says rather than whatever a hash lookup finds first.
+pub(crate) async fn sync_known(src: &Sources<'_>, instance: &Instance, known: &HashMap<String, Version>) -> Result<ContentManifest> {
     let inst = instance.clone();
     let mut manifest = tokio::task::spawn_blocking(move || sync_local(&inst)).await??;
-    let mr = Modrinth { http };
-    let unknown: Vec<String> = manifest.entries.iter().filter(|e| !e.identified && e.project_id.is_none()).map(|e| e.sha1.clone()).collect();
+    let mr = src.modrinth();
+    let game = instance.game_dir();
+    for e in manifest.entries.iter_mut().filter(|e| !e.identified && e.project_id.is_none()) {
+        if let Some(v) = known.get(&e.sha1) {
+            apply_version(e, v);
+            e.identified = true;
+        }
+    }
+    let pending: Vec<usize> = manifest.entries.iter().enumerate().filter(|(_, e)| !e.identified && e.project_id.is_none()).map(|(i, _)| i).collect();
     // Offline is fine throughout: files stay unidentified (or iconless) and are retried next time.
-    if !unknown.is_empty()
-        && let Ok(found) = mr.versions_by_hash(&unknown).await {
-            for e in manifest.entries.iter_mut().filter(|e| !e.identified && e.project_id.is_none()) {
-                e.identified = true;
+    if !pending.is_empty() {
+        let hashes: Vec<String> = pending.iter().map(|&i| manifest.entries[i].sha1.clone()).collect();
+        let mut looked_up = false;
+        if let Ok(found) = mr.versions_by_hash(&hashes).await {
+            looked_up = true;
+            for &i in &pending {
+                let e = &mut manifest.entries[i];
                 if let Some(v) = found.get(&e.sha1) {
-                    let file = v.files.iter().find(|f| f.hashes.sha1 == e.sha1);
-                    e.project_id = Some(v.project_id.clone());
-                    e.version_id = Some(v.id.clone());
-                    e.version_number = Some(v.version_number.clone());
-                    e.loaders = v.loaders.clone();
-                    e.requires = required_dependencies(v);
-                    e.url = file.map(|f| f.url.clone());
-                    e.sha512 = file.and_then(|f| f.hashes.sha512.clone());
+                    apply_version(e, v);
                 }
             }
         }
-    // Titles for newly identified files and icons for anything that doesn't have one yet, in one request.
-    let missing: Vec<String> = manifest
-        .entries
-        .iter()
-        .filter(|e| e.icon_url.is_none())
-        .filter_map(|e| e.project_id.clone())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    if let Ok(projects) = mr.projects(&missing).await {
-        let projects: HashMap<String, crate::modrinth::Project> = projects.into_iter().map(|p| (p.id.clone(), p)).collect();
-        for e in manifest.entries.iter_mut().filter(|e| e.icon_url.is_none()) {
-            if let Some(p) = e.project_id.as_ref().and_then(|id| projects.get(id)) {
-                if e.title == e.file_name || Path::new(&e.file_name).file_stem().is_some_and(|s| s.to_string_lossy() == e.title) {
-                    e.title = p.title.clone();
+        if let Some(cf) = src.cf {
+            let left: Vec<(usize, PathBuf)> =
+                pending.iter().filter(|&&i| manifest.entries[i].project_id.is_none()).map(|&i| (i, manifest.entries[i].path(&game))).collect();
+            let prints = fingerprints(left).await;
+            if prints.is_empty() {
+            } else if let Ok(found) = cf.fingerprints(&prints.iter().map(|p| p.1).collect::<Vec<_>>()).await {
+                for (i, fp) in prints {
+                    if let Some(file) = found.get(&fp) {
+                        apply_version(&mut manifest.entries[i], &file.to_version());
+                    }
                 }
-                e.icon_url = Some(p.icon_url.clone().unwrap_or_default());
+            } else {
+                looked_up = false;
             }
+        }
+        if looked_up {
+            for &i in &pending {
+                manifest.entries[i].identified = true;
+            }
+        }
+    }
+    // Titles for newly identified files and icons for anything that doesn't have one yet, one request per source.
+    let missing: HashSet<String> = manifest.entries.iter().filter(|e| e.icon_url.is_none()).filter_map(|e| e.project_id.clone()).collect();
+    let (cf_ids, mr_ids): (Vec<String>, Vec<String>) = missing.into_iter().partition(|id| is_curseforge(id));
+    let mut projects: HashMap<String, crate::modrinth::Project> = HashMap::new();
+    if let Ok(found) = mr.projects(&mr_ids).await {
+        projects.extend(found.into_iter().map(|p| (p.id.clone(), p)));
+    }
+    if let Some(cf) = src.cf
+        && !cf_ids.is_empty()
+    {
+        let ids: Vec<u32> = cf_ids.iter().filter_map(|id| numeric_id(id).ok()).collect();
+        if let Ok(found) = cf.mods(&ids).await {
+            projects.extend(found.iter().map(|m| (m.project_id(), m.to_project())));
+        }
+    }
+    for e in manifest.entries.iter_mut().filter(|e| e.icon_url.is_none()) {
+        if let Some(p) = e.project_id.as_ref().and_then(|id| projects.get(id)) {
+            if e.title == e.file_name || Path::new(&e.file_name).file_stem().is_some_and(|s| s.to_string_lossy() == e.title) {
+                e.title = p.title.clone();
+            }
+            e.icon_url = Some(p.icon_url.clone().unwrap_or_default());
         }
     }
     save(instance, &manifest)?;
@@ -553,16 +614,159 @@ struct Planned {
     version: Version,
     title: String,
     icon_url: Option<String>,
+    website: Option<String>,
     kind: ContentKind,
     dependency: bool,
     requires: Vec<String>,
 }
 
-/// Installs a Modrinth project (or a specific version) plus its required dependencies.
-/// Already-installed dependencies are kept as they are. `explicit` marks the root as chosen by the user; updates
-/// pass `false` so an auto-installed dependency stays one. Returns the updated manifest.
+/// Installed entries that are the same project on the other source, so a Modrinth Fabric API satisfies a CurseForge
+/// mod's Fabric API dependency (and vice versa) instead of loading two copies. Built lazily: only when a dependency
+/// isn't installed under its own id.
+#[derive(Default)]
+struct Aliases {
+    curseforge: Option<HashMap<String, usize>>,
+    modrinth: Option<HashMap<String, usize>>,
+}
+
+impl Aliases {
+    async fn find(&mut self, src: &Sources<'_>, manifest: &ContentManifest, game: &Path, project_id: &str) -> Option<usize> {
+        if is_curseforge(project_id) {
+            if self.curseforge.is_none() {
+                self.curseforge = Some(curseforge_aliases(src, manifest, game).await);
+            }
+            self.curseforge.as_ref()?.get(project_id).copied()
+        } else {
+            if self.modrinth.is_none() {
+                self.modrinth = Some(modrinth_aliases(src, manifest).await);
+            }
+            self.modrinth.as_ref()?.get(project_id).copied()
+        }
+    }
+}
+
+/// CurseForge project id → index of an installed Modrinth entry with the same file.
+async fn curseforge_aliases(src: &Sources<'_>, manifest: &ContentManifest, game: &Path) -> HashMap<String, usize> {
+    let Some(cf) = src.cf else { return HashMap::new() };
+    let files: Vec<(usize, PathBuf)> =
+        manifest.entries.iter().enumerate().filter(|(_, e)| e.source() == Some(Source::Modrinth)).map(|(i, e)| (i, e.path(game))).collect();
+    let prints = fingerprints(files).await;
+    if prints.is_empty() {
+        return HashMap::new();
+    }
+    let Ok(found) = cf.fingerprints(&prints.iter().map(|p| p.1).collect::<Vec<_>>()).await else { return HashMap::new() };
+    prints.into_iter().filter_map(|(i, fp)| found.get(&fp).map(|f| (prefixed(f.mod_id), i))).collect()
+}
+
+/// Modrinth project id → index of an installed CurseForge entry with the same file.
+async fn modrinth_aliases(src: &Sources<'_>, manifest: &ContentManifest) -> HashMap<String, usize> {
+    let entries: Vec<(usize, &ContentEntry)> =
+        manifest.entries.iter().enumerate().filter(|(_, e)| e.source() == Some(Source::Curseforge) && !e.sha1.is_empty()).collect();
+    if entries.is_empty() {
+        return HashMap::new();
+    }
+    let hashes: Vec<String> = entries.iter().map(|(_, e)| e.sha1.clone()).collect();
+    let Ok(found) = src.modrinth().versions_by_hash(&hashes).await else { return HashMap::new() };
+    entries.into_iter().filter_map(|(i, e)| found.get(&e.sha1).map(|v| (v.project_id.clone(), i))).collect()
+}
+
+/// Downloads a file whose source publishes no SHA-1 and moves it into the store under the hash it turns out to have.
+async fn fetch_unhashed(http: &reqwest::Client, paths: &Paths, url: &str, size: u64, progress: &ProgressFn) -> Result<String> {
+    let incoming = paths.root.join("store").join("incoming").join(uuid::Uuid::new_v4().simple().to_string());
+    let item = Download { url: url.to_string(), path: incoming.clone(), sha1: None, sha512: None, size: Some(size), max_size: None };
+    download::ensure_all(http, "downloading", vec![item], Verify::Hash, 1, progress).await?;
+    let paths = paths.clone();
+    tokio::task::spawn_blocking(move || {
+        let sha1 = download::sha1_file(&incoming)?;
+        let dest = store_path(&paths, &sha1);
+        if dest.is_file() {
+            let _ = std::fs::remove_file(&incoming);
+        } else {
+            std::fs::create_dir_all(dest.parent().expect("store path has a parent"))?;
+            std::fs::rename(&incoming, &dest)?;
+        }
+        Ok(sha1)
+    })
+    .await?
+}
+
+/// One file to put in the store.
+#[derive(Debug, Clone)]
+pub(crate) struct Fetch {
+    /// Empty when the source won't let us download it (then `blocked` says what the user has to fetch).
+    pub url: String,
+    /// Empty when the source publishes none; the file is then stored under the hash it turns out to have.
+    pub sha1: String,
+    pub sha512: Option<String>,
+    pub size: u64,
+    pub blocked: Option<BlockedFile>,
+}
+
+/// Puts every file in the store and returns their SHA-1s, in order. Files a source won't let us download are waited
+/// for (see `blocked`) after everything else is fetched, and nothing touches the instance until all are present.
+pub(crate) async fn fetch_all(src: &Sources<'_>, paths: &Paths, files: Vec<Fetch>, progress: &ProgressFn) -> Result<Vec<String>> {
+    let mut hashes: Vec<String> = files.iter().map(|f| f.sha1.clone()).collect();
+    let (mut downloads, mut unhashed, mut blocked) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, f) in files.into_iter().enumerate() {
+        if f.url.is_empty() {
+            // Already in the store from an earlier manual download (another instance uses it): nothing to wait for.
+            if !f.sha1.is_empty() && store_path(paths, &f.sha1).is_file() {
+                continue;
+            }
+            blocked.push((i, f.blocked.ok_or_else(|| anyhow!("a file has no download"))?));
+        } else if f.sha1.is_empty() {
+            unhashed.push((i, f.url, f.size));
+        } else {
+            downloads.push(Download { url: f.url, path: store_path(paths, &f.sha1), sha1: Some(f.sha1), sha512: f.sha512, size: Some(f.size), max_size: None });
+        }
+    }
+    download::ensure_all(src.http, "downloading", downloads, Verify::Hash, 16, progress).await?;
+    for (i, url, size) in unhashed {
+        hashes[i] = fetch_unhashed(src.http, paths, &url, size, progress).await?;
+    }
+    if !blocked.is_empty() {
+        let (indexes, mut wanted): (Vec<usize>, Vec<BlockedFile>) = blocked.into_iter().unzip();
+        let found = blocked::acquire(paths, &mut wanted, src.watch).await?;
+        for (i, sha1) in indexes.into_iter().zip(found) {
+            hashes[i] = sha1;
+        }
+    }
+    Ok(hashes)
+}
+
+impl Fetch {
+    /// The primary file of a version. `title` and `website` describe it if it turns out to be blocked.
+    pub(crate) fn of_version(v: &Version, title: &str, website: Option<&str>) -> Result<Self> {
+        let f = v.primary_file().ok_or_else(|| anyhow!("{title} {} has no files", v.version_number))?;
+        Ok(Self::of_file(v, f, title, website))
+    }
+
+    pub(crate) fn of_file(v: &Version, f: &crate::modrinth::VersionFile, title: &str, website: Option<&str>) -> Self {
+        let blocked = f.url.is_empty().then(|| {
+            let file_id = numeric_id(&v.id).map(|n| n.to_string()).unwrap_or_else(|_| v.id.clone());
+            let site = website.unwrap_or("https://www.curseforge.com/minecraft").trim_end_matches('/');
+            BlockedFile {
+                project_id: v.project_id.clone(),
+                file_id: v.id.clone(),
+                title: title.to_string(),
+                file_name: f.filename.clone(),
+                size: f.size,
+                sha1: (!f.hashes.sha1.is_empty()).then(|| f.hashes.sha1.clone()),
+                fingerprint: f.fingerprint,
+                page_url: format!("{site}/files/{file_id}"),
+                found: false,
+            }
+        });
+        Self { url: f.url.clone(), sha1: f.hashes.sha1.clone(), sha512: f.hashes.sha512.clone(), size: f.size, blocked }
+    }
+}
+
+/// Installs a project (or a specific version) plus its required dependencies, from Modrinth or CurseForge depending on
+/// the id. Already-installed dependencies are kept as they are, including ones installed from the other source.
+/// `explicit` marks the root as chosen by the user; updates pass `false` so an auto-installed dependency stays one.
+/// Returns the updated manifest.
 pub async fn install(
-    http: &reqwest::Client,
+    src: &Sources<'_>,
     paths: &Paths,
     instance: &Instance,
     project: Option<&str>,
@@ -570,11 +774,12 @@ pub async fn install(
     explicit: bool,
     progress: &ProgressFn,
 ) -> Result<ContentManifest> {
-    let mr = Modrinth { http };
     let loader = &instance.config.loader;
     let game_version = instance.config.minecraft.as_str();
-    let mut manifest = sync(http, instance).await?;
+    let game = instance.game_dir();
+    let mut manifest = sync(src, instance).await?;
     let installed: HashSet<String> = manifest.entries.iter().filter_map(|e| e.project_id.clone()).collect();
+    let mut aliases = Aliases::default();
 
     progress("resolving", 0, 1);
     let mut planned: Vec<Planned> = Vec::new();
@@ -583,7 +788,7 @@ pub async fn install(
     let mut stack: Vec<(Option<String>, Option<String>, Option<usize>)> = vec![(project.map(str::to_string), version.map(str::to_string), None)];
     while let Some((project_id, version_id, parent)) = stack.pop() {
         let pinned = match &version_id {
-            Some(v) => Some(mr.version(v).await?),
+            Some(v) => Some(src.version(v).await?),
             None => None,
         };
         let project_id = match (project_id, &pinned) {
@@ -591,11 +796,29 @@ pub async fn install(
             (None, Some(v)) => v.project_id.clone(),
             (None, None) => bail!("nothing to install"),
         };
-        let project = mr.project(&project_id).await?;
+        let project = src.project(&project_id).await?;
+        let is_dependency = parent.is_some();
+        if !installed.contains(&project.id) && !seen.contains(&project.id) && (is_dependency || explicit)
+            && let Some(i) = aliases.find(src, &manifest, &game, &project.id).await
+        {
+            let other = &manifest.entries[i];
+            match parent {
+                // Satisfied by the same mod from the other source: depend on that entry instead.
+                Some(parent) => {
+                    if let Some(id) = &other.project_id {
+                        planned[parent].requires.push(id.clone());
+                    }
+                    continue;
+                }
+                None => {
+                    let from = other.source().map_or("a local file", |s| if s == Source::Curseforge { "CurseForge" } else { "Modrinth" });
+                    bail!("{} is already installed from {from} ({})", project.title, other.file_name);
+                }
+            }
+        }
         if let Some(parent) = parent {
             planned[parent].requires.push(project.id.clone());
         }
-        let is_dependency = parent.is_some();
         if !seen.insert(project.id.clone()) || (is_dependency && installed.contains(&project.id)) {
             continue;
         }
@@ -607,7 +830,7 @@ pub async fn install(
         let version = match pinned {
             Some(v) => v,
             None => {
-                let versions = mr.project_versions(&project.id, kind.loaders(loader), &[game_version]).await?;
+                let versions = src.versions(&project.id, kind.loaders(loader), Some(game_version)).await?;
                 pick_version(&versions)
                     .cloned()
                     .ok_or_else(|| anyhow!("{} has no version for Minecraft {game_version} with this loader", project.title))?
@@ -625,7 +848,15 @@ pub async fn install(
                 DependencyType::Optional | DependencyType::Embedded => {}
             }
         }
-        planned.push(Planned { version, title: project.title, icon_url: project.icon_url, kind, dependency: is_dependency, requires: vec![] });
+        planned.push(Planned {
+            version,
+            title: project.title,
+            icon_url: project.icon_url,
+            website: project.website,
+            kind,
+            dependency: is_dependency,
+            requires: vec![],
+        });
     }
     progress("resolving", 1, 1);
 
@@ -635,17 +866,10 @@ pub async fn install(
         }
     }
 
-    let files: Vec<Download> = planned
-        .iter()
-        .map(|p| {
-            let f = p.version.primary_file().ok_or_else(|| anyhow!("{} {} has no files", p.title, p.version.version_number))?;
-            Ok(Download { url: f.url.clone(), path: store_path(paths, &f.hashes.sha1), sha1: Some(f.hashes.sha1.clone()), sha512: f.hashes.sha512.clone(), size: Some(f.size), max_size: None })
-        })
-        .collect::<Result<_>>()?;
-    download::ensure_all(http, "downloading", files, Verify::Hash, 16, progress).await?;
+    let fetches = planned.iter().map(|p| Fetch::of_version(&p.version, &p.title, p.website.as_deref())).collect::<Result<Vec<_>>>()?;
+    let hashes = fetch_all(src, paths, fetches, progress).await?;
 
-    let game = instance.game_dir();
-    for p in planned {
+    for (p, sha1) in planned.into_iter().zip(hashes) {
         let file = p.version.primary_file().expect("checked above");
         let existing = manifest.entries.iter().position(|e| e.project_id.as_ref() == Some(&p.version.project_id));
         // Replacing an entry keeps how it was installed unless the user explicitly asked for it now. An explicit
@@ -666,10 +890,10 @@ pub async fn install(
             project_id: Some(p.version.project_id.clone()),
             version_id: Some(p.version.id.clone()),
             version_number: Some(p.version.version_number.clone()),
-            sha1: file.hashes.sha1.clone(),
+            sha1,
             sha512: file.hashes.sha512.clone(),
             size: file.size,
-            url: Some(file.url.clone()),
+            url: (!file.url.is_empty()).then(|| file.url.clone()),
             enabled,
             duplicate_disabled: false,
             dependency,
@@ -754,14 +978,25 @@ pub(crate) fn version_is_newer(versions: &[Version], current_id: &str, candidate
     !candidate.date_published.is_empty() && candidate.date_published > current.date_published
 }
 
-pub async fn check_updates(http: &reqwest::Client, instance: &Instance) -> Result<Vec<Update>> {
-    let manifest = sync(http, instance).await?;
-    let mr = Modrinth { http };
+pub async fn check_updates(src: &Sources<'_>, instance: &Instance) -> Result<Vec<Update>> {
+    let manifest = sync(src, instance).await?;
+    let mut updates = modrinth_updates(src, instance, &manifest).await?;
+    if let Some(cf) = src.cf {
+        updates.extend(curseforge_updates(cf, instance, &manifest).await?);
+    }
+    Ok(updates)
+}
+
+async fn modrinth_updates(src: &Sources<'_>, instance: &Instance, manifest: &ContentManifest) -> Result<Vec<Update>> {
+    let mr = src.modrinth();
     let game_version = instance.config.minecraft.as_str();
     let mut candidates = Vec::new();
     let mut latest_versions = HashMap::new();
     for kind in ContentKind::ALL {
-        let entries: Vec<&ContentEntry> = manifest.entries.iter().filter(|e| e.kind == kind && e.project_id.is_some()).collect();
+        let entries: Vec<&ContentEntry> = manifest.entries.iter().filter(|e| e.kind == kind && e.source() == Some(Source::Modrinth)).collect();
+        if entries.is_empty() {
+            continue;
+        }
         let hashes: Vec<String> = entries.iter().map(|e| e.sha1.clone()).collect();
         let latest = mr.latest_by_hash(&hashes, kind.loaders(&instance.config.loader), &[game_version]).await?;
         for e in entries {
@@ -817,9 +1052,47 @@ pub async fn check_updates(http: &reqwest::Client, instance: &Instance) -> Resul
     Ok(updates)
 }
 
+/// CurseForge updates come from each project's `latestFilesIndexes` (one request for all projects). File ids grow
+/// with upload order, so a larger id for the same Minecraft version and loader is a newer file.
+async fn curseforge_updates(cf: &curseforge::CurseForge, instance: &Instance, manifest: &ContentManifest) -> Result<Vec<Update>> {
+    let game_version = instance.config.minecraft.as_str();
+    let entries: Vec<&ContentEntry> = manifest.entries.iter().filter(|e| e.source() == Some(Source::Curseforge)).collect();
+    let ids: Vec<u32> = entries.iter().filter_map(|e| e.project_id.as_deref().and_then(|p| numeric_id(p).ok())).collect::<HashSet<_>>().into_iter().collect();
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let mods: HashMap<String, curseforge::CfMod> = cf.mods(&ids).await?.into_iter().map(|m| (m.project_id(), m)).collect();
+    let mut candidates = Vec::new();
+    for e in entries {
+        let (Some(m), Some(current)) = (e.project_id.as_ref().and_then(|p| mods.get(p)), e.version_id.as_deref().and_then(|v| numeric_id(v).ok())) else {
+            continue;
+        };
+        if let Some(latest) = m.latest_file(game_version, e.kind.loaders(&instance.config.loader)).filter(|&f| f > current) {
+            candidates.push((e, latest));
+        }
+    }
+    let files: HashMap<u32, curseforge::CfFile> = cf.files(&candidates.iter().map(|c| c.1).collect::<Vec<_>>()).await?.into_iter().map(|f| (f.id, f)).collect();
+    Ok(candidates
+        .into_iter()
+        .filter_map(|(e, id)| {
+            let v = files.get(&id)?.to_version();
+            Some(Update {
+                file_name: e.file_name.clone(),
+                title: e.title.clone(),
+                kind: e.kind,
+                project_id: v.project_id,
+                current: e.version_number.clone(),
+                new_version_id: v.id,
+                new_version_number: v.version_number,
+                duplicate_disabled: e.duplicate_disabled,
+            })
+        })
+        .collect())
+}
+
 /// Applies every available update (new required dependencies come along too).
-pub async fn apply_updates(http: &reqwest::Client, paths: &Paths, instance: &Instance, progress: &ProgressFn) -> Result<UpdateReport> {
-    let updates = check_updates(http, instance).await?;
+pub async fn apply_updates(src: &Sources<'_>, paths: &Paths, instance: &Instance, progress: &ProgressFn) -> Result<UpdateReport> {
+    let updates = check_updates(src, instance).await?;
     let total = updates.len() as u64;
     let mut skipped = Vec::new();
     for (i, u) in updates.iter().enumerate() {
@@ -834,7 +1107,7 @@ pub async fn apply_updates(http: &reqwest::Client, paths: &Paths, instance: &Ins
             });
             continue;
         }
-        match install(http, paths, instance, Some(&u.project_id), Some(&u.new_version_id), false, progress).await {
+        match install(src, paths, instance, Some(&u.project_id), Some(&u.new_version_id), false, progress).await {
             Ok(_) => {}
             Err(e) if is_content_conflict(&e) => skipped.push(SkippedUpdate {
                 file_name: u.file_name.clone(),
@@ -847,7 +1120,7 @@ pub async fn apply_updates(http: &reqwest::Client, paths: &Paths, instance: &Ins
         }
     }
     progress("updating", total, total);
-    let manifest = sync(http, instance).await?;
+    let manifest = sync(src, instance).await?;
     Ok(UpdateReport { manifest, skipped })
 }
 

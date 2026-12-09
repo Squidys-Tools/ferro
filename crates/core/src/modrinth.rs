@@ -35,6 +35,9 @@ pub struct Project {
     pub title: String,
     pub project_type: String,
     pub icon_url: Option<String>,
+    /// Project page on the source's website. Filled for CurseForge, which has no canonical URL scheme by slug.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub website: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,11 +66,17 @@ impl Version {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionFile {
+    /// Empty when the file can't be downloaded automatically (a CurseForge project that disallows third-party
+    /// distribution); the user downloads it in a browser instead.
     pub url: String,
     pub filename: String,
     pub primary: bool,
     pub size: u64,
+    /// `sha1` is empty when the source publishes none (some CurseForge files); it is computed after download.
     pub hashes: Hashes,
+    /// CurseForge's MurmurHash2 fingerprint (whitespace-stripped), used to recognise a manually downloaded file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

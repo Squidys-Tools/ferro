@@ -1,7 +1,10 @@
 pub mod api;
 pub mod auth;
+pub mod blocked;
+pub mod cfpack;
 pub mod content;
 pub mod core;
+pub mod curseforge;
 pub mod demo;
 pub mod diagnostics;
 pub mod download;
@@ -29,6 +32,7 @@ pub mod saves;
 pub mod servers;
 pub mod settings;
 pub mod skins;
+pub mod source;
 mod win;
 
 pub use crate::core::Core;
