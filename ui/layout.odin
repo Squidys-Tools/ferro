@@ -127,7 +127,7 @@ frame :: proc(sync_interval: u32 = 1) {
 	pad := t.spacing * s * 2.3
 	ui.cursor = .Arrow
 	ui.clicked = false
-	ui.modal = app.dialog.kind != .None || app.menu != .None
+	ui.modal = app.dialog.kind != .None || app.menu != .None || update_restarting()
 	ui.in_modal = false
 	ui.layer = 0
 	clear(&app.chrome_hot)
@@ -187,6 +187,7 @@ frame :: proc(sync_interval: u32 = 1) {
 		ui.layer = 0
 		ui.in_modal = false
 	}
+	update_restart_overlay(W, H)
 	editor_pick_end_frame()
 	draw_focus_rings()
 

@@ -8,7 +8,7 @@
 //! back. The old files are deleted only after the new version confirms it drew its first frame.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -21,14 +21,31 @@ use sha2::{Digest, Sha256};
 pub const RELEASES_URL: &str = "https://git.cafe/api/repos/squidllee/ferro/releases?limit=50";
 pub const RELEASES_PAGE_URL: &str = "https://git.cafe/squidllee/ferro/releases";
 /// Testing hook: another releases endpoint (same JSON shape). Downloads from `http://127.0.0.1` are then allowed.
+/// Only debug builds and builds compiled with `FERRO_UPDATE_TEST` honour it; release builds ignore it.
 pub const RELEASES_URL_ENV: &str = "FERRO_UPDATE_URL";
+/// Set at compile time by `scripts/release.ps1` (and so by CI): only such builds may update themselves.
+pub const RELEASE_BUILD: bool = option_env!("FERRO_RELEASE_BUILD").is_some();
+/// Set at compile time for local end-to-end update tests: trusts the test signing key and `FERRO_UPDATE_URL`.
+pub const TEST_BUILD: bool = option_env!("FERRO_UPDATE_TEST").is_some();
 /// Folder inside the install that holds downloads, the staged payload and the swap journal.
 pub const UPDATE_DIR: &str = ".ferro-update";
 /// Files every release payload must contain at its root.
 pub const REQUIRED_FILES: [&str; 3] = ["ferro-ui.exe", "ferro.dll", "ferro.exe"];
 const INSTALL_MANIFEST: &str = ".ferro-install.json";
 const UNINSTALL_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Ferro";
-const DOWNLOAD_HOSTS: &[&str] = &["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "git.cafe"];
+/// Where a release asset download may start.
+const ASSET_PREFIXES: &[(&str, &str)] = &[
+    ("github.com", "/Squidys-Tools/ferro/releases/download/"),
+    ("git.cafe", "/squidllee/ferro/releases/download/"),
+    ("git.cafe", "/api/repos/squidllee/ferro/releases/"),
+];
+/// Hosts a download may be redirected to (GitHub's release storage), besides the starting prefixes.
+const REDIRECT_HOSTS: &[&str] = &["objects.githubusercontent.com", "release-assets.githubusercontent.com"];
+pub const SUMS_NAME: &str = "SHA256SUMS";
+/// The update's signature: an ed25519 signature over the exact `SHA256SUMS` bytes, as hex.
+pub const SIG_NAME: &str = "SHA256SUMS.sig";
+/// Windows reserves these names in every folder, with any extension.
+const DOS_DEVICES: &[&str] = &["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"];
 const MAX_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PAYLOAD_ENTRIES: usize = 2000;
 
@@ -215,14 +232,36 @@ impl Release {
         self.assets.iter().find(|a| a.name.eq_ignore_ascii_case(name))
     }
 
-    /// The zip and its checksum list; a release without both can only be linked, never installed.
-    pub fn installable(&self) -> Option<(&Asset, &Asset)> {
-        Some((self.asset(&self.zip_name())?, self.asset("SHA256SUMS")?))
+    pub fn setup_name(&self) -> String {
+        format!("ferro-{}-setup.exe", self.version)
+    }
+
+    /// The zip, its checksum list and the list's signature; a release without all three can only be linked.
+    pub fn installable(&self) -> Option<Installable<'_>> {
+        Some(Installable { zip: self.asset(&self.zip_name())?, sums: self.asset(SUMS_NAME)?, sig: self.asset(SIG_NAME)?, setup: self.asset(&self.setup_name()) })
+    }
+
+    /// Why `installable` is `None`, for the UI.
+    pub fn not_installable_reason(&self) -> String {
+        if self.asset(&self.zip_name()).is_none() || self.asset(SUMS_NAME).is_none() {
+            format!("ferro {} has no Windows zip with SHA256SUMS, so it can't be installed from the app.", self.version)
+        } else {
+            format!("ferro {} isn't signed, so it can't be installed from the app.", self.version)
+        }
     }
 
     pub fn page_url(&self) -> String {
         format!("{RELEASES_PAGE_URL}/tag/{}", self.tag)
     }
+}
+
+/// Assets of an installable release. `setup` (the installer, which doubles as `uninstall.exe`) is optional.
+#[derive(Debug, Clone, Copy)]
+pub struct Installable<'a> {
+    pub zip: &'a Asset,
+    pub sums: &'a Asset,
+    pub sig: &'a Asset,
+    pub setup: Option<&'a Asset>,
 }
 
 #[derive(Deserialize)]
@@ -289,21 +328,84 @@ pub fn pick<'a>(releases: &'a [Release], channel: Channel, current: &str) -> Opt
         .map(|(_, r)| r)
 }
 
+/// The release list URL, and whether it is a test override (which also allows local `http` downloads).
 pub fn releases_url() -> (String, bool) {
-    match std::env::var(RELEASES_URL_ENV) {
-        Ok(url) if !url.is_empty() => (url, true),
+    releases_url_from(std::env::var(RELEASES_URL_ENV).ok(), cfg!(debug_assertions) || TEST_BUILD)
+}
+
+fn releases_url_from(env: Option<String>, overridable: bool) -> (String, bool) {
+    match env {
+        Some(url) if overridable && !url.is_empty() => (url, true),
         _ => (RELEASES_URL.to_string(), false),
     }
 }
 
-/// Release assets come only from GitCafe and GitHub over HTTPS (or a local test server when the endpoint is overridden).
+fn is_local_test_url(url: &reqwest::Url) -> bool {
+    url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost")) && url.username().is_empty() && url.password().is_none()
+}
+
+fn is_plain_https(url: &reqwest::Url) -> bool {
+    url.scheme() == "https" && url.username().is_empty() && url.password().is_none() && url.port().is_none()
+}
+
+/// Where a release asset download may start: this project's release download paths on GitHub or GitCafe over
+/// HTTPS (or a local test server when the endpoint is overridden).
 pub fn allowed_download(url: &str, test_override: bool) -> bool {
-    if test_override && (url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")) {
+    let Ok(url) = reqwest::Url::parse(url) else { return false };
+    if test_override && is_local_test_url(&url) {
         return true;
     }
-    url.strip_prefix("https://")
-        .and_then(|rest| rest.split(['/', '?']).next())
-        .is_some_and(|host| DOWNLOAD_HOSTS.contains(&host))
+    is_plain_https(&url) && ASSET_PREFIXES.iter().any(|(host, path)| url.host_str() == Some(*host) && url.path().starts_with(path))
+}
+
+/// Every hop of an update request (release list or asset) must stay on HTTPS and on the release hosts.
+pub fn allowed_redirect(url: &reqwest::Url, test_override: bool) -> bool {
+    if test_override && is_local_test_url(url) {
+        return true;
+    }
+    is_plain_https(url)
+        && (url.host_str().is_some_and(|h| REDIRECT_HOSTS.contains(&h))
+            || allowed_download(url.as_str(), false)
+            || (url.host_str() == Some("git.cafe") && url.path() == "/api/repos/squidllee/ferro/releases"))
+}
+
+/// The HTTP client for update checks and downloads: no redirect may leave HTTPS or the release hosts.
+pub fn update_client(test_override: bool) -> Result<reqwest::Client> {
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            attempt.error("too many redirects")
+        } else if allowed_redirect(attempt.url(), test_override) {
+            attempt.follow()
+        } else {
+            let url = attempt.url().to_string();
+            attempt.error(format!("refusing a redirect to {url}"))
+        }
+    });
+    reqwest::Client::builder()
+        .user_agent(concat!("ferro/", env!("CARGO_PKG_VERSION"), " (in-app update)"))
+        .redirect(policy)
+        .connect_timeout(Duration::from_secs(20))
+        .build()
+        .context("creating the update HTTP client")
+}
+
+/// Checks `SHA256SUMS.sig` (a hex ed25519 signature over the exact `SHA256SUMS` bytes) against `keys` (hex public
+/// keys). Fails closed: no keys, a malformed signature or a mismatch are all errors.
+pub fn verify_signature(sums: &[u8], sig_hex: &str, keys: &[String]) -> Result<()> {
+    if keys.is_empty() {
+        bail!("this build has no release signing key, so it can't verify updates");
+    }
+    let sig: [u8; 64] = hex::decode(sig_hex.trim()).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| anyhow!("SHA256SUMS.sig isn't a valid signature; the update was refused"))?;
+    let sig = ed25519_dalek::Signature::from_bytes(&sig);
+    for key in keys {
+        let Some(bytes) = hex::decode(key).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) else { continue };
+        if let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+            && key.verify_strict(sums, &sig).is_ok()
+        {
+            return Ok(());
+        }
+    }
+    bail!("SHA256SUMS isn't signed by a trusted ferro release key; the update was refused")
 }
 
 pub async fn fetch_releases(http: &reqwest::Client, url: &str) -> Result<Vec<Release>> {
@@ -391,10 +493,14 @@ impl Install {
     }
 }
 
-/// Where the running binaries live, if that folder may update itself. A build inside a Cargo workspace (anything
-/// run from `target/`) never may, and neither may a folder that isn't a ferro install.
+/// Where the running binaries live, if that folder may update itself. Only release builds (compiled by
+/// `scripts/release.ps1` with `FERRO_RELEASE_BUILD`) may, and only from a folder that is a ferro install.
 pub fn detect_install(exe_dir: &Path) -> std::result::Result<Install, String> {
-    if exe_dir.ancestors().any(|dir| dir.join("Cargo.toml").is_file()) {
+    detect_install_as(exe_dir, RELEASE_BUILD)
+}
+
+fn detect_install_as(exe_dir: &Path, release_build: bool) -> std::result::Result<Install, String> {
+    if !release_build {
         return Err("This is a development build, so it never updates itself.".into());
     }
     if let Some(missing) = REQUIRED_FILES.iter().find(|f| !exe_dir.join(f).is_file()) {
@@ -416,8 +522,32 @@ pub fn detect_install(exe_dir: &Path) -> std::result::Result<Install, String> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Staged {
     pub version: String,
+    /// From a release marked as a prerelease (Stable never installs it).
+    #[serde(default)]
+    pub prerelease: bool,
     /// Payload files relative to the staged folder, `/`-separated.
     pub files: Vec<String>,
+    /// SHA-256 of the release zip.
+    pub sha256: String,
+    /// SHA-256 of every payload file, so a later start can tell whether the new files are all in place.
+    #[serde(default)]
+    pub hashes: BTreeMap<String, String>,
+}
+
+impl Staged {
+    /// Whether `pick` could offer this version on `channel` to a launcher at `current`.
+    pub fn offered(&self, channel: Channel, current: &str) -> bool {
+        let prerelease = self.prerelease || Version::parse(&self.version).is_some_and(|v| v.is_prerelease());
+        is_newer_version(&self.version, current) && (channel == Channel::Nightly || !prerelease)
+    }
+}
+
+/// What `stage_zip` records about the release it unpacks.
+#[derive(Debug, Clone)]
+pub struct StagedRelease {
+    pub version: String,
+    pub prerelease: bool,
+    /// SHA-256 of the zip (already checked against the signed `SHA256SUMS`).
     pub sha256: String,
 }
 
@@ -489,16 +619,27 @@ pub fn safe_entry(name: &str) -> Option<String> {
         match part {
             "" | "." => continue,
             ".." => return None,
-            p if p.ends_with('.') || p.ends_with(' ') => return None,
+            p if p.ends_with('.') || p.ends_with(' ') || is_dos_device(p) => return None,
             p => parts.push(p),
         }
     }
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
+/// `CON`, `nul.txt`, `COM1`, `LPT9.log`, `COM¹` ...: names Windows maps to devices in any folder.
+fn is_dos_device(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or(part).trim_end().to_ascii_uppercase();
+    if DOS_DEVICES.contains(&stem.as_str()) {
+        return true;
+    }
+    let (prefix, digit) = (stem.get(..3), stem.get(3..));
+    matches!(prefix, Some("COM" | "LPT")) && matches!(digit, Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{b9}" | "\u{b2}" | "\u{b3}"))
+}
+
 /// Extracts a verified release zip into `.ferro-update/staging-*`, checks it, and renames it to `ready` only when
-/// complete. Installer installs also get a regenerated `.ferro-install.json` so the swap updates it with the rest.
-pub fn stage_zip(install: &Install, zip_path: &Path, version: &str, sha256: &str) -> Result<Staged> {
+/// complete. Installer installs also get a regenerated `.ferro-install.json` so the swap updates it with the rest,
+/// and `uninstaller` (the release's verified setup exe) as their new `uninstall.exe`. Call with the update lock.
+pub fn stage_zip(_lock: &UpdateLock, install: &Install, zip_path: &Path, release: &StagedRelease, uninstaller: Option<&Path>) -> Result<Staged> {
     let update = install.update_dir();
     std::fs::create_dir_all(&update)?;
     let staging = update.join(format!("staging-{}", uuid::Uuid::new_v4().simple()));
@@ -508,6 +649,8 @@ pub fn stage_zip(install: &Install, zip_path: &Path, version: &str, sha256: &str
             bail!("the update zip has {} entries; refusing it", zip.len());
         }
         let mut files = BTreeSet::new();
+        // Windows file names are case-insensitive: `ferro.exe` and `FERRO.EXE` are the same file.
+        let mut folded = BTreeSet::new();
         let mut total = 0u64;
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i)?;
@@ -519,12 +662,15 @@ pub fn stage_zip(install: &Install, zip_path: &Path, version: &str, sha256: &str
                 bail!("the update zip has a link entry ({raw}); refusing it");
             }
             let rel = safe_entry(&raw).ok_or_else(|| anyhow!("the update zip has an unsafe path: {raw}"))?;
-            if rel.eq_ignore_ascii_case(INSTALL_MANIFEST) || rel.to_ascii_lowercase().starts_with(&format!("{UPDATE_DIR}/")) || rel.contains(".old-") {
+            let lower = rel.to_lowercase();
+            if lower == INSTALL_MANIFEST || lower == "uninstall.exe" || lower.starts_with(&format!("{UPDATE_DIR}/")) || lower.contains(".old-") {
                 bail!("the update zip has a reserved path: {raw}");
             }
-            if !files.insert(rel.clone()) {
+            // A folder and a file of the same name would also collide.
+            if !folded.insert(lower.clone()) || folded.iter().any(|f: &String| f.starts_with(&format!("{lower}/")) || lower.starts_with(&format!("{f}/"))) {
                 bail!("the update zip lists {rel} twice");
             }
+            files.insert(rel.clone());
             total += entry.size();
             if total > MAX_PAYLOAD_BYTES {
                 bail!("the update zip is larger than {} MB unpacked", MAX_PAYLOAD_BYTES >> 20);
@@ -544,11 +690,20 @@ pub fn stage_zip(install: &Install, zip_path: &Path, version: &str, sha256: &str
             }
         }
         if install.kind == InstallKind::Installer || install.kind == InstallKind::Demo {
-            let manifest = installer_manifest(install, version, &files)?;
+            // setup.exe copies itself as uninstall.exe, so the release's setup is the new uninstaller.
+            if let Some(uninstaller) = uninstaller {
+                std::fs::copy(uninstaller, staging.join("uninstall.exe")).context("staging the new uninstaller")?;
+                files.insert("uninstall.exe".to_string());
+            }
+            let manifest = installer_manifest(install, &release.version, &files)?;
             std::fs::write(staging.join(INSTALL_MANIFEST), manifest)?;
             files.insert(INSTALL_MANIFEST.to_string());
         }
-        let staged = Staged { version: version.to_string(), files: files.into_iter().collect(), sha256: sha256.to_string() };
+        let mut hashes = BTreeMap::new();
+        for rel in &files {
+            hashes.insert(rel.clone(), sha256_file(&staging.join(rel_path(rel)))?);
+        }
+        let staged = Staged { version: release.version.clone(), prerelease: release.prerelease, files: files.into_iter().collect(), sha256: release.sha256.clone(), hashes };
         crate::meta::write_json(&staging.join("staged.json"), &staged)?;
         Ok(staged)
     })();
@@ -599,6 +754,57 @@ fn obsolete_files(install: &Install, new_files: &[String]) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Lock and ownership
+
+/// Exclusive, cross-process lock on an install's update folder: `.ferro-update/lock` opened without sharing.
+/// Staging, swapping, rolling back, confirming and cleaning up all hold it, so two ferro processes (a second
+/// window, the CLI) never work on the same install at once. Released when dropped or when the process dies.
+pub struct UpdateLock {
+    _file: std::fs::File,
+}
+
+/// Takes the update lock, waiting up to `wait` for another process to release it.
+pub fn lock(install: &Install, wait: Duration) -> Result<UpdateLock> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let dir = install.update_dir();
+    std::fs::create_dir_all(&dir).context("creating the update folder")?;
+    let path = dir.join("lock");
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(&path) {
+            Ok(file) => return Ok(UpdateLock { _file: file }),
+            Err(e) if matches!(e.raw_os_error(), Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)) => {
+                if std::time::Instant::now() >= deadline {
+                    bail!("another ferro window or command is working on the launcher update; try again in a moment");
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(e).context("locking the update folder"),
+        }
+    }
+}
+
+/// A process, identified by pid and creation time so a reused pid isn't mistaken for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Owner {
+    pub pid: u32,
+    pub created: u64,
+}
+
+impl Owner {
+    pub fn current() -> Self {
+        let pid = std::process::id();
+        Self { pid, created: crate::win::process_creation_time(pid).unwrap_or(0) }
+    }
+
+    pub fn alive(&self) -> bool {
+        crate::win::process_creation_time(self.pid) == Some(self.created)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Swap
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -626,11 +832,30 @@ pub struct SwapJournal {
     pub added: Vec<String>,
     /// Old files the new version doesn't ship (moved aside only).
     pub obsolete: Vec<String>,
+    /// The process that swapped. While it runs, only it (or the relaunched process holding `token`) may resolve
+    /// the journal; once it has exited, any ferro process may.
+    #[serde(default)]
+    pub owner: Option<Owner>,
+    /// Handoff token of the relaunched process, which confirms the swap while the owner waits for it.
+    #[serde(default)]
+    pub token: Option<String>,
+    /// SHA-256 of every new file, to tell after a crash whether the new version is completely in place.
+    #[serde(default)]
+    pub hashes: BTreeMap<String, String>,
 }
 
 impl SwapJournal {
     pub fn old_name(&self, rel: &str) -> String {
         format!("{rel}.old-{}", self.stamp)
+    }
+
+    fn owned_by(&self, me: &Owner) -> bool {
+        self.owner.as_ref() == Some(me)
+    }
+
+    /// Another process that swapped is still running: its update is in flight (or its old files are in use).
+    fn other_owner_alive(&self, me: &Owner) -> bool {
+        self.owner.is_some_and(|o| o != *me && o.alive())
     }
 }
 
@@ -648,8 +873,12 @@ fn rename(from: &Path, to: &Path) -> Result<()> {
 }
 
 /// Renames every current payload file aside and moves the staged files into place. Any failure rolls everything
-/// back before returning the error, so the install is never left half-updated.
-pub fn swap(install: &Install, staged: &Staged, from: &str, stamp: &str) -> Result<SwapJournal> {
+/// back before returning the error, so the install is never left half-updated. `owner` is the calling process
+/// and `token` the handoff token of the process that will confirm the swap (none for the CLI, which confirms
+/// itself).
+pub fn swap(lock: &UpdateLock, install: &Install, staged: &Staged, from: &str, stamp: &str, owner: Owner, token: Option<&str>) -> Result<SwapJournal> {
+    // An earlier swap whose process has exited is resolved first; one still in flight blocks this one.
+    cleanup_locked(lock, install, from, &owner);
     if let Some(j) = read_journal(install)
         && matches!(j.state, SwapState::Swapping | SwapState::Swapped)
     {
@@ -665,6 +894,9 @@ pub fn swap(install: &Install, staged: &Staged, from: &str, stamp: &str) -> Resu
         files: staged.files.clone(),
         added,
         obsolete: obsolete_files(install, &staged.files),
+        owner: Some(owner),
+        token: token.map(str::to_string),
+        hashes: staged.hashes.clone(),
     };
     write_journal(install, &journal)?;
     let moved = (|| -> Result<()> {
@@ -684,7 +916,7 @@ pub fn swap(install: &Install, staged: &Staged, from: &str, stamp: &str) -> Resu
         Ok(())
     })();
     if let Err(e) = moved {
-        return Err(match rollback(install, &mut journal) {
+        return Err(match rollback(lock, install, &mut journal) {
             Ok(()) => e.context("the update couldn't replace the launcher files; nothing was changed"),
             Err(r) => e.context(format!("the update failed and rolling back also failed ({r:#}); reinstall ferro if it doesn't start")),
         });
@@ -694,79 +926,139 @@ pub fn swap(install: &Install, staged: &Staged, from: &str, stamp: &str) -> Resu
     Ok(journal)
 }
 
-/// Puts the old files back. Idempotent: it works from what is on disk, so it can resume after a crash.
-pub fn rollback(install: &Install, journal: &mut SwapJournal) -> Result<()> {
+/// Puts the old files back. It works from what is on disk, so it can resume after a crash. It first checks that
+/// every old file it needs is still there and refuses (changing nothing, journal untouched) if one is gone, so a
+/// swap whose old files were already removed is never reported as rolled back.
+pub fn rollback(_lock: &UpdateLock, install: &Install, journal: &mut SwapJournal) -> Result<()> {
     let ready = install.ready_dir();
-    let mut first_error = None;
-    let mut note = |r: Result<()>| {
-        if let Err(e) = r
-            && first_error.is_none()
-        {
-            first_error = Some(e);
-        }
-    };
-    for rel in journal.files.iter().chain(&journal.obsolete).rev() {
+    let entries: Vec<&String> = journal.files.iter().chain(&journal.obsolete).rev().collect();
+    for rel in &entries {
         let target = install.dir.join(rel_path(rel));
         let old = install.dir.join(rel_path(&journal.old_name(rel)));
         let is_new = journal.files.contains(rel);
-        if old.exists() {
-            if target.exists() && is_new {
-                let back = ready.join(rel_path(rel));
-                note(back.parent().map_or(Ok(()), |p| std::fs::create_dir_all(p).map_err(Into::into)));
-                note(rename(&target, &back));
-            }
-            note(rename(&old, &target));
-        } else if is_new && journal.added.contains(rel) && target.exists() {
-            let back = ready.join(rel_path(rel));
-            note(back.parent().map_or(Ok(()), |p| std::fs::create_dir_all(p).map_err(Into::into)));
-            note(rename(&target, &back));
+        if old.exists() || (is_new && journal.added.contains(rel)) {
+            continue;
+        }
+        // Not set aside: fine only when the swap never reached this file (the old file is still in place and,
+        // for a new file, its staged copy is still in `ready/`).
+        let untouched = target.exists() && (!is_new || ready.join(rel_path(rel)).exists());
+        if !untouched {
+            bail!("can't restore {rel}: its old copy ({}) is missing", journal.old_name(rel));
         }
     }
-    if let Some(e) = first_error {
-        return Err(e);
+    for rel in entries {
+        let target = install.dir.join(rel_path(rel));
+        let old = install.dir.join(rel_path(&journal.old_name(rel)));
+        let is_new = journal.files.contains(rel);
+        let back = ready.join(rel_path(rel));
+        let stash_new = || -> Result<()> {
+            if let Some(parent) = back.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            rename(&target, &back)
+        };
+        if old.exists() {
+            if target.exists() && is_new {
+                stash_new()?;
+            }
+            rename(&old, &target)?;
+        } else if is_new && journal.added.contains(rel) && target.exists() {
+            stash_new()?;
+        }
     }
     journal.state = SwapState::RolledBack;
     write_journal(install, journal)
 }
 
-/// The running version is healthy: mark the swap confirmed so the old files can be removed.
-pub fn confirm(install: &Install, running: &str) -> Option<SwapJournal> {
+/// The relaunched process reports it is healthy: marks the swap confirmed (and sets the Windows Apps version).
+/// Only the process holding the swap's handoff `token`, the swapping process itself, or any process once the
+/// swapping one has exited may confirm. `Ok(None)` when there is nothing this process may confirm.
+pub fn confirm(install: &Install, running: &str, token: Option<&str>) -> Result<Option<SwapJournal>> {
+    let lock = lock(install, Duration::from_secs(10))?;
+    Ok(confirm_locked(&lock, install, running, token, &Owner::current()))
+}
+
+fn confirm_locked(_lock: &UpdateLock, install: &Install, running: &str, token: Option<&str>, me: &Owner) -> Option<SwapJournal> {
     let mut journal = read_journal(install)?;
-    if journal.state != SwapState::Swapped || journal.to != running {
+    if journal.to != running {
         return None;
     }
-    journal.state = SwapState::Confirmed;
-    write_journal(install, &journal).ok()?;
-    discard_staged(install);
+    match journal.state {
+        SwapState::Confirmed => return Some(journal),
+        SwapState::Swapped => {}
+        SwapState::Swapping | SwapState::RolledBack => return None,
+    }
+    let designated = token.is_some() && journal.token.as_deref() == token;
+    if !designated && journal.other_owner_alive(me) {
+        return None;
+    }
+    if !designated && !journal.owned_by(me) && !new_files_in_place(install, &journal) {
+        return None;
+    }
+    mark_confirmed(install, &mut journal).ok()?;
     Some(journal)
 }
 
-/// Startup tidy-up: finish or undo an interrupted swap, delete `.old-*` files of a confirmed one (files still
-/// locked by an exiting process stay for next time), and remove abandoned staging folders and downloads.
+fn mark_confirmed(install: &Install, journal: &mut SwapJournal) -> Result<()> {
+    journal.state = SwapState::Confirmed;
+    write_journal(install, journal)?;
+    discard_staged(install);
+    // The Windows Apps entry follows the version that is actually installed, so it changes only here.
+    let _ = set_display_version(install, &journal.to);
+    Ok(())
+}
+
+/// Every new file is on disk with the content the journal recorded.
+fn new_files_in_place(install: &Install, journal: &SwapJournal) -> bool {
+    !journal.hashes.is_empty()
+        && journal.files.iter().all(|rel| {
+            journal.hashes.get(rel).is_some_and(|want| sha256_file(&install.dir.join(rel_path(rel))).is_ok_and(|got| &got == want))
+        })
+}
+
+/// Startup tidy-up. Leaves everything alone while another process's swap is in flight. Otherwise it undoes an
+/// interrupted swap, resolves one whose process exited before confirming (confirm if every new file is in place,
+/// else roll back), deletes `.old-*` files of a finished one (files still locked by an exiting process stay for
+/// next time), and removes abandoned staging folders and a staged version that is no longer newer. Does nothing
+/// if another process holds the update lock.
 pub fn cleanup(install: &Install, running: &str) {
-    let mut keep_old = false;
-    if let Some(mut journal) = read_journal(install) {
+    cleanup_as(install, running, &Owner::current());
+}
+
+fn cleanup_as(install: &Install, running: &str, me: &Owner) {
+    if let Ok(lock) = lock(install, Duration::ZERO) {
+        cleanup_locked(&lock, install, running, me);
+    }
+}
+
+fn cleanup_locked(lock: &UpdateLock, install: &Install, running: &str, me: &Owner) {
+    if let Some(mut journal) = read_journal(install)
+        && !journal.other_owner_alive(me)
+    {
+        let mine = journal.owned_by(me);
         match journal.state {
+            // Our own swap is still being worked on by this process.
+            SwapState::Swapping | SwapState::Swapped if mine => {}
             SwapState::Swapping => {
-                let _ = rollback(install, &mut journal);
+                let _ = rollback(lock, install, &mut journal);
             }
-            // We are the new version but never confirmed (the old process vanished while waiting): we started,
-            // which is what the check was for.
-            SwapState::Swapped if journal.to == running => {
-                journal.state = SwapState::Confirmed;
-                let _ = write_journal(install, &journal);
+            SwapState::Swapped => {
+                if new_files_in_place(install, &journal) {
+                    let _ = mark_confirmed(install, &mut journal);
+                } else {
+                    let _ = rollback(lock, install, &mut journal);
+                }
             }
-            SwapState::Swapped => keep_old = true,
             SwapState::Confirmed | SwapState::RolledBack => {}
         }
-    }
-    if !keep_old {
-        remove_old_files(&install.dir);
-        if let Some(journal) = read_journal(install)
-            && matches!(journal.state, SwapState::Confirmed | SwapState::RolledBack)
-            && !old_files_remain(&install.dir)
-        {
-            let _ = std::fs::remove_file(install.journal_path());
+        if matches!(journal.state, SwapState::Confirmed | SwapState::RolledBack) {
+            let old = old_files(install, &journal);
+            for path in &old {
+                let _ = std::fs::remove_file(path);
+            }
+            if old_files(install, &journal).is_empty() {
+                let _ = std::fs::remove_file(install.journal_path());
+            }
         }
     }
     if let Ok(entries) = std::fs::read_dir(install.update_dir()) {
@@ -789,18 +1081,19 @@ fn is_old_name(name: &str) -> bool {
     name.rsplit_once(".old-").is_some_and(|(base, stamp)| !base.is_empty() && !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// `.old-*` files at the install root and in its payload sub-folders (never the data folder of a portable install).
-fn old_files(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut dirs = vec![dir.to_path_buf()];
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if entry.file_type().is_ok_and(|t| t.is_dir()) && name == "licenses" {
-                dirs.push(entry.path());
-            }
+/// `.old-*` files in the folders the journal's swap touched (never anything else, such as the data folder of a
+/// portable install).
+fn old_files(install: &Install, journal: &SwapJournal) -> Vec<PathBuf> {
+    let mut dirs = BTreeSet::new();
+    dirs.insert(install.dir.clone());
+    for rel in journal.files.iter().chain(&journal.obsolete) {
+        if let Some(rel) = safe_entry(rel)
+            && let Some(parent) = install.dir.join(rel_path(&rel)).parent()
+        {
+            dirs.insert(parent.to_path_buf());
         }
     }
+    let mut out = Vec::new();
     for d in dirs {
         for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
             if entry.file_type().is_ok_and(|t| t.is_file()) && is_old_name(&entry.file_name().to_string_lossy()) {
@@ -809,16 +1102,6 @@ fn old_files(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
-}
-
-fn old_files_remain(dir: &Path) -> bool {
-    !old_files(dir).is_empty()
-}
-
-fn remove_old_files(dir: &Path) {
-    for path in old_files(dir) {
-        let _ = std::fs::remove_file(path);
-    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -954,8 +1237,29 @@ pub fn stamp() -> String {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CheckState {
-    /// Unix seconds of the last finished release check.
+    /// Unix seconds of the last successful release check.
     pub last_check: u64,
+    /// Unix seconds of the last attempt, successful or not.
+    pub last_attempt: u64,
+    /// Failed attempts since the last success; automatic retries back off.
+    pub failures: u32,
+}
+
+impl CheckState {
+    /// Whether an automatic check is due at `now`: the channel's interval after the last success, and after a
+    /// failure 5 min, then 10, 20, ... (never longer than the interval) after the last attempt.
+    pub fn due(&self, interval: Duration, now: u64) -> bool {
+        let interval = interval.as_secs();
+        let since = |t: u64| if t > now { u64::MAX } else { now - t };
+        if since(self.last_check) < interval {
+            return false;
+        }
+        if self.failures == 0 {
+            return true;
+        }
+        let backoff = (5 * 60u64).saturating_mul(1u64 << (self.failures - 1).min(16)).min(interval);
+        since(self.last_attempt) >= backoff
+    }
 }
 
 pub fn now_unix() -> u64 {
@@ -1004,12 +1308,8 @@ mod tests {
     fn release(tag: &str, pre: bool) -> Release {
         let version = Version::parse(tag).unwrap().to_string();
         let zip = format!("ferro-{version}-windows-x64.zip");
-        Release {
-            tag: tag.into(),
-            version,
-            prerelease: pre,
-            assets: vec![Asset { name: zip, url: "https://github.com/x.zip".into(), size: None }, Asset { name: "SHA256SUMS".into(), url: "https://github.com/s".into(), size: None }],
-        }
+        let asset = |name: &str| Asset { name: name.into(), url: format!("https://github.com/Squidys-Tools/ferro/releases/download/{tag}/{name}"), size: None };
+        Release { tag: tag.into(), version: version.clone(), prerelease: pre, assets: vec![asset(&zip), asset(SUMS_NAME), asset(SIG_NAME)] }
     }
 
     #[test]
@@ -1029,24 +1329,123 @@ mod tests {
     }
 
     #[test]
+    fn staged_versions_follow_the_channel() {
+        let staged = |version: &str, prerelease| Staged { version: version.into(), prerelease, files: Vec::new(), sha256: String::new(), hashes: BTreeMap::new() };
+        let nightly = staged("0.1.1-nightly.20261208.1", true);
+        assert!(nightly.offered(Channel::Nightly, "0.1.0"));
+        assert!(!nightly.offered(Channel::Stable, "0.1.0"), "a staged nightly isn't installed after switching to Stable");
+        assert!(!staged("0.3.0-rc.1", false).offered(Channel::Stable, "0.1.0"));
+        assert!(staged("0.2.0", false).offered(Channel::Stable, "0.1.0"));
+        assert!(!staged("0.2.0", false).offered(Channel::Stable, "0.2.0"));
+    }
+
+    #[test]
     fn parses_gitcafe_release_list() {
         let json = r#"{"items":[
             {"tagName":"v0.1.1-nightly.20261208.1","draft":false,"prerelease":true,"assets":[],"githubAssets":[
                 {"name":"SHA256SUMS","downloadUrl":"https://github.com/Squidys-Tools/ferro/releases/download/v0.1.1-nightly.20261208.1/SHA256SUMS","size":220},
+                {"name":"SHA256SUMS.sig","downloadUrl":"https://github.com/Squidys-Tools/ferro/releases/download/v0.1.1-nightly.20261208.1/SHA256SUMS.sig","size":129},
+                {"name":"ferro-0.1.1-nightly.20261208.1-setup.exe","downloadUrl":"https://github.com/Squidys-Tools/ferro/releases/download/v0.1.1-nightly.20261208.1/ferro-0.1.1-nightly.20261208.1-setup.exe","size":20335104},
                 {"name":"ferro-0.1.1-nightly.20261208.1-windows-x64.zip","downloadUrl":"https://github.com/Squidys-Tools/ferro/releases/download/v0.1.1-nightly.20261208.1/ferro-0.1.1-nightly.20261208.1-windows-x64.zip","size":8061968}]},
+            {"tagName":"v0.1.0","prerelease":false,"githubAssets":[
+                {"name":"SHA256SUMS","downloadUrl":"https://github.com/Squidys-Tools/ferro/releases/download/v0.1.0/SHA256SUMS"},
+                {"name":"ferro-0.1.0-windows-x64.zip","downloadUrl":"https://github.com/Squidys-Tools/ferro/releases/download/v0.1.0/ferro-0.1.0-windows-x64.zip"}]},
             {"tagName":"v0.0.9","draft":true,"prerelease":false},
             {"tagName":"notes","prerelease":false}
         ],"next":null}"#;
         let releases = parse_releases(json).unwrap();
-        assert_eq!(releases.len(), 1);
-        let (zip, sums) = releases[0].installable().unwrap();
-        assert_eq!(zip.size, Some(8061968));
-        assert!(sums.url.ends_with("/SHA256SUMS"));
-        assert!(allowed_download(&zip.url, false));
-        assert!(!allowed_download("http://github.com/x", false));
-        assert!(!allowed_download("https://evil.example/x", false));
-        assert!(!allowed_download("http://127.0.0.1:9/x", false));
+        assert_eq!(releases.len(), 2);
+        let assets = releases[0].installable().unwrap();
+        assert_eq!(assets.zip.size, Some(8061968));
+        assert!(assets.sums.url.ends_with("/SHA256SUMS"));
+        assert!(assets.setup.is_some());
+        // Unsigned releases are only linked.
+        assert!(releases[1].installable().is_none());
+        assert!(releases[1].not_installable_reason().contains("isn't signed"));
+    }
+
+    #[test]
+    fn downloads_and_redirects_stay_on_release_paths() {
+        let url = |s: &str| reqwest::Url::parse(s).unwrap();
+        assert!(allowed_download("https://github.com/Squidys-Tools/ferro/releases/download/v1/ferro.zip", false));
+        assert!(allowed_download("https://git.cafe/squidllee/ferro/releases/download/v1/ferro.zip", false));
+        for bad in [
+            "http://github.com/Squidys-Tools/ferro/releases/download/v1/x",
+            "https://github.com/someone-else/ferro/releases/download/v1/x",
+            "https://github.com/Squidys-Tools/ferro/archive/x.zip",
+            "https://user@github.com/Squidys-Tools/ferro/releases/download/v1/x",
+            "https://github.com:8443/Squidys-Tools/ferro/releases/download/v1/x",
+            "https://github.com.evil.example/Squidys-Tools/ferro/releases/download/v1/x",
+            "https://objects.githubusercontent.com/x",
+            "https://evil.example/x",
+            "http://127.0.0.1:9/x",
+        ] {
+            assert!(!allowed_download(bad, false), "{bad}");
+        }
         assert!(allowed_download("http://127.0.0.1:9/x", true));
+        // Redirect hops: GitHub's release storage over HTTPS only.
+        assert!(allowed_redirect(&url("https://release-assets.githubusercontent.com/github-production-release-asset/1?sig=x"), false));
+        assert!(allowed_redirect(&url("https://git.cafe/api/repos/squidllee/ferro/releases?limit=50"), false));
+        assert!(!allowed_redirect(&url("http://release-assets.githubusercontent.com/x"), false));
+        assert!(!allowed_redirect(&url("https://evil.example/x"), false));
+        assert!(!allowed_redirect(&url("http://127.0.0.1:9/x"), false));
+        // The endpoint override is ignored unless the build allows it.
+        assert_eq!(releases_url_from(Some("http://127.0.0.1:9/r".into()), false), (RELEASES_URL.to_string(), false));
+        assert_eq!(releases_url_from(Some("http://127.0.0.1:9/r".into()), true), ("http://127.0.0.1:9/r".to_string(), true));
+    }
+
+    #[test]
+    fn redirect_policy_refuses_hops_off_the_allowlist() {
+        // A local server that redirects to an address outside the allowlist: the client must refuse to follow it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2).flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 1024];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                let _ = std::io::Write::write_all(&mut stream, b"HTTP/1.1 302 Found\r\nLocation: http://example.com/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let client = update_client(true).unwrap();
+        let err = rt.block_on(client.get(format!("http://127.0.0.1:{port}/x")).send()).unwrap_err();
+        assert!(err.is_redirect() || format!("{err:#}").contains("refusing a redirect"), "{err:#}");
+    }
+
+    #[test]
+    fn signatures_fail_closed() {
+        let sums = b"0000000000000000000000000000000000000000000000000000000000000000  ferro-0.2.0-windows-x64.zip\n";
+        let keys = vec![crate::update_key::test_public_key()];
+        let sig = crate::update_key::test_sign(sums);
+        verify_signature(sums, &sig, &keys).unwrap();
+        verify_signature(sums, &format!("{sig}\n"), &keys).unwrap();
+        // Tampered list, wrong key, garbage, no keys.
+        let mut tampered = sums.to_vec();
+        tampered[0] = b'1';
+        assert!(verify_signature(&tampered, &sig, &keys).is_err());
+        assert!(verify_signature(sums, &sig, &["11".repeat(32)]).is_err());
+        assert!(verify_signature(sums, "not hex", &keys).is_err());
+        assert!(verify_signature(sums, &sig, &[]).unwrap_err().to_string().contains("no release signing key"));
+        // Release builds never trust the test key.
+        assert!(!crate::update_key::RELEASE_KEYS.contains(&crate::update_key::test_public_key().as_str()));
+    }
+
+    #[test]
+    fn check_backoff() {
+        let day = Duration::from_secs(24 * 60 * 60);
+        let now = 1_000_000;
+        assert!(CheckState::default().due(day, now));
+        let ok = CheckState { last_check: now - 60, last_attempt: now - 60, failures: 0 };
+        assert!(!ok.due(day, now));
+        // Offline: retries after 5 min, then 10, 20, ... instead of on every 5-minute tick.
+        let failed = |failures, ago| CheckState { last_check: 0, last_attempt: now - ago, failures };
+        assert!(!failed(1, 4 * 60).due(day, now));
+        assert!(failed(1, 5 * 60).due(day, now));
+        assert!(!failed(2, 9 * 60).due(day, now));
+        assert!(failed(2, 10 * 60).due(day, now));
+        assert!(!failed(30, 23 * 60 * 60).due(day, now));
+        assert!(failed(30, 24 * 60 * 60).due(day, now), "never longer than the interval");
     }
 
     #[test]
@@ -1056,7 +1455,9 @@ mod tests {
         assert!(sums.contains_key("other.exe"));
         assert_eq!(safe_entry("licenses\\a.txt").as_deref(), Some("licenses/a.txt"));
         assert_eq!(safe_entry("./ferro.exe").as_deref(), Some("ferro.exe"));
-        for bad in ["../x", "/abs", "C:/x", "a/../../b", "x/..", "dir/name. ", "name."] {
+        assert_eq!(safe_entry("licenses/console.txt").as_deref(), Some("licenses/console.txt"));
+        assert_eq!(safe_entry("COM10").as_deref(), Some("COM10"));
+        for bad in ["../x", "/abs", "C:/x", "a/../../b", "x/..", "dir/name. ", "name.", "CON", "nul.txt", "licenses/aux", "Com1.dll", "lpt9", "com\u{b9}", "CONIN$"] {
             assert!(safe_entry(bad).is_none(), "{bad}");
         }
         assert!(is_old_name("ferro-ui.exe.old-1733670000123"));
@@ -1100,98 +1501,235 @@ mod tests {
         zip
     }
 
+    fn rel020() -> StagedRelease {
+        StagedRelease { version: "0.2.0".into(), prerelease: false, sha256: "hash".into() }
+    }
+
+    fn stage(install: &Install, zip: &Path, uninstaller: Option<&Path>) -> Result<Staged> {
+        let lock = lock(install, Duration::from_secs(5)).unwrap();
+        stage_zip(&lock, install, zip, &rel020(), uninstaller)
+    }
+
+    fn do_swap(install: &Install, staged: &Staged, stamp: &str, owner: Owner, token: Option<&str>) -> Result<SwapJournal> {
+        let lock = lock(install, Duration::from_secs(5)).unwrap();
+        swap(&lock, install, staged, "0.1.0", stamp, owner, token)
+    }
+
+    fn do_rollback(install: &Install, journal: &mut SwapJournal) -> Result<()> {
+        let lock = lock(install, Duration::from_secs(5)).unwrap();
+        rollback(&lock, install, journal)
+    }
+
+    /// Another process that is still running (this test process, under a different identity than `stranger`).
+    fn me() -> Owner {
+        Owner::current()
+    }
+
+    /// A ferro process other than the swapping one.
+    fn stranger() -> Owner {
+        Owner { pid: u32::MAX - 1, created: 1 }
+    }
+
+    /// A swapping process that has exited.
+    fn dead() -> Owner {
+        Owner { pid: std::process::id(), created: 1 }
+    }
+
+    fn assert_old(dir: &Path) {
+        for f in REQUIRED_FILES {
+            assert_eq!(std::fs::read_to_string(dir.join(f)).unwrap(), format!("{f} 0.1.0"), "{f}");
+        }
+    }
+
+    fn assert_new(dir: &Path) {
+        assert_eq!(std::fs::read_to_string(dir.join("ferro-ui.exe")).unwrap(), "ui 0.2.0");
+        assert_eq!(std::fs::read_to_string(dir.join("ferro.dll")).unwrap(), "dll 0.2.0");
+        assert_eq!(std::fs::read_to_string(dir.join("ferro.exe")).unwrap(), "cli 0.2.0");
+    }
+
+    fn setup(name: &str, kind: InstallKind) -> (PathBuf, PathBuf, Install, Staged) {
+        let root = temp(name);
+        let dir = root.join("Ferro");
+        std::fs::create_dir_all(&dir).unwrap();
+        let install = fake_install(&dir, "0.1.0", kind);
+        let staged = stage(&install, &new_zip(&root), None).unwrap();
+        (root, dir, install, staged)
+    }
+
     #[test]
     fn stage_swap_confirm_and_cleanup() {
         let root = temp("swap");
         let dir = root.join("Ferro");
         std::fs::create_dir_all(&dir).unwrap();
         let install = fake_install(&dir, "0.1.0", InstallKind::Installer);
-        let zip = new_zip(&root);
-        let staged = stage_zip(&install, &zip, "0.2.0", "hash").unwrap();
+        let setup_exe = root.join("ferro-0.2.0-setup.exe");
+        std::fs::write(&setup_exe, "setup 0.2.0").unwrap();
+        let staged = stage(&install, &new_zip(&root), Some(&setup_exe)).unwrap();
         assert!(staged.files.contains(&".ferro-install.json".to_string()));
+        assert!(staged.files.contains(&"uninstall.exe".to_string()));
+        assert_eq!(staged.hashes.len(), staged.files.len());
         assert_eq!(super::staged(&install).unwrap(), staged);
 
-        let journal = swap(&install, &staged, "0.1.0", "100").unwrap();
+        let journal = do_swap(&install, &staged, "100", me(), Some("token")).unwrap();
         assert_eq!(journal.state, SwapState::Swapped);
-        assert_eq!(std::fs::read_to_string(dir.join("ferro-ui.exe")).unwrap(), "ui 0.2.0");
+        assert_eq!(journal.owner, Some(me()));
+        assert_new(&dir);
         assert_eq!(std::fs::read_to_string(dir.join("ferro-ui.exe.old-100")).unwrap(), "ferro-ui.exe 0.1.0");
         assert!(!dir.join("licenses/old-only.txt").exists());
         assert!(dir.join("licenses/old-only.txt.old-100").exists());
         assert!(dir.join("licenses/new.txt").exists());
         assert_eq!(install.recorded_version().as_deref(), Some("0.2.0"));
+        // The uninstaller is updated with the rest (setup.exe doubles as uninstall.exe).
+        assert_eq!(std::fs::read_to_string(dir.join("uninstall.exe")).unwrap(), "setup 0.2.0");
         let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join(INSTALL_MANIFEST)).unwrap()).unwrap();
         assert!(manifest["files"].as_array().unwrap().iter().any(|f| f == "uninstall.exe"));
         // A second swap is refused while the first one waits for confirmation.
-        assert!(swap(&install, &staged, "0.1.0", "101").is_err());
-        // Unconfirmed: cleanup from the old version keeps the old files.
-        cleanup(&install, "0.1.0");
+        assert!(do_swap(&install, &staged, "101", me(), None).is_err());
+        // Unconfirmed: cleanup by the swapping process itself keeps everything.
+        cleanup_as(&install, "0.1.0", &me());
         assert!(dir.join("ferro-ui.exe.old-100").exists());
 
-        assert!(confirm(&install, "0.2.0").is_some());
-        cleanup(&install, "0.2.0");
-        assert!(old_files(&dir).is_empty());
+        // Only the relaunched process holding the token may confirm while the owner runs.
+        {
+            let lock = lock(&install, Duration::from_secs(5)).unwrap();
+            assert!(confirm_locked(&lock, &install, "0.2.0", Some("wrong"), &stranger()).is_none());
+            assert!(confirm_locked(&lock, &install, "0.1.0", Some("token"), &stranger()).is_none(), "only the new version confirms");
+            assert!(confirm_locked(&lock, &install, "0.2.0", Some("token"), &stranger()).is_some());
+        }
+        assert_eq!(read_journal(&install).unwrap().state, SwapState::Confirmed);
+        // The owner is still alive: its old files stay until it has exited.
+        cleanup_as(&install, "0.2.0", &stranger());
+        assert!(dir.join("ferro-ui.exe.old-100").exists());
+        let mut j = read_journal(&install).unwrap();
+        j.owner = Some(dead());
+        write_journal(&install, &j).unwrap();
+        cleanup_as(&install, "0.2.0", &stranger());
+        assert!(old_files(&install, &j).is_empty());
         assert!(!install.journal_path().exists());
-        assert!(dir.join("uninstall.exe").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Review finding 1: another ferro process started during the restart wait used to confirm the swap and delete
+    /// the `.old-*` files, after which rollback restored nothing but still reported success.
+    #[test]
+    fn other_process_cannot_resolve_a_swap_in_flight() {
+        let (root, dir, install, staged) = setup("inflight", InstallKind::Portable);
+        let mut journal = do_swap(&install, &staged, "150", me(), Some("token")).unwrap();
+        // A second window (new version, no token) starts, cleans up and confirms its first frame.
+        cleanup_as(&install, "0.2.0", &stranger());
+        {
+            let lock = lock(&install, Duration::from_secs(5)).unwrap();
+            assert!(confirm_locked(&lock, &install, "0.2.0", None, &stranger()).is_none());
+        }
+        assert_eq!(read_journal(&install).unwrap().state, SwapState::Swapped);
+        assert!(dir.join("ferro-ui.exe.old-150").exists());
+        // The new version then fails to start: the owner's rollback restores the old files.
+        do_rollback(&install, &mut journal).unwrap();
+        assert_old(&dir);
+        assert_eq!(read_journal(&install).unwrap().state, SwapState::RolledBack);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rollback_refuses_when_an_old_file_is_missing() {
+        let (root, dir, install, staged) = setup("missing-old", InstallKind::Portable);
+        let mut journal = do_swap(&install, &staged, "160", me(), None).unwrap();
+        std::fs::remove_file(dir.join("ferro.dll.old-160")).unwrap();
+        let err = do_rollback(&install, &mut journal).unwrap_err();
+        assert!(err.to_string().contains("ferro.dll"), "{err:#}");
+        // Nothing moved and the journal still says Swapped.
+        assert_new(&dir);
+        assert!(dir.join("ferro-ui.exe.old-160").exists());
+        assert_eq!(read_journal(&install).unwrap().state, SwapState::Swapped);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn update_lock_is_exclusive_across_handles() {
+        let (root, dir, install, _staged) = setup("lock", InstallKind::Portable);
+        let held = lock(&install, Duration::ZERO).unwrap();
+        assert!(lock(&install, Duration::from_millis(100)).is_err());
+        // Cleanup does nothing while someone else holds the lock.
+        std::fs::create_dir_all(install.update_dir().join("staging-x")).unwrap();
+        cleanup_as(&install, "0.1.0", &stranger());
+        assert!(install.update_dir().join("staging-x").exists());
+        drop(held);
+        cleanup_as(&install, "0.1.0", &stranger());
+        assert!(!install.update_dir().join("staging-x").exists());
+        assert!(dir.join("ferro.exe").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Review finding 3: a `Swapped` journal whose process died is resolved from what is on disk.
+    #[test]
+    fn dead_owner_swaps_are_resolved_from_disk() {
+        // Every new file in place: confirmed, even by the old version still running elsewhere.
+        let (root, dir, install, staged) = setup("dead-complete", InstallKind::Portable);
+        let mut journal = do_swap(&install, &staged, "170", me(), Some("t")).unwrap();
+        journal.owner = Some(dead());
+        write_journal(&install, &journal).unwrap();
+        cleanup_as(&install, "0.1.0", &stranger());
+        assert_new(&dir);
+        assert!(!install.journal_path().exists(), "confirmed and tidied");
+        assert!(old_files(&install, &journal).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+
+        // A new file was changed afterwards (mixed old/new): rolled back instead of confirmed.
+        let (root, dir, install, staged) = setup("dead-mixed", InstallKind::Portable);
+        let mut journal = do_swap(&install, &staged, "171", me(), Some("t")).unwrap();
+        journal.owner = Some(dead());
+        write_journal(&install, &journal).unwrap();
+        std::fs::write(dir.join("ferro.dll"), "something else").unwrap();
+        cleanup_as(&install, "0.1.0", &stranger());
+        assert_old(&dir);
+        assert!(!install.journal_path().exists());
+        // And a swap blocked by it can now run.
+        let staged = super::staged(&install).unwrap();
+        assert_eq!(do_swap(&install, &staged, "172", me(), None).unwrap().state, SwapState::Swapped);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn rollback_restores_old_files() {
-        let root = temp("rollback");
-        let dir = root.join("Ferro");
-        std::fs::create_dir_all(&dir).unwrap();
-        let install = fake_install(&dir, "0.1.0", InstallKind::Portable);
-        let staged = stage_zip(&install, &new_zip(&root), "0.2.0", "hash").unwrap();
-        let mut journal = swap(&install, &staged, "0.1.0", "200").unwrap();
-        rollback(&install, &mut journal).unwrap();
-        for f in REQUIRED_FILES {
-            assert_eq!(std::fs::read_to_string(dir.join(f)).unwrap(), format!("{f} 0.1.0"));
-        }
+        let (root, dir, install, staged) = setup("rollback", InstallKind::Portable);
+        let mut journal = do_swap(&install, &staged, "200", me(), None).unwrap();
+        do_rollback(&install, &mut journal).unwrap();
+        assert_old(&dir);
         assert!(!dir.join("licenses/new.txt").exists(), "a file only the new version had is removed again");
-        assert!(old_files(&dir).is_empty());
+        assert!(old_files(&install, &journal).is_empty());
         // The staged payload is back, so the update can be retried.
         assert!(super::staged(&install).is_some());
-        let journal = swap(&install, &staged, "0.1.0", "201").unwrap();
+        let journal = do_swap(&install, &staged, "201", me(), None).unwrap();
         assert_eq!(journal.state, SwapState::Swapped);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn failed_rename_rolls_back_everything() {
-        let root = temp("locked");
-        let dir = root.join("Ferro");
-        std::fs::create_dir_all(&dir).unwrap();
-        let install = fake_install(&dir, "0.1.0", InstallKind::Portable);
-        let staged = stage_zip(&install, &new_zip(&root), "0.2.0", "hash").unwrap();
+        let (root, dir, install, staged) = setup("locked", InstallKind::Portable);
         // ferro.exe sorts after ferro.dll and ferro-ui.exe; holding it open without delete sharing blocks its rename.
         let locked = {
             use std::os::windows::fs::OpenOptionsExt;
             std::fs::OpenOptions::new().read(true).share_mode(1).open(dir.join("ferro.exe")).unwrap()
         };
-        let err = swap(&install, &staged, "0.1.0", "300").unwrap_err();
+        let err = do_swap(&install, &staged, "300", me(), None).unwrap_err();
         assert!(format!("{err:#}").contains("nothing was changed"), "{err:#}");
         drop(locked);
-        for f in REQUIRED_FILES {
-            assert_eq!(std::fs::read_to_string(dir.join(f)).unwrap(), format!("{f} 0.1.0"));
-        }
-        assert!(old_files(&dir).is_empty());
+        assert_old(&dir);
         assert_eq!(read_journal(&install).unwrap().state, SwapState::RolledBack);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn interrupted_swap_is_rolled_back_on_start() {
-        let root = temp("crash");
-        let dir = root.join("Ferro");
-        std::fs::create_dir_all(&dir).unwrap();
-        let install = fake_install(&dir, "0.1.0", InstallKind::Portable);
-        let staged = stage_zip(&install, &new_zip(&root), "0.2.0", "hash").unwrap();
-        let mut journal = swap(&install, &staged, "0.1.0", "400").unwrap();
+        let (root, dir, install, staged) = setup("crash", InstallKind::Portable);
+        let mut journal = do_swap(&install, &staged, "400", me(), None).unwrap();
         journal.state = SwapState::Swapping; // as if the process died mid-swap
+        journal.owner = Some(dead());
         write_journal(&install, &journal).unwrap();
         cleanup(&install, "0.1.0");
-        assert_eq!(std::fs::read_to_string(dir.join("ferro-ui.exe")).unwrap(), "ferro-ui.exe 0.1.0");
-        assert!(old_files(&dir).is_empty());
+        assert_old(&dir);
+        assert!(old_files(&install, &journal).is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1201,19 +1739,26 @@ mod tests {
         let dir = root.join("Ferro");
         std::fs::create_dir_all(&dir).unwrap();
         let install = fake_install(&dir, "0.1.0", InstallKind::Portable);
-        for (name, files) in [
-            ("escape.zip", vec![("ferro-ui.exe", &b"x"[..]), ("ferro.dll", b"x"), ("ferro.exe", b"x"), ("../evil.txt", b"x")]),
-            ("missing.zip", vec![("ferro-ui.exe", &b"x"[..]), ("ferro.exe", b"x")]),
-            ("reserved.zip", vec![("ferro-ui.exe", &b"x"[..]), ("ferro.dll", b"x"), ("ferro.exe", b"x"), (".ferro-update/swap.json", b"x")]),
+        let base = [("ferro-ui.exe", &b"x"[..]), ("ferro.dll", b"x"), ("ferro.exe", b"x")];
+        for (name, extra) in [
+            ("escape.zip", vec![("../evil.txt", &b"x"[..])]),
+            ("missing.zip", vec![]),
+            ("reserved.zip", vec![(".ferro-update/swap.json", &b"x"[..])]),
+            ("uninstaller.zip", vec![("Uninstall.exe", &b"x"[..])]),
+            ("case-duplicate.zip", vec![("FERRO.EXE", &b"evil"[..])]),
+            ("dir-collision.zip", vec![("licenses", &b"x"[..]), ("LICENSES/a.txt", b"x")]),
+            ("device.zip", vec![("licenses/CON.txt", &b"x"[..])]),
         ] {
+            let mut files: Vec<(&str, &[u8])> = if name == "missing.zip" { vec![base[0], base[2]] } else { base.to_vec() };
+            files.extend(extra);
             let zip = root.join(name);
             write_zip(&zip, &files);
-            assert!(stage_zip(&install, &zip, "0.2.0", "h").is_err(), "{name}");
+            assert!(stage(&install, &zip, None).is_err(), "{name}");
         }
         assert!(!root.join("evil.txt").exists());
         assert!(staged(&install).is_none());
-        let leftovers: Vec<_> = std::fs::read_dir(install.update_dir()).unwrap().flatten().collect();
-        assert!(leftovers.is_empty(), "staging folders are removed on failure");
+        let leftovers: Vec<_> = std::fs::read_dir(install.update_dir()).unwrap().flatten().filter(|e| e.file_name() != "lock").collect();
+        assert!(leftovers.is_empty(), "staging folders are removed on failure: {leftovers:?}");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1234,12 +1779,15 @@ mod tests {
 
     #[test]
     fn dev_builds_and_strangers_never_update() {
-        let here = std::env::current_exe().unwrap();
-        assert!(detect_install(here.parent().unwrap()).unwrap_err().contains("development build"));
         let root = temp("detect");
-        assert!(detect_install(&root).is_err());
+        assert!(detect_install_as(&root, true).is_err(), "not an install");
         let install = fake_install(&root, "0.1.0", InstallKind::Portable);
-        assert_eq!(detect_install(&root).unwrap(), install);
+        assert_eq!(detect_install_as(&root, true).unwrap(), install);
+        // Without the compile-time release marker nothing updates, wherever it runs from.
+        assert!(detect_install_as(&root, false).unwrap_err().contains("development build"));
+        if !RELEASE_BUILD {
+            assert!(detect_install(&root).is_err());
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -59,6 +59,7 @@ take_activation :: proc() -> bool {
 }
 
 focus_layer :: proc() -> int {
+	if update_restarting() {return 3} // the restart overlay has no controls: keys reach nothing underneath
 	if app.dialog.kind != .None {return 2}
 	if app.menu != .None {return 1}
 	return 0

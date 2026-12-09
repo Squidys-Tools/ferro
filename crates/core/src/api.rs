@@ -559,6 +559,38 @@ pub enum Event {
     Error { request: u64, message: String },
 }
 
+impl Command {
+    /// Long or file-changing work that restarting into a launcher update must not cut short.
+    fn blocks_update_restart(&self) -> bool {
+        matches!(
+            self,
+            Command::CreateInstance { .. }
+                | Command::Launch { .. }
+                | Command::InstallContent { .. }
+                | Command::RemoveContent { .. }
+                | Command::SetContentEnabled { .. }
+                | Command::ApplyUpdates { .. }
+                | Command::ApplyUpdate { .. }
+                | Command::ApplyModpackUpdate { .. }
+                | Command::ImportInstances { .. }
+                | Command::ImportModpack { .. }
+                | Command::InstallModpack { .. }
+                | Command::ExportModpack { .. }
+                | Command::DeleteInstance { .. }
+                | Command::DuplicateInstance { .. }
+                | Command::InstallLocalContent { .. }
+                | Command::CleanStorage
+                | Command::BackupWorld { .. }
+                | Command::RestoreBackup { .. }
+                | Command::UpdateInstance { .. }
+                | Command::RepairJavaRuntime { .. }
+                | Command::RemoveJavaRuntime { .. }
+                | Command::ImportSkin { .. }
+                | Command::SaveDiagnosticsBundle { .. }
+        )
+    }
+}
+
 pub type Notify = Box<dyn Fn() + Send + Sync>;
 
 #[derive(Clone)]
@@ -609,7 +641,10 @@ impl Host {
             }
         };
         let core = self.core.clone();
+        // Counted from the moment it is queued, so a restart into an update can't slip in before it starts.
+        let operation = command.blocks_update_restart().then(|| core.begin_operation());
         self.rt.as_ref().expect("runtime alive").spawn(async move {
+            let _operation = operation;
             if let Err(e) = run(&core, &sink, request, command).await {
                 let message = format!("{e:#}");
                 core.record_error("command", &message);
@@ -728,6 +763,7 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
             sink.emit(Event::LaunchCheck { request, instance, problems: check.problems });
         }
         Command::Launch { instance, account, server, verify, ignore_checks } => {
+            core.refuse_while_restarting()?;
             let progress = throttled_progress(sink.clone(), request);
             let verify = if verify { Verify::Strict } else { Verify::Size };
             let launched = match core.launch(&instance, account.as_deref(), server.as_deref(), verify, ignore_checks, &progress).await {

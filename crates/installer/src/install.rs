@@ -1389,25 +1389,6 @@ fn uninstall_file_candidates(secure: &SecureDir, target: &Path) -> BTreeSet<Stri
     candidates
 }
 
-/// The launcher's in-app updater keeps downloads and the staged payload in `.ferro-update` and leaves
-/// `<file>.old-<stamp>` copies until the new version has started. Neither is in the manifest, so remove them here
-/// or the install folder would never become empty.
-fn remove_in_app_update_leftovers(target: &Path) {
-    let _ = std::fs::remove_dir_all(target.join(".ferro-update"));
-    for dir in [target.to_path_buf(), target.join("licenses")] {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let old = name.rsplit_once(".old-").is_some_and(|(base, stamp)| {
-                !base.is_empty() && !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit())
-            });
-            if old && entry.file_type().is_ok_and(|t| t.is_file()) {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
-}
-
 pub fn uninstall_now(target: &Path, delete_data: bool, progress: &mut Progress<'_>) -> Result<()> {
     uninstall_now_impl(
         target,
@@ -1473,7 +1454,10 @@ fn uninstall_now_impl(
         None => files_for_uninstall(&secure, &target)?,
     };
 
-    remove_in_app_update_leftovers(&target);
+    // The launcher's in-app updater keeps downloads, the staged payload and its journal in `.ferro-update` and
+    // leaves `<file>.old-<stamp>` copies until a new version has started. Neither is in the manifest, so remove
+    // them too or the folder never becomes empty. A copy still locked by an exiting process only stays behind.
+    let _ = secure.remove_in_app_update_leftovers();
     remove_installed_files_secure(secure, &files, progress)?;
 
     let mut errors = Vec::new();
@@ -1522,6 +1506,41 @@ mod tests {
             path: path.to_string(),
             data: data.as_bytes().to_vec(),
         }
+    }
+
+    #[test]
+    fn in_app_update_leftovers_are_removed_without_following_links() {
+        let root = temp_test_dir("in-app-leftovers");
+        let target = root.join("Ferro");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(target.join(".ferro-update").join("ready").join("licenses")).unwrap();
+        std::fs::create_dir_all(target.join("licenses")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), "not ferro's").unwrap();
+        std::fs::write(outside.join("keep.exe.old-1"), "not ferro's either").unwrap();
+        std::fs::write(target.join(".ferro-update").join("swap.json"), "{}").unwrap();
+        std::fs::write(target.join(".ferro-update").join("ready").join("licenses").join("a.txt"), "x").unwrap();
+        create_junction(&target.join(".ferro-update").join("escape"), &outside);
+        create_junction(&target.join("linked"), &outside);
+        std::fs::write(target.join("ferro.exe"), "new").unwrap();
+        std::fs::write(target.join("ferro.exe.old-1733670000123"), "old").unwrap();
+        std::fs::write(target.join("licenses").join("a.txt.old-5"), "old").unwrap();
+        std::fs::write(target.join("notes.old-draft"), "not an update leftover").unwrap();
+
+        let secure = SecureDir::open_for_removal(&target).unwrap();
+        let warnings = secure.remove_in_app_update_leftovers();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!target.join(".ferro-update").exists());
+        assert!(!target.join("ferro.exe.old-1733670000123").exists());
+        assert!(!target.join("licenses").join("a.txt.old-5").exists());
+        assert!(target.join("ferro.exe").exists());
+        assert!(target.join("notes.old-draft").exists());
+        // Nothing behind a junction is touched.
+        assert!(outside.join("keep.txt").exists());
+        assert!(outside.join("keep.exe.old-1").exists());
+        drop(secure);
+        let _ = std::fs::remove_dir(target.join("linked"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     fn test_uninstaller() -> PathBuf {

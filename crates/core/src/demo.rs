@@ -2004,6 +2004,8 @@ fn generate_themes(paths: &Paths) -> Result<()> {
 /// Version the demo's fake install starts at, and the fake newer release it is offered.
 pub const DEMO_INSTALLED_VERSION: &str = "0.1.0";
 pub const DEMO_RELEASE_VERSION: &str = "0.2.0";
+/// A newer nightly in the demo release list that has no signature, so it is only ever linked.
+pub const DEMO_UNSIGNED_NIGHTLY: &str = "0.2.1-nightly.20261209.1";
 
 /// Launcher self-update without a real install or the network: `demo/fake-install` plays the installed launcher
 /// (stub payload files plus a setup manifest), and `demo/releases.json` lists one newer release whose zip and
@@ -2041,10 +2043,24 @@ fn generate_launcher_update(paths: &Paths) -> Result<()> {
     }
     zip.finish()?;
     let hash = hex::encode(Sha256::digest(std::fs::read(assets.join(&zip_name))?));
-    std::fs::write(assets.join("SHA256SUMS"), format!("{hash}  {zip_name}\n"))?;
+    // The installer doubles as uninstall.exe, so the update replaces the fake uninstaller too.
+    let setup_name = format!("ferro-{DEMO_RELEASE_VERSION}-setup.exe");
+    std::fs::write(assets.join(&setup_name), format!("demo uninstaller {DEMO_RELEASE_VERSION}\n"))?;
+    let setup_hash = hex::encode(Sha256::digest(std::fs::read(assets.join(&setup_name))?));
+    // Signed with the published test key, which only demo installs (and test builds) trust.
+    let sums = format!("{hash}  {zip_name}\n{setup_hash}  {setup_name}\n");
+    std::fs::write(assets.join("SHA256SUMS"), &sums)?;
+    std::fs::write(assets.join("SHA256SUMS.sig"), format!("{}\n", crate::update_key::test_sign(sums.as_bytes())))?;
+    // A newer nightly without a signature: on the Nightly channel it is only linked, never installed.
+    let nightly = DEMO_UNSIGNED_NIGHTLY;
+    let nightly_zip = format!("ferro-{nightly}-windows-x64.zip");
+    std::fs::copy(assets.join(&zip_name), assets.join(&nightly_zip))?;
+    std::fs::write(assets.join("SHA256SUMS-nightly"), format!("{hash}  {nightly_zip}\n"))?;
     let asset = |name: &str| json!({ "name": name, "downloadUrl": format!("{}{name}", crate::updater::DEMO_URL_PREFIX) });
+    let renamed = |name: &str, file: &str| json!({ "name": name, "downloadUrl": format!("{}{file}", crate::updater::DEMO_URL_PREFIX) });
     let releases = json!({ "items": [
-        { "tagName": format!("v{DEMO_RELEASE_VERSION}"), "prerelease": false, "draft": false, "githubAssets": [asset(&zip_name), asset("SHA256SUMS")] },
+        { "tagName": format!("v{nightly}"), "prerelease": true, "draft": false, "githubAssets": [asset(&nightly_zip), renamed("SHA256SUMS", "SHA256SUMS-nightly")] },
+        { "tagName": format!("v{DEMO_RELEASE_VERSION}"), "prerelease": false, "draft": false, "githubAssets": [asset(&zip_name), asset(&setup_name), asset("SHA256SUMS"), asset("SHA256SUMS.sig")] },
         { "tagName": format!("v{DEMO_INSTALLED_VERSION}"), "prerelease": false, "draft": false, "githubAssets": [] }
     ], "next": null });
     write_json(&paths.root.join(crate::updater::DEMO_RELEASES), &releases)?;

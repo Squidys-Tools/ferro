@@ -29,6 +29,7 @@ pub mod self_update;
 pub mod servers;
 pub mod settings;
 pub mod skins;
+pub mod update_key;
 pub mod updater;
 mod win;
 

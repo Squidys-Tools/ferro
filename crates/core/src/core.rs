@@ -195,6 +195,8 @@ pub struct Core {
     pub(crate) update_busy: std::sync::atomic::AtomicBool,
     /// Games started through this core that haven't exited; restarting into an update waits for them.
     pub(crate) games_running: std::sync::atomic::AtomicUsize,
+    /// Long or file-changing commands in progress (`Core::begin_operation`); restarting into an update waits.
+    pub(crate) ops_pending: std::sync::atomic::AtomicUsize,
 }
 
 impl Core {
@@ -223,6 +225,7 @@ impl Core {
             updater: Default::default(),
             update_busy: Default::default(),
             games_running: Default::default(),
+            ops_pending: Default::default(),
         })
     }
 

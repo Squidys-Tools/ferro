@@ -18,6 +18,7 @@ Update_View :: struct {
 	simulated:        bool,
 	supported:        bool,
 	check_request:    u64,
+	follow_check:     bool, // a click got "Already checking": report the running check's result instead
 	restart_request:  u64,
 	dismissed:        string, // version whose toast was closed
 	announced:        bool, // "Updated to ..." shown once
@@ -54,7 +55,6 @@ update_ready :: proc() -> bool {
 
 update_event :: proc(e: json.Object, request: u64) {
 	u := &app.update
-	previous := strings.clone(u.phase, context.temp_allocator)
 	replace(&u.phase, jstr(e, "phase"))
 	replace(&u.current, jstr(e, "current"))
 	replace(&u.channel, jstr(e, "channel"))
@@ -67,28 +67,37 @@ update_event :: proc(e: json.Object, request: u64) {
 	u.last_check = i64(jnum(e, "last_check"))
 	u.simulated = jbool(e, "simulated")
 	u.supported = jbool(e, "supported")
-	manual := request != 0 && request == u.check_request
 	if u.message == "Already checking for updates" {
-		if request != 0 {set_status(u.message)}
+		if request != 0 {
+			set_status(u.message)
+			// The check already running (automatic, or an earlier click) answers this click instead.
+			if request == u.check_request {
+				u.check_request = 0
+				u.follow_check = true
+			}
+		}
 		return
 	}
+	manual := (request != 0 && request == u.check_request) || (request == 0 && u.follow_check)
 	if manual {
+		done := true
 		switch u.phase {
 		case "up_to_date":
-			u.check_request = 0
 			set_status(concat({"ferro ", u.current, " is up to date"}))
 		case "error":
-			u.check_request = 0
 			replace(&app.error, concat({"Couldn't check for updates: ", u.message}))
 		case "available", "ready":
-			u.check_request = 0
 			replace(&u.dismissed, "")
+		case:
+			done = false // checking or downloading: the result comes later
+		}
+		if done {
+			u.check_request = 0
+			u.follow_check = false
 		}
 	}
-	if u.phase == "ready" && previous != "ready" && u.message != "" {
-		// A failed restart keeps the staged update; say why it didn't happen.
-		replace(&app.error, u.message)
-	}
+	// Errors from automatic checks stay in Settings > Updates; only a failed restart (its own error event) and a
+	// check the user asked for raise a toast.
 	if u.phase == "restarting" && request != 0 && request == u.restart_request {
 		// The new window has drawn its first frame where this one is; leave without a visible gap.
 		win.ShowWindow(app.hwnd, win.SW_HIDE)
@@ -103,9 +112,29 @@ update_event :: proc(e: json.Object, request: u64) {
 
 update_check_now :: proc() {
 	set_status("Checking for updates...")
-	request := send(struct {op: string} {"check_launcher_update"})
-	// A second click while a check runs gets "Already checking"; the first request still reports the result.
-	if app.update.check_request == 0 {app.update.check_request = request}
+	// The newest click is the one that reports; one that gets "Already checking" hands over to the running check.
+	app.update.check_request = send(struct {op: string} {"check_launcher_update"})
+}
+
+// While the old window waits for the new version's first frame (up to 30 s), nothing in it reacts: a launch or
+// install started now would be cut short by the swap, and the core refuses them anyway.
+update_restarting :: proc() -> bool {
+	return app.update.restart_request != 0
+}
+
+update_restart_overlay :: proc(W, H: f32) {
+	if !update_restarting() {return}
+	g, t, fonts, s := &app.gfx, &app.theme, &app.fonts, ui.scale
+	c := &t.colors
+	draw_slot(g, .Dialog_Backdrop, {0, 0, W, H})
+	w, h := min(W - 80 * s, 440 * s), 112 * s
+	panel := Rect{(W - w) / 2, (H - h) / 2, w, h}
+	draw_slot(g, .Dialog, panel)
+	glyph(g, .Refresh, panel.x + 36 * s, panel.y + 38 * s + fonts.body.height / 2, c.accent)
+	title := "Restarting to update"
+	if app.update.version != "" {title = concat({"Restarting to install ferro ", app.update.version})}
+	draw_text(g, &fonts.strong, fit_text(&fonts.strong, title, w - 84 * s), panel.x + 60 * s, panel.y + 34 * s, c.text)
+	draw_text(g, &fonts.body, fit_text(&fonts.body, "ferro reopens right where you are.", w - 84 * s), panel.x + 60 * s, panel.y + 42 * s + fonts.strong.height, c.text_muted)
 }
 
 update_simulate :: proc() {
@@ -151,7 +180,10 @@ update_restart_failed :: proc(request: u64) {
 		app.update.restart_request = 0
 		if app.update.phase == "restarting" {replace(&app.update.phase, "ready")}
 	}
-	if request != 0 && request == app.update.check_request {app.update.check_request = 0}
+	if request != 0 && request == app.update.check_request {
+		app.update.check_request = 0
+		app.update.follow_check = false
+	}
 }
 
 enum_by_name :: proc($E: typeid, name: string) -> (E, bool) {
@@ -270,7 +302,7 @@ update_settings :: proc(body: Rect, ry: f32, w, row_h: f32) -> f32 {
 	}
 	current := u.current if u.current != "" else app.version
 	detail = concat({"Installed ", current, "  ·  last checked ", strings.to_lower(format_last_played(u.last_check), context.temp_allocator)})
-	if u.phase == "error" && u.message != "" {detail = u.message}
+	if (u.phase == "error" || u.phase == "available") && u.message != "" {detail = u.message}
 	if !u.supported && u.reason != "" && u.phase != "error" {detail = concat({detail, "  ·  ", u.reason})}
 	ready := u.phase == "ready"
 	label := "Restart to update" if ready else "Check for updates"
