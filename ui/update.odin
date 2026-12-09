@@ -8,6 +8,7 @@ import "core:dynlib"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
+import "core:reflect"
 import "core:strings"
 import win "core:sys/windows"
 
@@ -16,7 +17,6 @@ Update_View :: struct {
 	done, total:      u64,
 	last_check:       i64,
 	simulated:        bool,
-	supported:        bool,
 	check_request:    u64,
 	follow_check:     bool, // a click got "Already checking": report the running check's result instead
 	restart_request:  u64,
@@ -49,10 +49,6 @@ update_probe :: proc() {
 	os.exit(0 if string(c.api.version()) == os.args[2] else 3)
 }
 
-update_ready :: proc() -> bool {
-	return app.update.phase == "ready" || app.update.phase == "restarting"
-}
-
 update_event :: proc(e: json.Object, request: u64) {
 	u := &app.update
 	replace(&u.phase, jstr(e, "phase"))
@@ -66,7 +62,6 @@ update_event :: proc(e: json.Object, request: u64) {
 	u.done, u.total = u64(jnum(e, "done")), u64(jnum(e, "total"))
 	u.last_check = i64(jnum(e, "last_check"))
 	u.simulated = jbool(e, "simulated")
-	u.supported = jbool(e, "supported")
 	if u.message == "Already checking for updates" {
 		if request != 0 {
 			set_status(u.message)
@@ -147,12 +142,6 @@ set_update_channel :: proc(index: int) {
 	send(struct {op, update_channel: string} {"set_config", CHANNEL_IDS[index]})
 }
 
-filetime_now :: proc() -> u64 {
-	ft: win.FILETIME
-	win.GetSystemTimePreciseAsFileTime(&ft)
-	return u64(ft.dwLowDateTime) | u64(ft.dwHighDateTime) << 32
-}
-
 update_restart :: proc() {
 	if app.update.restart_request != 0 || app.update.phase != "ready" {return}
 	state := Handoff_State {
@@ -186,13 +175,6 @@ update_restart_failed :: proc(request: u64) {
 	}
 }
 
-enum_by_name :: proc($E: typeid, name: string) -> (E, bool) {
-	for v in E {
-		if fmt.tprint(v) == name {return v, true}
-	}
-	return {}, false
-}
-
 // Runs before the window is shown: a relaunch after an update restores the old window's state.
 update_handoff_load :: proc() {
 	path, found := os.lookup_env("FERRO_UPDATE_STATE", context.temp_allocator)
@@ -204,10 +186,10 @@ update_handoff_load :: proc() {
 	app.update.handoff_clicked = state.clicked_at
 	if state.themes_dir != "" {set_themes_dir(state.themes_dir)}
 	if state.theme != "" && state.theme != DEFAULT_THEME_ID {apply_theme(state.theme)}
-	if tab, ok := enum_by_name(Tab, state.tab); ok {app.tab = tab}
-	if section, ok := enum_by_name(Section, state.section); ok {app.section = section}
+	if tab, ok := reflect.enum_from_name(Tab, state.tab); ok {app.tab = tab}
+	if section, ok := reflect.enum_from_name(Section, state.section); ok {app.section = section}
 	if state.instance != "" {replace(&app.pending_select, state.instance)}
-	if page, ok := enum_by_name(Page, state.page); ok && page != .Home {
+	if page, ok := reflect.enum_from_name(Page, state.page); ok && page != .Home {
 		append(&app.history, Page.Instances if page == .Instance else Page.Home)
 		app.page = page
 		app.update.restore_instance = page == .Instance
@@ -235,7 +217,7 @@ update_after_present :: proc() {
 
 // Top bar affordance while an update waits; returns the width it took (drawn right-aligned at `right`).
 update_topbar_button :: proc(right, h: f32) -> f32 {
-	if !update_ready() {return 0}
+	if app.update.phase != "ready" && app.update.phase != "restarting" {return 0}
 	g, fonts, s := &app.gfx, &app.fonts, ui.scale
 	label := "Restarting..." if app.update.phase == "restarting" else "Restart to update"
 	w := text_width(&fonts.body, label) + 50 * s
@@ -303,7 +285,7 @@ update_settings :: proc(body: Rect, ry: f32, w, row_h: f32) -> f32 {
 	current := u.current if u.current != "" else app.version
 	detail = concat({"Installed ", current, "  ·  last checked ", strings.to_lower(format_last_played(u.last_check), context.temp_allocator)})
 	if (u.phase == "error" || u.phase == "available") && u.message != "" {detail = u.message}
-	if !u.supported && u.reason != "" && u.phase != "error" {detail = concat({detail, "  ·  ", u.reason})}
+	if u.reason != "" && u.phase != "error" {detail = concat({detail, "  ·  ", u.reason})}
 	ready := u.phase == "ready"
 	label := "Restart to update" if ready else "Check for updates"
 	ctl = setting_row({body.x, y, w, row_h}, title, detail, text_width(&fonts.body, label) + 56 * s, Icon.Info)

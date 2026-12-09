@@ -85,6 +85,13 @@ impl Drop for Busy<'_> {
     }
 }
 
+/// Where releases come from: GitCafe (or the test override, which also allows local `http` downloads), or the
+/// demo root's local files.
+enum Source {
+    Remote { http: reqwest::Client, test_override: bool },
+    Demo,
+}
+
 /// Counts a long or file-changing operation (launch preparation, installs, Java repairs ...) for as long as it
 /// runs; restarting into an update waits until none is left.
 pub struct Operation(Arc<Core>);
@@ -172,16 +179,8 @@ impl Core {
         status.current = self.update_current();
         status.channel = Some(self.update_channel());
         status.last_check = self.check_state().last_check;
-        match self.update_install() {
-            Ok(_) => {
-                status.supported = true;
-                status.reason = None;
-            }
-            Err(reason) => {
-                status.supported = false;
-                status.reason = Some(reason);
-            }
-        }
+        status.reason = self.update_install().err();
+        status.supported = status.reason.is_none();
         status
     }
 
@@ -196,7 +195,7 @@ impl Core {
     /// True when the automatic check is due: hourly on Nightly, daily on Stable, and after a failed check
     /// (offline) again after 5 min, then 10, 20, ... up to that interval.
     pub fn update_due(&self) -> bool {
-        self.check_state().due(self.update_channel().check_interval(), su::now_unix())
+        self.check_state().due(self.update_channel().check_interval(), crate::instance::unix_now())
     }
 
     /// Removes the staged update if this process can take the update lock (it is left for later otherwise).
@@ -243,11 +242,11 @@ impl Core {
             s.phase = UpdatePhase::Checking;
             s.message = None;
         }));
-        self.edit_check_state(|s| s.last_attempt = su::now_unix());
+        self.edit_check_state(|s| s.last_attempt = crate::instance::unix_now());
         let status = match self.run_check(&on).await {
             Ok(status) => {
                 self.edit_check_state(|s| {
-                    s.last_check = su::now_unix();
+                    s.last_check = crate::instance::unix_now();
                     s.failures = 0;
                 });
                 status
@@ -274,7 +273,7 @@ impl Core {
 
     async fn run_check(&self, on: &StatusFn) -> Result<UpdateStatus> {
         let current = self.update_current();
-        let (releases, test_override) = self.fetch_update_releases().await?;
+        let (releases, source) = self.fetch_update_releases().await?;
         let Some(release) = su::pick(&releases, self.update_channel(), &current).cloned() else {
             // Nothing newer on this channel: a staged version (say a nightly, now on Stable) is dropped too.
             if let Ok(install) = self.update_install()
@@ -294,9 +293,10 @@ impl Core {
             Ok(install) => install,
             Err(_) => return Ok(self.linked(&release, None)),
         };
-        if release.installable().is_none() {
-            return Ok(self.linked(&release, Some(release.not_installable_reason())));
-        }
+        let assets = match release.installable() {
+            Ok(assets) => assets,
+            Err(reason) => return Ok(self.linked(&release, Some(reason))),
+        };
         if let Some(staged) = su::staged(&install)
             && staged.version == release.version
         {
@@ -315,7 +315,7 @@ impl Core {
             s.total = 0;
             s.simulated = false;
         }));
-        self.download_and_stage(&install, &release, test_override, on).await?;
+        self.download_and_stage(&install, &release, assets, &source, on).await?;
         Ok(self.set_update(|s| {
             s.phase = UpdatePhase::Ready;
             s.version = Some(release.version.clone());
@@ -333,18 +333,18 @@ impl Core {
         })
     }
 
-    async fn fetch_update_releases(&self) -> Result<(Vec<Release>, bool)> {
+    async fn fetch_update_releases(&self) -> Result<(Vec<Release>, Source)> {
         if self.is_demo() {
             let text = std::fs::read_to_string(self.paths.root.join(DEMO_RELEASES)).context("reading the demo release list")?;
-            return Ok((su::parse_releases(&text)?, false));
+            return Ok((su::parse_releases(&text)?, Source::Demo));
         }
         let (url, test_override) = su::releases_url();
         let http = su::update_client(test_override)?;
-        Ok((su::fetch_releases(&http, &url).await.context("Couldn't reach GitCafe")?, test_override))
+        let releases = su::fetch_releases(&http, &url).await.context("Couldn't reach GitCafe")?;
+        Ok((releases, Source::Remote { http, test_override }))
     }
 
-    async fn download_and_stage(&self, install: &Install, release: &Release, test_override: bool, on: &StatusFn) -> Result<()> {
-        let assets = release.installable().ok_or_else(|| anyhow!("{}", release.not_installable_reason()))?;
+    async fn download_and_stage(&self, install: &Install, release: &Release, assets: su::Installable<'_>, source: &Source, on: &StatusFn) -> Result<()> {
         // The installer doubles as uninstall.exe, so installer installs take it too (when the release has it).
         let setup = assets.setup.filter(|_| matches!(install.kind, InstallKind::Installer | InstallKind::Demo));
         let downloads = install.update_dir().join("download");
@@ -352,61 +352,62 @@ impl Core {
         let zip = downloads.join(&assets.zip.name);
         let setup_path = setup.map(|a| downloads.join(&a.name));
         let keys = crate::update_key::trusted_keys(install.kind == InstallKind::Demo);
-        let sums = if self.is_demo() {
-            // Demo assets are local files; copy them in steps so the progress can be watched.
-            let src = |a: &su::Asset| self.paths.root.join(DEMO_ASSETS).join(a.url.trim_start_matches(DEMO_URL_PREFIX));
-            let sums = std::fs::read_to_string(src(assets.sums))?;
-            su::verify_signature(sums.as_bytes(), &std::fs::read_to_string(src(assets.sig))?, &keys)?;
-            let bytes = std::fs::read(src(assets.zip))?;
-            let total = bytes.len() as u64;
-            let steps = 20u64;
-            for i in 1..=steps {
-                tokio::time::sleep(Duration::from_millis(60)).await;
-                on(&self.set_update(|s| {
-                    s.done = total * i / steps;
-                    s.total = total;
-                }));
-            }
-            std::fs::write(&zip, &bytes)?;
-            if let (Some(asset), Some(path)) = (setup, &setup_path) {
-                std::fs::copy(src(asset), path)?;
-            }
-            sums
-        } else {
-            for asset in [Some(assets.zip), Some(assets.sums), Some(assets.sig), setup].into_iter().flatten() {
-                if !su::allowed_download(&asset.url, test_override) {
-                    bail!("refusing to download {} from {}", asset.name, asset.url);
+        let sums = match source {
+            Source::Demo => {
+                // Demo assets are local files; copy them in steps so the progress can be watched.
+                let src = |a: &su::Asset| self.paths.root.join(DEMO_ASSETS).join(a.url.trim_start_matches(DEMO_URL_PREFIX));
+                let sums = std::fs::read_to_string(src(assets.sums))?;
+                su::verify_signature(sums.as_bytes(), &std::fs::read_to_string(src(assets.sig))?, &keys)?;
+                let total = std::fs::metadata(src(assets.zip))?.len();
+                let steps = 20u64;
+                for i in 1..=steps {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    on(&self.set_update(|s| {
+                        s.done = total * i / steps;
+                        s.total = total;
+                    }));
                 }
+                std::fs::copy(src(assets.zip), &zip)?;
+                if let (Some(asset), Some(path)) = (setup, &setup_path) {
+                    std::fs::copy(src(asset), path)?;
+                }
+                sums
             }
-            let http = su::update_client(test_override)?;
-            let sums = download::get_text(&http, &assets.sums.url).await.context("downloading SHA256SUMS")?;
-            let sig = download::get_text(&http, &assets.sig.url).await.context("downloading SHA256SUMS.sig")?;
-            // Nothing else is downloaded, let alone run, unless the checksum list is signed by a release key.
-            su::verify_signature(sums.as_bytes(), &sig, &keys)?;
-            // One connection, size-checked by the shared downloader; never touches game files.
-            let size = assets.zip.size.unwrap_or(0) + setup.and_then(|a| a.size).unwrap_or(0);
-            let progress: ProgressFn = {
-                let on = on.clone();
-                let core_status = self.updater_handle();
-                Arc::new(move |_stage, done, total| {
-                    let status = {
-                        let mut s = core_status.lock().expect("updater lock");
-                        s.done = (size * done).checked_div(total).unwrap_or(0);
-                        s.total = size;
-                        s.clone()
-                    };
-                    on(&status);
-                })
-            };
-            let mut items = vec![Download { url: assets.zip.url.clone(), path: zip.clone(), sha1: None, sha512: None, size: assets.zip.size, max_size: Some(256 * 1024 * 1024) }];
-            if let (Some(asset), Some(path)) = (setup, &setup_path) {
-                items.push(Download { url: asset.url.clone(), path: path.clone(), sha1: None, sha512: None, size: asset.size, max_size: Some(128 * 1024 * 1024) });
+            Source::Remote { http, test_override } => {
+                for asset in [Some(assets.zip), Some(assets.sums), Some(assets.sig), setup].into_iter().flatten() {
+                    if !su::allowed_download(&asset.url, *test_override) {
+                        bail!("refusing to download {} from {}", asset.name, asset.url);
+                    }
+                }
+                let sums = download::get_text(http, &assets.sums.url).await.context("downloading SHA256SUMS")?;
+                let sig = download::get_text(http, &assets.sig.url).await.context("downloading SHA256SUMS.sig")?;
+                // Nothing else is downloaded, let alone run, unless the checksum list is signed by a release key.
+                su::verify_signature(sums.as_bytes(), &sig, &keys)?;
+                // One connection, size-checked by the shared downloader; never touches game files.
+                let size = assets.zip.size.unwrap_or(0) + setup.and_then(|a| a.size).unwrap_or(0);
+                let progress: ProgressFn = {
+                    let on = on.clone();
+                    let core_status = self.updater.clone();
+                    Arc::new(move |_stage, done, total| {
+                        let status = {
+                            let mut s = core_status.lock().expect("updater lock");
+                            s.done = (size * done).checked_div(total).unwrap_or(0);
+                            s.total = size;
+                            s.clone()
+                        };
+                        on(&status);
+                    })
+                };
+                let mut items = vec![Download { url: assets.zip.url.clone(), path: zip.clone(), sha1: None, sha512: None, size: assets.zip.size, max_size: Some(256 * 1024 * 1024) }];
+                if let (Some(asset), Some(path)) = (setup, &setup_path) {
+                    items.push(Download { url: asset.url.clone(), path: path.clone(), sha1: None, sha512: None, size: asset.size, max_size: Some(128 * 1024 * 1024) });
+                }
+                download::ensure_all(http, "Downloading ferro update", items, Verify::Size, 1, &progress).await?;
+                sums
             }
-            download::ensure_all(&http, "Downloading ferro update", items, Verify::Size, 1, &progress).await?;
-            sums
         };
         let (install, zip_name, setup_name) = (install.clone(), assets.zip.name.clone(), setup.map(|a| a.name.clone()));
-        let staged_release = su::StagedRelease { version: release.version.clone(), prerelease: release.prerelease, sha256: String::new() };
+        let (version, prerelease) = (release.version.clone(), release.prerelease);
         let zip_path = zip.clone();
         let probe = install.kind != InstallKind::Demo;
         tokio::task::spawn_blocking(move || -> Result<()> {
@@ -421,12 +422,11 @@ impl Core {
                 if let (Some(name), Some(path)) = (&setup_name, &setup_path) {
                     su::verify_sha256(path, name, &sums)?;
                 }
-                let release = su::StagedRelease { sha256: su::sha256_file(&zip_path)?, ..staged_release };
                 // Staging and the start check hold the update lock, so no other ferro process swaps meanwhile.
                 let lock = su::lock(&install, Duration::from_secs(30))?;
-                su::stage_zip(&lock, &install, &zip_path, &release, setup_path.as_deref())?;
+                su::stage_zip(&lock, &install, &zip_path, &version, prerelease, setup_path.as_deref())?;
                 // Demo payloads are stubs, not programs.
-                if probe && let Err(e) = su::probe_staged(&install, &release.version) {
+                if probe && let Err(e) = su::probe_staged(&install, &version) {
                     su::discard_staged(&install);
                     return Err(e);
                 }
@@ -456,13 +456,7 @@ impl Core {
     }
 
     pub fn note_game_exited(&self) {
-        let mut n = self.games_running.load(Ordering::SeqCst);
-        while n > 0 {
-            match self.games_running.compare_exchange_weak(n, n - 1, Ordering::SeqCst, Ordering::SeqCst) {
-                Ok(_) => break,
-                Err(actual) => n = actual,
-            }
-        }
+        let _ = self.games_running.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
     }
 
     /// Swaps in the staged version, starts the new launcher with the UI's saved state, and waits until it has
@@ -506,7 +500,7 @@ impl Core {
                 // Released so the new process can confirm; the journal names this process as the owner, so no
                 // other ferro process resolves the swap while this one waits.
                 drop(lock);
-                journal = Some((install, swapped));
+                journal = Some(swapped);
             }
             let state_path = self.paths.root.join("cache").join("update-handoff.json");
             let mut child = None;
@@ -528,23 +522,24 @@ impl Core {
                 handoff.wait(spawned, HANDOFF_TIMEOUT)
             })();
             let Err(e) = relaunch else { return Ok(()) };
-            let Some((install, mut journal)) = journal else {
-                if let Some(mut child) = child {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-                return Err(e);
-            };
             // The new process may have confirmed just as the wait gave up: then it is running and stays.
-            let lock = su::lock(install, Duration::from_secs(30)).context("restoring the old version")?;
-            if su::read_journal(install).is_some_and(|j| j.stamp == journal.stamp && j.state == su::SwapState::Confirmed) {
-                return Ok(());
-            }
+            let swapped = match (&install, &journal) {
+                (Some(install), Some(journal)) => {
+                    let lock = su::lock(install, Duration::from_secs(30)).context("restoring the old version")?;
+                    if su::read_journal(install).is_some_and(|j| j.stamp == journal.stamp && j.state == su::SwapState::Confirmed) {
+                        return Ok(());
+                    }
+                    Some((install, lock))
+                }
+                _ => None,
+            };
             if let Some(mut child) = child {
                 let _ = child.kill();
                 let _ = child.wait();
             }
-            su::rollback(&lock, install, &mut journal).context("restoring the old version")?;
+            if let (Some((install, lock)), Some(mut journal)) = (swapped, journal) {
+                su::rollback(&lock, install, &mut journal).context("restoring the old version")?;
+            }
             Err(e)
         })();
         match result {
@@ -568,26 +563,23 @@ impl Core {
         let token = std::env::var(su::ENV_HANDOFF).ok();
         let current = self.update_current();
         let from = std::env::var(su::ENV_FROM).ok().filter(|from| *from != current);
-        let install = self.update_install().ok();
-        let confirmed = match (&install, &token) {
-            (Some(install), Some(token)) => su::confirm(install, &current, Some(token)).ok().flatten().is_some(),
-            _ => false,
-        };
-        // The old process waits for this signal (a simulated update has no swap to confirm).
         if let Some(token) = &token {
+            let install = self.update_install().ok();
+            if let Some(install) = &install {
+                let _ = su::confirm(install, &current, Some(token));
+            }
+            // The old process waits for this signal (a simulated update has no swap to confirm).
             su::signal_handoff(token);
-        }
-        if let Some(install) = install
-            && (confirmed || token.is_some())
-        {
-            let parent = std::env::var(su::ENV_PARENT).ok().and_then(|p| p.parse::<u32>().ok());
-            let current = current.clone();
-            std::thread::spawn(move || {
-                if let Some(pid) = parent {
-                    su::wait_for_exit(pid, Duration::from_secs(60));
-                }
-                su::cleanup(&install, &current);
-            });
+            if let Some(install) = install {
+                let parent = std::env::var(su::ENV_PARENT).ok().and_then(|p| p.parse::<u32>().ok());
+                let current = current.clone();
+                std::thread::spawn(move || {
+                    if let Some(pid) = parent {
+                        su::wait_for_exit(pid, Duration::from_secs(60));
+                    }
+                    su::cleanup(&install, &current);
+                });
+            }
         }
         self.set_update(|s| {
             if s.phase == UpdatePhase::Idle {
@@ -610,18 +602,7 @@ impl Core {
             bail!("the staged update ({}) isn't offered on the {} channel for {current}", staged.version, self.update_channel().as_str());
         }
         let mut journal = su::swap(&lock, &install, &staged, &current, &su::stamp(), su::Owner::current(), None)?;
-        let healthy = if install.kind == InstallKind::Demo {
-            Ok(())
-        } else {
-            (|| -> Result<()> {
-                let out = std::process::Command::new(install.dir.join("ferro.exe")).arg("--version").output().context("running the new ferro.exe")?;
-                let text = String::from_utf8_lossy(&out.stdout);
-                if !out.status.success() || text.split_whitespace().last() != Some(journal.to.as_str()) {
-                    bail!("the new ferro.exe reported {:?} instead of {}", text.trim(), journal.to);
-                }
-                Ok(())
-            })()
-        };
+        let healthy = if install.kind == InstallKind::Demo { Ok(()) } else { su::check_cli_version(std::process::Command::new(install.dir.join("ferro.exe")), "new", &journal.to) };
         if let Err(e) = healthy {
             su::rollback(&lock, &install, &mut journal)?;
             return Err(e.context(format!("rolled back to {current}")));
@@ -630,10 +611,6 @@ impl Core {
         su::confirm(&install, &journal.to, None)?.context("confirming the update")?;
         su::cleanup(&install, &journal.to);
         Ok(journal.to)
-    }
-
-    fn updater_handle(&self) -> Arc<std::sync::Mutex<UpdateStatus>> {
-        self.updater.clone()
     }
 }
 
@@ -648,9 +625,7 @@ mod tests {
 
     #[test]
     fn demo_root_checks_stages_and_applies_offline() {
-        let root = std::env::temp_dir().join(format!("ferro-demo-update-{}", uuid::Uuid::new_v4().simple()));
-        crate::demo::generate(&root, false).unwrap();
-        let core = Arc::new(Core::new(Some(root.clone())).unwrap());
+        let (root, core, rt) = demo_core("demo-update");
         assert_eq!(core.update_current(), crate::demo::DEMO_INSTALLED_VERSION);
         assert_eq!(core.update_channel(), Channel::Stable);
         assert!(core.update_due());
@@ -658,7 +633,6 @@ mod tests {
         assert_eq!(startup.phase, UpdatePhase::Idle);
         assert!(startup.supported, "{startup:?}");
 
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let on: StatusFn = {
             let seen = seen.clone();
@@ -683,8 +657,7 @@ mod tests {
         assert!(core.apply_update_offline().unwrap_err().to_string().contains("still running"));
         core.note_game_exited();
         let instance = core.instances().unwrap().into_iter().next().unwrap();
-        let pid = std::process::id();
-        crate::meta::write_json(&instance.dir.join("game-running.json"), &serde_json::json!({ "pid": pid, "creation_time": crate::win::process_creation_time(pid).unwrap() })).unwrap();
+        crate::instance::note_launch(&instance, std::process::id()).unwrap();
         assert!(core.restart_to_update(&serde_json::Value::Null).unwrap_err().to_string().contains("still running"));
         assert!(core.apply_update_offline().unwrap_err().to_string().contains("still running"));
         std::fs::remove_file(instance.dir.join("game-running.json")).unwrap();

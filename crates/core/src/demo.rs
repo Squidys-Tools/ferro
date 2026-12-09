@@ -2011,7 +2011,6 @@ pub const DEMO_UNSIGNED_NIGHTLY: &str = "0.2.1-nightly.20261209.1";
 /// (stub payload files plus a setup manifest), and `demo/releases.json` lists one newer release whose zip and
 /// `SHA256SUMS` sit in `demo/releases/`. "Restart to update" swaps the fake install and relaunches the real UI.
 fn generate_launcher_update(paths: &Paths) -> Result<()> {
-    use sha2::Sha256;
     use std::io::Write;
     let install = paths.root.join(crate::updater::DEMO_INSTALL);
     std::fs::create_dir_all(install.join("licenses"))?;
@@ -2042,11 +2041,11 @@ fn generate_launcher_update(paths: &Paths) -> Result<()> {
         zip.write_all(text.as_bytes())?;
     }
     zip.finish()?;
-    let hash = hex::encode(Sha256::digest(std::fs::read(assets.join(&zip_name))?));
+    let hash = crate::self_update::sha256_file(&assets.join(&zip_name))?;
     // The installer doubles as uninstall.exe, so the update replaces the fake uninstaller too.
     let setup_name = format!("ferro-{DEMO_RELEASE_VERSION}-setup.exe");
     std::fs::write(assets.join(&setup_name), format!("demo uninstaller {DEMO_RELEASE_VERSION}\n"))?;
-    let setup_hash = hex::encode(Sha256::digest(std::fs::read(assets.join(&setup_name))?));
+    let setup_hash = crate::self_update::sha256_file(&assets.join(&setup_name))?;
     // Signed with the published test key, which only demo installs (and test builds) trust.
     let sums = format!("{hash}  {zip_name}\n{setup_hash}  {setup_name}\n");
     std::fs::write(assets.join("SHA256SUMS"), &sums)?;

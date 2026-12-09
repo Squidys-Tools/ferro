@@ -45,15 +45,15 @@ fn run() -> Result<(), String> {
             let seed: [u8; 32] = hex::decode(seed.trim()).ok().and_then(|b| b.try_into().ok()).ok_or("UPDATE_SIGNING_KEY must be 64 hex characters")?;
             let key = SigningKey::from_bytes(&seed);
             let public = hex::encode(key.verifying_key().to_bytes());
-            let trusted = if test { public == update_key::test_public_key() } else { update_key::RELEASE_KEYS.contains(&public.as_str()) };
-            if !trusted {
+            let keys = keys(test);
+            if !keys.contains(&public) {
                 return Err(format!("public key {public} isn't in RELEASE_KEYS; installed launchers would reject this signature"));
             }
             let bytes = std::fs::read(file).map_err(|e| format!("reading {file}: {e}"))?;
             let sig = hex::encode(key.sign(&bytes).to_bytes());
             let out = format!("{file}.sig");
             std::fs::write(&out, format!("{sig}\n")).map_err(|e| format!("writing {out}: {e}"))?;
-            ferro_core::self_update::verify_signature(&bytes, &sig, &keys(test)).map_err(|e| format!("{e:#}"))?;
+            ferro_core::self_update::verify_signature(&bytes, &sig, &keys).map_err(|e| format!("{e:#}"))?;
             println!("signed {file} -> {out} (key {public})");
             Ok(())
         }

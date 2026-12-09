@@ -20,6 +20,13 @@ perf_init :: proc() {
 	}
 }
 
+// System time as a FILETIME (100 ns ticks); perf marks and the update restart time use the same clock.
+filetime_now :: proc() -> u64 {
+	ft: win.FILETIME
+	win.GetSystemTimePreciseAsFileTime(&ft)
+	return u64(ft.dwLowDateTime) | u64(ft.dwHighDateTime) << 32
+}
+
 perf_event :: proc(name: string) {
 	if perf_path == "" {
 		return
@@ -28,10 +35,7 @@ perf_event :: proc(name: string) {
 	if err != nil {
 		return
 	}
-	ft: win.FILETIME
-	win.GetSystemTimePreciseAsFileTime(&ft)
-	raw := u64(ft.dwLowDateTime) | u64(ft.dwHighDateTime) << 32
-	os.write_string(f, fmt.tprintf("%s %d\n", name, raw))
+	os.write_string(f, fmt.tprintf("%s %d\n", name, filetime_now()))
 	os.close(f)
 }
 

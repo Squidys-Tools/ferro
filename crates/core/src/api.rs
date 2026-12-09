@@ -622,10 +622,7 @@ impl Host {
         let core = Arc::new(Core::new(root)?);
         let (tx, rx) = mpsc::channel();
         let sink = Sink { tx, notify: Arc::new(notify) };
-        {
-            let (core, sink) = (core.clone(), sink.clone());
-            rt.spawn(async move { update_loop(core, sink).await });
-        }
+        rt.spawn(update_loop(core.clone(), sink.clone()));
         Ok(Self { rt: Some(rt), core, sink, rx: Mutex::new(rx), next_id: AtomicU64::new(1) })
     }
 
