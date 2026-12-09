@@ -739,6 +739,12 @@ impl Core {
                 };
                 match prepared {
                     Ok((instance, mut warnings)) => {
+                        // The CurseForge app records which project and file each mod came from; keep that link.
+                        if selection.source == crate::launcher_import::ImportSource::Curseforge && selection.path.is_dir()
+                            && let Err(e) = launcher_import::link_curseforge_addons(&instance, &selection.path)
+                        {
+                            warnings.push(format!("couldn't read the CurseForge app's mod list: {e:#}"));
+                        }
                         let sync = match &self.demo {
                             Some(cat) => demo::sync_catalog(cat, &instance),
                             None => content::sync(&self.sources(&Watch::none()), &instance).await,

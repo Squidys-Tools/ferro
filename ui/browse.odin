@@ -1,13 +1,24 @@
 package ferro_ui
 
-// Browse Modrinth: mods, resource packs and shaders install into the chosen instance; modpacks become new
-// instances. Results are a grid of cards.
+// Browse Modrinth or CurseForge: mods, resource packs and shaders install into the chosen instance; modpacks become
+// new instances. Results are a grid of cards.
 
 import "core:fmt"
 import "core:strings"
 
 BROWSE_KINDS := [?]string{"Mods", "Resource packs", "Shaders", "Modpacks"}
 BROWSE_KIND_IDS := [?]string{"mod", "resourcepack", "shader", "modpack"}
+BROWSE_SOURCES := [?]string{"Modrinth", "CurseForge"}
+BROWSE_SOURCE_IDS := [?]string{"modrinth", "curseforge"}
+
+browse_search_key :: proc(instance, kind: string) -> string {
+	return concat({BROWSE_SOURCE_IDS[app.browse_source], "|", instance, "|", kind})
+}
+
+// The search field's placeholder doubles as its automation id (`field:Search CurseForge`).
+browse_search_label :: proc() -> string {
+	return concat({"Search ", BROWSE_SOURCES[app.browse_source]})
+}
 
 installed :: proc(project_id: string) -> bool {
 	for e in app.content {
@@ -44,14 +55,10 @@ page_browse :: proc(r: Rect) {
 		}
 		x += picker.w + 10 * s
 	}
-	// The only source for now; CurseForge would sit next to it.
-	source := Rect{x, y, 120 * s, 40 * s}
-	draw_slot(g, .Segmented, source)
-	draw_slot(g, .Segmented_Item_Hover, inset(source, 3 * ui.scale))
-	sw := text_width(&fonts.body, "Modrinth")
-	draw_text(g, &fonts.body, "Modrinth", source.x + (source.w - sw) / 2, source.y + (source.h - fonts.body.height) / 2, slot_text(.Segmented_Item_Hover))
+	source := Rect{x, y, 240 * s, 40 * s}
+	app.browse_source = segmented(g, fonts, t, BROWSE_SOURCES[:], app.browse_source, source, "browse-source")
 	search_w := min(320 * s, r.x + r.w - source.x - source.w - 16 * s)
-	submitted := text_field(g, fonts, t, &app.search_field, "Search Modrinth", {r.x + r.w - search_w, y, search_w, 40 * s})
+	submitted := text_field(g, fonts, t, &app.search_field, browse_search_label(), {r.x + r.w - search_w, y, search_w, 40 * s})
 	y += 56 * s
 
 	previous := app.browse_kind
@@ -60,6 +67,13 @@ page_browse :: proc(r: Rect) {
 	fill(g, {r.x, y, r.w, s}, c.border)
 	y += 14 * s
 
+	if BROWSE_SOURCE_IDS[app.browse_source] == "curseforge" && !app.curseforge {
+		// Builds without a CurseForge API key: explain instead of erroring. Modrinth keeps working.
+		muted("CurseForge isn't available in this build.", r.x + 2 * s, y + 8 * s)
+		muted("It needs a CurseForge API key: official builds include one, or set curseforge_api_key in config.toml.", r.x + 2 * s, y + 16 * s + fonts.body.height)
+		if button(g, fonts, t, "Browse Modrinth", {r.x, y + 30 * s + 2 * fonts.body.height, 170 * s, 40 * s}, .Primary) {app.browse_source = 0}
+		return
+	}
 	if !modpacks && !has_target {
 		muted("Mods, resource packs and shaders go into an instance. Create one first.", r.x, y + 8 * s)
 		if button(g, fonts, t, "New instance", {r.x, y + 40 * s, 160 * s, 40 * s}, .Primary, icon = Icon.Add) {open_new_instance()}
@@ -68,7 +82,7 @@ page_browse :: proc(r: Rect) {
 	instance := "" if modpacks else target.id
 	kind := BROWSE_KIND_IDS[app.browse_kind]
 	if !modpacks && app.content_for != instance {request_content(instance)}
-	if submitted || previous != app.browse_kind || app.search_key != concat({instance, "|", kind}) {
+	if submitted || previous != app.browse_kind || app.search_key != browse_search_key(instance, kind) {
 		search(instance, kind, 0)
 	}
 

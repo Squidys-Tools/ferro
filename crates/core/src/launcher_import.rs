@@ -290,6 +290,46 @@ fn read_text_limited(path: &Path, limit: u64, what: &str) -> Result<String> {
     String::from_utf8(bytes).with_context(|| format!("{what} {} is not UTF-8", display_path(path)))
 }
 
+/// Links imported content to the CurseForge projects the CurseForge app recorded in `minecraftinstance.json`
+/// (`installedAddons[].addonID` and `installedFile.{id,fileName}`), matched by file name. Entries already linked to
+/// a project are left alone. Returns how many entries were linked.
+pub fn link_curseforge_addons(instance: &Instance, source_dir: &Path) -> Result<usize> {
+    let path = source_dir.join("minecraftinstance.json");
+    if !path.is_file() {
+        return Ok(0);
+    }
+    let v: serde_json::Value = serde_json::from_str(&config_text(&path)?).context("parsing minecraftinstance.json")?;
+    let mut addons = std::collections::HashMap::new();
+    for addon in v.get("installedAddons").and_then(|a| a.as_array()).into_iter().flatten() {
+        let file = addon.get("installedFile");
+        let project = addon.get("addonID").and_then(|x| x.as_u64()).and_then(|x| u32::try_from(x).ok());
+        let file_id = file.and_then(|f| f.get("id")).and_then(|x| x.as_u64()).and_then(|x| u32::try_from(x).ok());
+        let name = file.and_then(|f| f.get("fileName")).and_then(|x| x.as_str());
+        if let (Some(project), Some(file_id), Some(name)) = (project, file_id, name) {
+            let display = file.and_then(|f| f.get("displayName")).and_then(|x| x.as_str()).map(str::to_string);
+            addons.insert(name.to_lowercase(), (project, file_id, display));
+        }
+    }
+    if addons.is_empty() {
+        return Ok(0);
+    }
+    let mut manifest = content::list(instance);
+    let mut linked = 0;
+    for e in manifest.entries.iter_mut().filter(|e| e.project_id.is_none()) {
+        if let Some((project, file_id, display)) = addons.get(&e.file_name.to_lowercase()) {
+            e.project_id = Some(crate::curseforge::prefixed(*project));
+            e.version_id = Some(crate::curseforge::prefixed(*file_id));
+            e.version_number = display.clone().or_else(|| e.version_number.clone());
+            e.identified = true;
+            linked += 1;
+        }
+    }
+    if linked > 0 {
+        content::save(instance, &manifest)?;
+    }
+    Ok(linked)
+}
+
 fn config_text(path: &Path) -> Result<String> {
     read_text_limited(path, MAX_CONFIG_BYTES, "launcher metadata")
 }
@@ -3083,6 +3123,49 @@ mod tests {
 
     // Tests deliberately exercise the same raw spellings users and launcher configs can supply. These adapters
     // perform the production boundary conversion once; policy code itself remains typed over Location.
+    #[test]
+    fn curseforge_app_addons_link_imported_content_to_curseforge_projects() {
+        let root = std::env::temp_dir().join(format!("ferro-cf-addons-{}", uuid::Uuid::new_v4().simple()));
+        let paths = Paths { root: root.join("data") };
+        let config = InstanceConfig {
+            name: "Linked".into(),
+            minecraft: "1.20.1".into(),
+            loader: Loader::Forge { version: "47.4.28".into() },
+            java: JavaSettings::default(),
+            window: None,
+            modpack: None,
+            group: None,
+            created: 0,
+        };
+        let instance = instance::create(&paths, config).unwrap();
+        let entry = |name: &str| ContentEntry { file_name: name.into(), title: name.into(), sha1: "00".repeat(20), ..content::blank(ContentKind::Mod) };
+        let mut already = entry("modrinth-one.jar");
+        already.project_id = Some("AANobbMI".into());
+        content::save(&instance, &content::ContentManifest { entries: vec![entry("Tracked-1.0.jar"), entry("local.jar"), already] }).unwrap();
+        let source = root.join("cf-instance");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(
+            source.join("minecraftinstance.json"),
+            r#"{"name":"Linked","gameVersion":"1.20.1","installedAddons":[
+                {"addonID":238222,"installedFile":{"id":4712345,"fileName":"tracked-1.0.jar","displayName":"Tracked 1.0"}},
+                {"addonID":1,"installedFile":{"id":2,"fileName":"modrinth-one.jar"}},
+                {"addonID":"bad","installedFile":{"id":3,"fileName":"local.jar"}}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(link_curseforge_addons(&instance, &source).unwrap(), 1);
+        let manifest = content::list(&instance);
+        let get = |n: &str| manifest.entries.iter().find(|e| e.file_name == n).unwrap().clone();
+        let tracked = get("Tracked-1.0.jar");
+        assert_eq!(tracked.project_id.as_deref(), Some("cf:238222"));
+        assert_eq!(tracked.version_id.as_deref(), Some("cf:4712345"));
+        assert_eq!(tracked.version_number.as_deref(), Some("Tracked 1.0"));
+        assert!(get("local.jar").project_id.is_none(), "malformed addon entries are ignored");
+        assert_eq!(get("modrinth-one.jar").project_id.as_deref(), Some("AANobbMI"), "existing links are kept");
+        assert_eq!(link_curseforge_addons(&instance, &root.join("missing")).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     fn test_same_path(a: impl AsRef<Path>, b: impl AsRef<Path>) -> bool {
         same_path(&locate(a.as_ref()), &locate(b.as_ref()))
     }

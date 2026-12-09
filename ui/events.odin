@@ -63,7 +63,7 @@ Account :: struct {
 }
 
 Content_Entry :: struct {
-	file_name, kind, title, version, project_id, icon_url: string,
+	file_name, kind, title, version, project_id, icon_url, source: string,
 	enabled, dependency, duplicate_disabled:         bool,
 }
 
@@ -108,6 +108,22 @@ Version_Row :: struct {
 	id, number, kind, games, loaders, date: string,
 }
 
+// CurseForge files whose authors don't allow launcher downloads. While `request` waits, the core watches `folders`
+// (read-only) and reports each file as found once a file with the expected name, size and fingerprint shows up.
+Blocked_File :: struct {
+	title, file_name, page_url: string,
+	size:                       u64,
+	found:                      bool,
+}
+
+Blocked_Files :: struct {
+	request: u64,
+	files:   [dynamic]Blocked_File,
+	folders: [dynamic]string,
+	store:   Store,
+	cancel:  u64, // the cancel_blocked request, so a second click doesn't send another
+}
+
 Launch_Check_Problem :: struct {
 	id, severity, title, detail, action, project_id, project: string,
 }
@@ -128,6 +144,7 @@ Dialog_Kind :: enum {
 	Export, // export options for `instance`
 	Report_Problem, // redacted diagnostics preview, zip export, and GitCafe issue link
 	Launch_Check, // pre-launch problems for `instance`; details live in `problems`
+	Blocked, // CurseForge files to download by hand for the running operation; details live in `app.blocked`
 }
 
 Dialog :: struct {
@@ -162,6 +179,46 @@ open_dialog :: proc(kind: Dialog_Kind, title: string, instance := "", project_id
 			op, project_id: string,
 			instance:       Maybe(string),
 		} {"list_project_versions", project_id, instance if instance != "" else nil})
+	}
+}
+
+set_blocked_files :: proc(request: u64, e: json.Object) {
+	b := &app.blocked
+	a := store_reset(&b.store)
+	if b.request != request {b.cancel = 0}
+	b.request = request
+	clear(&b.files)
+	clear(&b.folders)
+	for v in jarr(e, "files") {
+		o := v.(json.Object) or_continue
+		append(&b.files, Blocked_File {
+			title = strings.clone(jstr(o, "title"), a),
+			file_name = strings.clone(jstr(o, "file_name"), a),
+			page_url = strings.clone(jstr(o, "page_url"), a),
+			size = u64(jnum(o, "size")),
+			found = jbool(o, "found"),
+		})
+	}
+	for v in jarr(e, "folders") {
+		if s, ok := v.(json.String); ok {append(&b.folders, strings.clone(s, a))}
+	}
+	if app.dialog.kind != .Blocked && blocked_missing() > 0 {
+		if app.dialog.kind != .None {close_dialog()}
+		open_dialog(.Blocked, "Download from CurseForge")
+	}
+}
+
+blocked_missing :: proc() -> (n: int) {
+	for f in app.blocked.files {
+		if !f.found {n += 1}
+	}
+	return
+}
+
+// Stops waiting: the core cancels the operation and reports the cancellation as an error we turn into a status.
+cancel_blocked :: proc() {
+	if app.blocked.request != 0 && app.blocked.cancel == 0 {
+		app.blocked.cancel = send(struct {op: string, target: u64} {"cancel_blocked", app.blocked.request})
 	}
 }
 
@@ -279,8 +336,9 @@ search :: proc(instance: string, kind: string, offset: int) {
 		op, query, kind: string,
 		instance:        Maybe(string),
 		offset:          int,
-	} {"search", query, kind, instance if instance != "" else nil, offset})
-	replace(&app.search_key, concat({instance, "|", kind}))
+		source:          string,
+	} {"search", query, kind, instance if instance != "" else nil, offset, BROWSE_SOURCE_IDS[app.browse_source]})
+	replace(&app.search_key, browse_search_key(instance, kind))
 	app.search_loading = true
 	if offset == 0 {scroll_reset("results")}
 }
@@ -462,6 +520,7 @@ handle_event :: proc(e: json.Object) {
 				enabled = jbool(o, "enabled"),
 				dependency = jbool(o, "dependency"),
 				duplicate_disabled = jbool(o, "duplicate_disabled"),
+				source = strings.clone(jstr(o, "source"), a),
 			})
 		}
 	case "local_content_installed":
@@ -612,6 +671,7 @@ handle_event :: proc(e: json.Object) {
 		set_themes_dir(jstr(e, "themes_dir"))
 		replace(&app.root_dir, jstr(e, "root"))
 		app.demo = jbool(e, "demo")
+		app.curseforge = jbool(e, "curseforge")
 		app.check_updates = jbool(e, "check_updates")
 		app.animation_ms = int(jnum(e, "animation_ms"))
 		for id, mode in INSTANCE_SORT_IDS {
@@ -731,7 +791,18 @@ handle_event :: proc(e: json.Object) {
 			if app.logs.request == 0 {logs_read(app.logs.end)}
 		}
 		leave_game_mode()
+	case "blocked_files":
+		set_blocked_files(request, e)
 	case "error":
+		if request != 0 && request == app.blocked.request && strings.contains(jstr(e, "message"), "cancelled while waiting") {
+			// The user cancelled on purpose: not an error, and nothing was installed.
+			set_status("Cancelled. Nothing was installed.")
+			if request == app.op.request {app.op.request = 0}
+			app.blocked.request = 0
+			app.blocked.cancel = 0
+			if app.dialog.kind == .Blocked {close_dialog()}
+			return
+		}
 		replace(&app.error, jstr(e, "message"))
 		replace(&app.error_log, "")
 		if request == app.logs.request {app.logs.request = 0; app.logs.loaded = true}

@@ -38,6 +38,7 @@ App :: struct {
 	root_dir:        string,
 	version:         string,
 	demo:            bool, // the core runs on generated demo data (`ferro demo`)
+	curseforge:      bool, // this build (or config) has a CurseForge API key, or runs on demo data
 	check_updates:   bool,
 	update_version:  string,
 	update_url:      string,
@@ -103,6 +104,7 @@ App :: struct {
 	hits_total:      int,
 	search_field:    Text_Field,
 	browse_kind:     int,
+	browse_source:   int, // index into BROWSE_SOURCES
 	browse_target:   string,
 	search_req:      u64,
 	search_key:      string,
@@ -113,6 +115,7 @@ App :: struct {
 	op_stage:        string,
 	icons:           Icons,
 	dialog:          Dialog,
+	blocked:         Blocked_Files,
 	diag:            Diagnostics_View,
 	clean_result:    string,
 	form:            Instance_Form,
@@ -245,6 +248,9 @@ rebake_fonts :: proc() {
 
 // ---------------------------------------------------------------------------------------------------------------
 // File dialogs
+
+// Modpacks to import: Modrinth .mrpack files and CurseForge .zip exports (manifest.json + overrides).
+MODPACK_FILTER :: "Modpacks (*.mrpack, *.zip)\x00*.mrpack;*.zip\x00Modrinth modpack (*.mrpack)\x00*.mrpack\x00CurseForge modpack (*.zip)\x00*.zip\x00"
 
 file_dialog :: proc(save: bool, default_name := "", filter := "Modrinth modpack (*.mrpack)\x00*.mrpack\x00", ext := "mrpack") -> (path: string, ok: bool) {
 	buf: [1024]u16

@@ -592,7 +592,8 @@ fn catalog_file<'a>(cat: &'a Catalog, sha1: &str) -> Option<(&'a CatalogProject,
 /// Re-identifies files against the demo catalog. Hashing is local and catalog lookups are in-memory.
 pub(crate) fn sync_catalog(cat: &Catalog, instance: &Instance) -> Result<ContentManifest> {
     let mut manifest = content::sync_local(instance)?;
-    for entry in &mut manifest.entries {
+    // Entries already linked (by a CurseForge app import, say) keep their project.
+    for entry in manifest.entries.iter_mut().filter(|e| e.project_id.is_none()) {
         if let Some((project, version, file)) = catalog_file(cat, &entry.sha1) {
             entry.project_id = Some(project.hit.project_id.clone());
             entry.version_id = Some(version.id.clone());
@@ -600,7 +601,7 @@ pub(crate) fn sync_catalog(cat: &Catalog, instance: &Instance) -> Result<Content
             entry.loaders = version.loaders.clone();
             entry.requires = content::required_dependencies(version);
             entry.title = project.hit.title.clone();
-            entry.url = Some(file.url.clone());
+            entry.url = (!file.url.is_empty()).then(|| file.url.clone());
             entry.icon_url = project.hit.icon_url.clone();
             entry.identified = true;
         }
@@ -1223,6 +1224,11 @@ fn generate_import_sources(paths: &Paths, cat: &Catalog) -> Result<()> {
     let cf = base.join("curseforge/minecraft/Instances/CurseForge Import");
     std::fs::create_dir_all(&cf)?;
     write_bytes(&cf.join("icon.png"), &icon_png(55, 64))?;
+    // The app records the CurseForge project and file behind each mod; import links the mod to that project.
+    let anvil = cat.project(CF_LIBRARY)?;
+    let anvil_version = pick(&compatible(anvil, &["forge"], Some("1.20.1"))).context("demo library has no 1.20.1 forge version")?;
+    let anvil_file = anvil_version.primary_file().context("demo library version has no file")?;
+    write_catalog_content(cat, &cf.join("mods"), CF_LIBRARY, "1.20.1", &["forge"])?;
     write_lines(&cf.join("minecraftinstance.json"), &[serde_json::to_string_pretty(&json!({
         "name": "CurseForge Import",
         "gameVersion": "1.20.1",
@@ -1230,7 +1236,12 @@ fn generate_import_sources(paths: &Paths, cat: &Catalog) -> Result<()> {
         "baseModLoader": {"name": "forge-47.4.28"},
         "isMemoryOverride": true,
         "allocatedMemory": 8192,
-        "javaArgsOverride": "-XX:+UseG1GC -Dcf=demo"
+        "javaArgsOverride": "-XX:+UseG1GC -Dcf=demo",
+        "installedAddons": [{
+            "addonID": curseforge::numeric_id(&anvil.hit.project_id)?,
+            "name": anvil.hit.title,
+            "installedFile": {"id": curseforge::numeric_id(&anvil_version.id)?, "fileName": anvil_file.filename, "displayName": anvil_version.version_number}
+        }]
     }))?])?;
     demo_game_bits(&cf)?;
     write_catalog_content(cat, &cf.join("mods"), "loom-api", "1.20.1", &["forge"])?;
@@ -2609,6 +2620,100 @@ mod tests {
         generate(&root, true).unwrap();
         std::fs::remove_file(root.join(MARKER)).unwrap();
         assert!(generate(&root, true).is_err(), "never replaces a folder without the marker");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn curseforge_demo_flows_work_offline() {
+        let root = std::env::temp_dir().join(format!("ferro-demo-cf-{}", uuid::Uuid::new_v4().simple()));
+        generate(&root, false).unwrap();
+        let paths = Paths { root: root.clone() };
+        let cat = Catalog::load(&paths).unwrap();
+        let silent: ProgressFn = std::sync::Arc::new(|_, _, _| {});
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+        // Search and lookups are per source.
+        let cf = cat.search(Source::Curseforge, "", "mod", Some("26.3"), &["fabric"], 0, 50);
+        assert!(cf.total_hits >= 3 && cf.hits.iter().all(|h| h.project_id.starts_with("cf:")), "{cf:?}");
+        assert!(cat.search(Source::Modrinth, "", "mod", None, &[], 0, 1000).hits.iter().all(|h| !h.project_id.starts_with("cf:")));
+        assert_eq!(cat.search(Source::Curseforge, "", "modpack", None, &[], 0, 20).total_hits, 2);
+        let anvil = cat.find_project(Source::Curseforge, CF_LIBRARY).unwrap();
+        let numeric = curseforge::numeric_id(&anvil.hit.project_id).unwrap().to_string();
+        assert_eq!(cat.find_project(Source::Curseforge, &numeric).unwrap().hit.slug, CF_LIBRARY);
+        assert!(cat.find_project(Source::Modrinth, CF_LIBRARY).is_err());
+        assert!(anvil.to_project().website.is_some());
+
+        // A mixed instance: CurseForge updates are found and applied like Modrinth ones.
+        let instances = instance::list(&paths).unwrap();
+        let mixed = instances.iter().find(|i| i.config.name == "Mixed Sources").expect("mixed instance");
+        let entries = content::list(mixed).entries;
+        assert!(entries.iter().any(|e| e.source() == Some(Source::Curseforge)) && entries.iter().any(|e| e.source() == Some(Source::Modrinth) && e.project_id.is_some()));
+        assert!(entries.iter().any(|e| e.project_id.as_deref() == Some(anvil.hit.project_id.as_str()) && e.dependency), "the CurseForge library came in as a dependency");
+        assert!(check_updates(&cat, mixed).unwrap().iter().any(|u| u.project_id.starts_with("cf:")));
+        rt.block_on(apply_updates_watched(&cat, &paths, mixed, &Watch::none(), &silent)).unwrap();
+        assert!(!check_updates(&cat, mixed).unwrap().iter().any(|u| u.project_id.starts_with("cf:")));
+
+        // The blocked project: without a folder to watch it fails with its page, and nothing changes.
+        let blocked = cat.project(BLOCKED_SLUG).unwrap();
+        let before = content::list(mixed).entries;
+        let err = rt.block_on(install_watched(&cat, &paths, mixed, BLOCKED_SLUG, None, true, &Watch::none())).unwrap_err().to_string();
+        assert!(err.contains("hand-delivered-") && err.contains("blocked"), "{err}");
+        assert_eq!(content::list(mixed).entries.len(), before.len());
+
+        // Cancelling while waiting leaves nothing behind.
+        let downloads = downloads_dir(&paths);
+        let mut watch = Watch::new(std::sync::Arc::new(|_, _| {}));
+        watch.dirs = vec![downloads.clone()];
+        watch.poll = Duration::from_millis(20);
+        let canceller = watch.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            canceller.cancel();
+        });
+        let err = rt.block_on(install_watched(&cat, &paths, mixed, BLOCKED_SLUG, None, true, &watch)).unwrap_err();
+        assert!(blocked::is_cancelled(&err), "{err:#}");
+        assert_eq!(content::list(mixed).entries.len(), before.len());
+        assert!(!std::fs::read_dir(mixed.game_dir().join("mods")).unwrap().flatten().any(|f| f.file_name().to_string_lossy().starts_with("hand-delivered")));
+
+        // "Downloading" it (copying from demo/blocked into the watched folder) lets the install finish.
+        let reports = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(usize, usize)>::new()));
+        let log = reports.clone();
+        let mut watch = Watch::new(std::sync::Arc::new(move |files: &[BlockedFile], _: &[PathBuf]| {
+            log.lock().unwrap().push((files.len(), files.iter().filter(|f| f.found).count()));
+        }));
+        watch.dirs = vec![downloads.clone()];
+        watch.poll = Duration::from_millis(20);
+        let (from, to) = (blocked_source_dir(&paths), downloads.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            for f in std::fs::read_dir(&from).unwrap().flatten().filter(|f| f.file_name().to_string_lossy().ends_with(".jar")) {
+                std::fs::copy(f.path(), to.join(f.file_name())).unwrap();
+            }
+        });
+        let manifest = rt.block_on(install_watched(&cat, &paths, mixed, BLOCKED_SLUG, None, true, &watch)).unwrap();
+        let entry = manifest.entries.iter().find(|e| e.project_id.as_deref() == Some(blocked.hit.project_id.as_str())).expect("blocked mod installed");
+        assert!(entry.url.is_none() && entry.path(&mixed.game_dir()).exists());
+        assert_eq!(*reports.lock().unwrap(), [(1, 0), (1, 1)]);
+        assert!(std::fs::read_dir(&downloads).unwrap().count() > 0, "the downloads folder is only read");
+
+        // The generated CurseForge pack is one version behind; its update adds the blocked file.
+        let frontier = instances.iter().find(|i| i.config.name == "Forgotten Frontier").expect("CurseForge pack instance");
+        assert!(frontier.config.modpack.as_ref().and_then(|m| m.project_id.as_deref()).is_some_and(curseforge::is_curseforge));
+        let update = check_modpack_update(&cat, frontier).unwrap().expect("pack update");
+        assert!(update.changes.iter().any(|c| c.action == ChangeAction::Add && c.path.contains("hand-delivered")), "{:?}", update.changes);
+        let updated = rt.block_on(apply_modpack_update_watched(&cat, &paths, frontier, &update.new_version_id, &watch, &silent)).unwrap();
+        assert!(content::list(&updated).entries.iter().any(|e| e.project_id.as_deref() == Some(blocked.hit.project_id.as_str())));
+
+        // CurseForge modpacks install from the catalog and import from a CurseForge zip.
+        let quest = rt.block_on(install_modpack_watched(&cat, &paths, "cobble-quest", None, &Watch::none(), &silent)).unwrap();
+        assert!(content::list(&quest).entries.iter().all(|e| e.source() == Some(Source::Curseforge)));
+        let zip = root.join("demo").join("cobble-quest-curseforge.zip");
+        let imported = rt.block_on(import_modpack_watched(&cat, &paths, &zip, &Watch::none(), &silent)).unwrap();
+        assert_eq!(imported.config.name, "Cobble Quest (zip)");
+        assert!(imported.game_dir().join("config/cobble-quest.toml").exists() && imported.game_dir().join("options.txt").exists());
+        let imported_entries = content::list(&imported).entries;
+        assert!(!imported_entries.is_empty() && imported_entries.iter().all(|e| e.source() == Some(Source::Curseforge) && e.version_id.is_some()));
+
         std::fs::remove_dir_all(root).unwrap();
     }
 
