@@ -696,7 +696,11 @@ async fn main() -> Result<()> {
         Cmd::Remove { instance, file, kind } => print_content(&core.remove_content(&instance, kind.into(), &file).await?),
         Cmd::Toggle { instance, file, kind, off } => print_content(&core.set_content_enabled(&instance, kind.into(), &file, !off).await?),
         Cmd::Updates { instance, apply, downloads } => {
-            let updates = core.check_updates(&instance).await?;
+            let check = core.check_updates(&instance).await?;
+            for warning in &check.warnings {
+                eprintln!("warning: {warning}");
+            }
+            let updates = check.updates;
             for u in &updates {
                 println!("{:<32} {} -> {}", u.title, u.current.as_deref().unwrap_or("?"), u.new_version_number);
             }
@@ -705,6 +709,9 @@ async fn main() -> Result<()> {
                 let report = core.apply_updates(&instance, &blocked_watch(downloads), &progress_bar()).await?;
                 for skipped in &report.skipped {
                     eprintln!("\nskipped {}: {}", skipped.title, skipped.reason);
+                }
+                for warning in &report.warnings {
+                    eprintln!("\nwarning: {warning}");
                 }
                 print_content(&report.manifest);
             }

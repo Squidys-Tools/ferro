@@ -376,6 +376,11 @@ impl CfFile {
         self.hashes.iter().find(|h| h.algo == 1).map(|h| h.value.to_ascii_lowercase()).filter(|h| h.len() == 40)
     }
 
+    /// CurseForge's MD5 (`algo` 2), which it publishes for files that have no SHA-1 too.
+    pub fn md5(&self) -> Option<String> {
+        self.hashes.iter().find(|h| h.algo == 2).map(|h| h.value.to_ascii_lowercase()).filter(|h| h.len() == 32)
+    }
+
     /// The download URL, or `None` when the author doesn't allow third-party downloads (or it points somewhere
     /// unexpected, which is treated the same way rather than trusted).
     pub fn url(&self) -> Option<&str> {
@@ -404,7 +409,7 @@ impl CfFile {
                 filename: self.file_name.clone(),
                 primary: true,
                 size: self.file_length,
-                hashes: Hashes { sha1: self.sha1().unwrap_or_default(), sha512: None },
+                hashes: Hashes { sha1: self.sha1().unwrap_or_default(), sha512: None, md5: self.md5() },
                 fingerprint: u32::try_from(self.file_fingerprint).ok(),
             }],
             dependencies: self

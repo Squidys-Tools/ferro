@@ -25,7 +25,8 @@ App :: struct {
 	menu_anchor:     Rect,
 	section:         Section,
 	status:          string,
-	status_queue:    [dynamic]string,
+	status_queue:    [dynamic]Queued_Status,
+	status_warning:  bool, // the current status toast is a warning (something partly failed), not a success
 	status_at:       time.Tick,
 	error:           string,
 	error_log:       string, // instance whose crash the error toast is about ("View log")

@@ -3,7 +3,7 @@
 //! `evaluate` is deliberately pure: the gatherer in `Core::launch_check` reads instance files, Java `release`
 //! files and Windows counters once, and every decision is tested here without touching the filesystem.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::Serialize;
@@ -82,6 +82,23 @@ pub struct ModFacts {
     /// Loaders recorded for the installed version. Empty means unknown (old manifests and local files).
     pub loaders: Vec<String>,
     pub requires: Vec<String>,
+    /// What the jar itself declares; read only when a requirement isn't met by project id (see `needs_jar_facts`).
+    pub jar: Option<JarFacts>,
+}
+
+/// Mod ids from a jar's own metadata. Project ids differ between Modrinth and CurseForge, mod ids don't.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JarFacts {
+    /// The jar's mod ids, `provides` aliases and bundled mods.
+    pub available: BTreeSet<String>,
+    /// Mod ids the jar needs; `None` when it declares no dependency section (nothing can be concluded).
+    pub requires: Option<BTreeSet<String>>,
+}
+
+impl From<crate::mod_ids::JarMods> for JarFacts {
+    fn from(m: crate::mod_ids::JarMods) -> Self {
+        Self { available: m.available().cloned().collect(), requires: m.requires }
+    }
 }
 
 impl ModFacts {
@@ -92,8 +109,22 @@ impl ModFacts {
             enabled: entry.enabled,
             loaders: entry.loaders.clone(),
             requires: entry.requires.clone(),
+            jar: None,
         })
     }
+}
+
+/// True when some enabled mod requires a project id that no enabled mod has. Only then are jars read, because a
+/// dependency recorded by one source (`cf:306612`) can be installed from the other (Modrinth's Fabric API).
+pub fn needs_jar_facts(mods: &[ModFacts], instance_loader: &Loader) -> bool {
+    let present: std::collections::HashSet<&str> = mods.iter().filter(|m| m.enabled).filter_map(|m| m.project_id.as_deref()).collect();
+    mods.iter().filter(|m| m.enabled).flat_map(|m| &m.requires).any(|r| !dependency_satisfied(instance_loader, r, &present))
+}
+
+/// A requirement the project ids don't satisfy still counts as met when the requiring jar names its dependencies and
+/// every one of them is provided by an enabled mod's jar.
+fn satisfied_by_jars(m: &ModFacts, available: &BTreeSet<&str>) -> bool {
+    m.jar.as_ref().and_then(|j| j.requires.as_ref()).is_some_and(|needed| needed.iter().all(|id| available.contains(id.as_str())))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,6 +324,8 @@ pub fn evaluate(facts: &LaunchFacts) -> LaunchCheck {
     }
 
     let present: std::collections::HashSet<&str> = enabled_mods.iter().filter_map(|m| m.project_id.as_deref()).collect();
+    let available_mod_ids: BTreeSet<&str> =
+        enabled_mods.iter().filter_map(|m| m.jar.as_ref()).flat_map(|j| j.available.iter().map(String::as_str)).collect();
     let mut names: std::collections::HashMap<&str, &str> = facts.project_names.iter().map(|(id, name)| (id.as_str(), name.as_str())).collect();
     for m in &facts.mods {
         if let Some(id) = m.project_id.as_deref() {
@@ -301,6 +334,9 @@ pub fn evaluate(facts: &LaunchFacts) -> LaunchCheck {
     }
     let mut missing: BTreeMap<&str, Vec<&ModFacts>> = BTreeMap::new();
     for m in &enabled_mods {
+        if satisfied_by_jars(m, &available_mod_ids) {
+            continue;
+        }
         for required in m.requires.iter().filter(|r| !dependency_satisfied(&facts.instance_loader, r, &present)) {
             missing.entry(required.as_str()).or_default().push(m);
         }
@@ -380,6 +416,7 @@ mod tests {
                 enabled,
                 loaders: vec!["fabric".into()],
                 requires: vec![],
+                jar: None,
             })
             .collect()
     }
@@ -483,8 +520,8 @@ mod tests {
     fn missing_dependencies_block_and_disabled_entries_do_not_count() {
         let mut f = facts();
         f.mods = vec![
-            ModFacts { title: "Dependent".into(), project_id: Some("dependent".into()), enabled: true, loaders: vec!["fabric".into()], requires: vec!["library".into()] },
-            ModFacts { title: "Library".into(), project_id: Some("library".into()), enabled: false, loaders: vec!["fabric".into()], requires: vec![] },
+            ModFacts { title: "Dependent".into(), project_id: Some("dependent".into()), enabled: true, loaders: vec!["fabric".into()], requires: vec!["library".into()], jar: None },
+            ModFacts { title: "Library".into(), project_id: Some("library".into()), enabled: false, loaders: vec!["fabric".into()], requires: vec![], jar: None },
         ];
         let p = problem(&f, CheckId::MissingModDependency).unwrap();
         assert_eq!(p.severity, Severity::Blocking);
@@ -499,7 +536,7 @@ mod tests {
     fn missing_dependencies_are_grouped_by_required_project() {
         let mut f = facts();
         for title in ["One", "Two"] {
-            f.mods.push(ModFacts { title: title.into(), project_id: Some(title.to_lowercase()), enabled: true, loaders: vec!["fabric".into()], requires: vec!["library".into()] });
+            f.mods.push(ModFacts { title: title.into(), project_id: Some(title.to_lowercase()), enabled: true, loaders: vec!["fabric".into()], requires: vec!["library".into()], jar: None });
         }
         let check = evaluate(&f);
         let matches: Vec<_> = check.problems.iter().filter(|p| p.id == CheckId::MissingModDependency).collect();
@@ -509,12 +546,46 @@ mod tests {
 
 
     #[test]
+    fn a_dependency_installed_from_the_other_source_is_found_by_mod_id() {
+        let jar = |available: &[&str], requires: Option<&[&str]>| {
+            Some(JarFacts {
+                available: available.iter().map(|s| s.to_string()).collect(),
+                requires: requires.map(|r| r.iter().map(|s| s.to_string()).collect()),
+            })
+        };
+        let mut f = facts();
+        // A CurseForge mod records CurseForge's Fabric API project; Fabric API came from Modrinth.
+        f.mods = vec![
+            ModFacts { title: "CF Mod".into(), project_id: Some("cf:1".into()), enabled: true, loaders: vec!["fabric".into()], requires: vec!["cf:306612".into()], jar: None },
+            ModFacts { title: "Fabric API".into(), project_id: Some("P7dR8mSH".into()), enabled: true, loaders: vec!["fabric".into()], requires: vec![], jar: None },
+        ];
+        assert!(needs_jar_facts(&f.mods, &f.instance_loader));
+        assert!(problem(&f, CheckId::MissingModDependency).is_some(), "without jar facts only project ids count");
+
+        f.mods[0].jar = jar(&["cf_mod"], Some(&["fabric-api"]));
+        f.mods[1].jar = jar(&["fabric-api", "fabric"], None);
+        assert!(problem(&f, CheckId::MissingModDependency).is_none(), "the jar's fabric-api is installed");
+
+        // Disabled, or a jar that needs something nobody provides, or a jar without a dependency list: still missing.
+        f.mods[1].enabled = false;
+        assert!(problem(&f, CheckId::MissingModDependency).is_some());
+        f.mods[1].enabled = true;
+        f.mods[0].jar = jar(&["cf_mod"], Some(&["fabric-api", "cloth-config"]));
+        assert!(problem(&f, CheckId::MissingModDependency).is_some());
+        f.mods[0].jar = jar(&["cf_mod"], None);
+        assert!(problem(&f, CheckId::MissingModDependency).is_some());
+
+        f.mods[0].requires = vec!["P7dR8mSH".into()];
+        assert!(!needs_jar_facts(&f.mods, &f.instance_loader), "met by project id: no jars are read");
+    }
+
+    #[test]
     fn quilted_fabric_api_satisfies_fabric_api_only_on_quilt() {
         let mut f = facts();
         f.instance_loader = Loader::Quilt { version: "0.30.2".into() };
         f.mods = vec![
-            ModFacts { title: "Dependent".into(), project_id: Some("dependent".into()), enabled: true, loaders: vec!["quilt".into()], requires: vec!["P7dR8mSH".into()] },
-            ModFacts { title: "Quilted Fabric API".into(), project_id: Some("qvIfYCYJ".into()), enabled: true, loaders: vec!["quilt".into()], requires: vec![] },
+            ModFacts { title: "Dependent".into(), project_id: Some("dependent".into()), enabled: true, loaders: vec!["quilt".into()], requires: vec!["P7dR8mSH".into()], jar: None },
+            ModFacts { title: "Quilted Fabric API".into(), project_id: Some("qvIfYCYJ".into()), enabled: true, loaders: vec!["quilt".into()], requires: vec![], jar: None },
         ];
         assert!(problem(&f, CheckId::MissingModDependency).is_none(), "QSL implements Fabric API on Quilt");
 
@@ -529,7 +600,7 @@ mod tests {
     #[test]
     fn loader_mismatch_is_a_warning_and_unknown_loaders_are_ignored() {
         let mut f = facts();
-        f.mods = vec![ModFacts { title: "Forge Only".into(), project_id: Some("forge-only".into()), enabled: true, loaders: vec!["forge".into()], requires: vec![] }];
+        f.mods = vec![ModFacts { title: "Forge Only".into(), project_id: Some("forge-only".into()), enabled: true, loaders: vec!["forge".into()], requires: vec![], jar: None }];
         let p = problem(&f, CheckId::ModLoaderMismatch).unwrap();
         assert_eq!(p.severity, Severity::Warning);
 
@@ -547,7 +618,7 @@ mod tests {
     fn vanilla_never_matches_a_recorded_mod_loader() {
         let mut f = facts();
         f.instance_loader = Loader::Vanilla;
-        f.mods = vec![ModFacts { title: "Fabric Only".into(), project_id: Some("fabric-only".into()), enabled: true, loaders: vec!["fabric".into()], requires: vec![] }];
+        f.mods = vec![ModFacts { title: "Fabric Only".into(), project_id: Some("fabric-only".into()), enabled: true, loaders: vec!["fabric".into()], requires: vec![], jar: None }];
         assert_eq!(problem(&f, CheckId::ModLoaderMismatch).unwrap().severity, Severity::Warning);
     }
 
@@ -556,7 +627,7 @@ mod tests {
     fn neoforge_accepts_forge_mods_only_on_minecraft_1_20_1() {
         let mut f = facts();
         f.instance_loader = Loader::NeoForge { version: "47.1.0".into() };
-        f.mods = vec![ModFacts { title: "Forge Only".into(), project_id: Some("forge-only".into()), enabled: true, loaders: vec!["forge".into()], requires: vec![] }];
+        f.mods = vec![ModFacts { title: "Forge Only".into(), project_id: Some("forge-only".into()), enabled: true, loaders: vec!["forge".into()], requires: vec![], jar: None }];
 
         f.minecraft = "1.20.1".into();
         assert!(problem(&f, CheckId::ModLoaderMismatch).is_none());

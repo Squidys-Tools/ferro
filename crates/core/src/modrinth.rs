@@ -83,6 +83,9 @@ pub struct VersionFile {
 pub struct Hashes {
     pub sha1: String,
     pub sha512: Option<String>,
+    /// CurseForge publishes MD5 (and not always SHA-1); used to verify files it won't let us download.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md5: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

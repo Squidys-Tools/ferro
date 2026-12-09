@@ -136,6 +136,47 @@ pub struct SkippedUpdate {
 pub struct UpdateReport {
     pub manifest: ContentManifest,
     pub skipped: Vec<SkippedUpdate>,
+    /// Sources that couldn't be checked (their updates weren't applied); the others were.
+    pub warnings: Vec<String>,
+}
+
+/// Available updates, plus a warning for each source that couldn't be checked. One source failing (CurseForge down,
+/// its key refused) doesn't hide the other's results.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct UpdateCheck {
+    pub updates: Vec<Update>,
+    pub warnings: Vec<String>,
+}
+
+pub(crate) fn source_warning(source: Source, err: &anyhow::Error) -> String {
+    let name = match source {
+        Source::Modrinth => "Modrinth",
+        Source::Curseforge => "CurseForge",
+    };
+    format!("Couldn't check {name} for updates: {err:#}")
+}
+
+/// Merges per-source results. Fails only when every source that had something to check failed.
+pub(crate) fn combine_update_results(results: Vec<(Source, Result<Vec<Update>>)>) -> Result<UpdateCheck> {
+    let mut check = UpdateCheck::default();
+    let mut first_err = None;
+    let mut any_ok = false;
+    for (source, result) in results {
+        match result {
+            Ok(updates) => {
+                any_ok = true;
+                check.updates.extend(updates);
+            }
+            Err(e) => {
+                check.warnings.push(source_warning(source, &e));
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    match first_err {
+        Some(e) if !any_ok => Err(e),
+        _ => Ok(check),
+    }
 }
 
 pub fn store_path(paths: &Paths, sha1: &str) -> PathBuf {
@@ -275,7 +316,70 @@ fn ensure_not_conflicted(entry: &ContentEntry) -> Result<()> {
 }
 
 pub(crate) fn is_content_conflict(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<ContentConflictError>().is_some()
+    err.downcast_ref::<ContentConflictError>().is_some() || err.downcast_ref::<DuplicateModError>().is_some()
+}
+
+/// The mod being installed is already in the instance as another project (usually the same mod from the other
+/// source): both jars declare the same mod id, and loading two copies crashes the game.
+#[derive(Debug)]
+pub struct DuplicateModError {
+    pub title: String,
+    pub existing_file: String,
+    pub existing_source: Option<Source>,
+}
+
+impl std::fmt::Display for DuplicateModError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let from = match self.existing_source {
+            Some(Source::Modrinth) => "from Modrinth",
+            Some(Source::Curseforge) => "from CurseForge",
+            None => "as a local file",
+        };
+        write!(f, "{} is already installed {from} ({}); remove that copy first to switch", self.title, self.existing_file)
+    }
+}
+
+impl std::error::Error for DuplicateModError {}
+
+/// What to do with planned mods whose jars declare a mod id an installed (enabled) entry of another project already
+/// has: a dependency is satisfied by that entry instead, and anything the user asked for is refused.
+pub(crate) enum Duplicate {
+    /// Satisfied by the installed entry with this project id (`None` for a local file).
+    UseInstalled(Option<String>),
+    Refuse(DuplicateModError),
+}
+
+/// Compares mod ids from the planned files in the store with the installed mods' jars (entries being replaced by the
+/// plan don't count). Returns one decision per planned file that duplicates something.
+pub(crate) fn find_duplicates(
+    installed: &[ContentEntry],
+    game: &Path,
+    planned: &[(String, ContentKind, PathBuf, bool, String)],
+) -> Vec<(usize, Duplicate)> {
+    let replacing: HashSet<&str> = planned.iter().map(|p| p.0.as_str()).collect();
+    let installed_ids: Vec<(&ContentEntry, crate::mod_ids::JarMods)> = installed
+        .iter()
+        .filter(|e| e.kind == ContentKind::Mod && e.enabled && e.project_id.as_deref().is_none_or(|p| !replacing.contains(p)))
+        .map(|e| (e, crate::mod_ids::read(&e.path(game))))
+        .filter(|(_, m)| !m.is_empty())
+        .collect();
+    let mut out = Vec::new();
+    for (i, (_, kind, file, dependency, title)) in planned.iter().enumerate() {
+        if *kind != ContentKind::Mod || installed_ids.is_empty() {
+            continue;
+        }
+        let mods = crate::mod_ids::read(file);
+        let Some((existing, _)) = installed_ids.iter().find(|(_, m)| !m.ids.is_disjoint(&mods.ids)) else { continue };
+        out.push((
+            i,
+            if *dependency {
+                Duplicate::UseInstalled(existing.project_id.clone())
+            } else {
+                Duplicate::Refuse(DuplicateModError { title: title.clone(), existing_file: existing.file_name.clone(), existing_source: existing.source() })
+            },
+        ));
+    }
+    out
 }
 
 fn place_on_disk(entry: &mut ContentEntry, disk: &DiskFile, sha1: Option<&str>, keep_identity: bool) {
@@ -670,13 +774,18 @@ async fn modrinth_aliases(src: &Sources<'_>, manifest: &ContentManifest) -> Hash
     entries.into_iter().filter_map(|(i, e)| found.get(&e.sha1).map(|v| (v.project_id.clone(), i))).collect()
 }
 
-/// Downloads a file whose source publishes no SHA-1 and moves it into the store under the hash it turns out to have.
-async fn fetch_unhashed(http: &reqwest::Client, paths: &Paths, url: &str, size: u64, progress: &ProgressFn) -> Result<String> {
+/// Downloads a file whose source publishes no SHA-1 and moves it into the store under the hash it turns out to have,
+/// after checking its size and whatever else the source publishes (CurseForge's fingerprint and MD5).
+async fn fetch_unhashed(http: &reqwest::Client, paths: &Paths, f: &Fetch, progress: &ProgressFn) -> Result<String> {
     let incoming = paths.root.join("store").join("incoming").join(uuid::Uuid::new_v4().simple().to_string());
-    let item = Download { url: url.to_string(), path: incoming.clone(), sha1: None, sha512: None, size: Some(size), max_size: None };
+    let item = Download { url: f.url.clone(), path: incoming.clone(), sha1: None, sha512: None, size: Some(f.size), max_size: None };
     download::ensure_all(http, "downloading", vec![item], Verify::Hash, 1, progress).await?;
-    let paths = paths.clone();
+    let (paths, f) = (paths.clone(), f.clone());
     tokio::task::spawn_blocking(move || {
+        if let Err(e) = check_unhashed(&incoming, &f) {
+            let _ = std::fs::remove_file(&incoming);
+            return Err(e);
+        }
         let sha1 = download::sha1_file(&incoming)?;
         let dest = store_path(&paths, &sha1);
         if dest.is_file() {
@@ -690,6 +799,22 @@ async fn fetch_unhashed(http: &reqwest::Client, paths: &Paths, url: &str, size: 
     .await?
 }
 
+/// Checks a downloaded file that has no published SHA-1 against its size, fingerprint and MD5 (whichever are known).
+fn check_unhashed(path: &Path, f: &Fetch) -> Result<()> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let name = f.url.rsplit('/').next().unwrap_or(&f.url);
+    if bytes.len() as u64 != f.size {
+        bail!("{name} is {} bytes, but its source says {}", bytes.len(), f.size);
+    }
+    if f.fingerprint.is_some_and(|fp| curseforge::fingerprint(&bytes) != fp) {
+        bail!("{name} doesn't match the fingerprint its source publishes");
+    }
+    if f.md5.as_ref().is_some_and(|md5| !md5.eq_ignore_ascii_case(&blocked::md5_hex(&bytes))) {
+        bail!("{name} doesn't match the MD5 its source publishes");
+    }
+    Ok(())
+}
+
 /// One file to put in the store.
 #[derive(Debug, Clone)]
 pub(crate) struct Fetch {
@@ -698,38 +823,44 @@ pub(crate) struct Fetch {
     /// Empty when the source publishes none; the file is then stored under the hash it turns out to have.
     pub sha1: String,
     pub sha512: Option<String>,
+    /// Published by CurseForge; checked when there is no SHA-1.
+    pub md5: Option<String>,
+    /// CurseForge's fingerprint; checked when there is no SHA-1.
+    pub fingerprint: Option<u32>,
     pub size: u64,
     pub blocked: Option<BlockedFile>,
 }
 
-/// Puts every file in the store and returns their SHA-1s, in order. Files a source won't let us download are waited
-/// for (see `blocked`) after everything else is fetched, and nothing touches the instance until all are present.
+/// Puts every file in the store and returns their SHA-1s, in order. Files a source won't let us download must already
+/// be available (see `blocked::take`); otherwise this stops with `blocked::NeedFiles` before downloading anything,
+/// and the core waits for them without holding its locks and runs the whole operation again.
 pub(crate) async fn fetch_all(src: &Sources<'_>, paths: &Paths, files: Vec<Fetch>, progress: &ProgressFn) -> Result<Vec<String>> {
     let mut hashes: Vec<String> = files.iter().map(|f| f.sha1.clone()).collect();
     let (mut downloads, mut unhashed, mut blocked) = (Vec::new(), Vec::new(), Vec::new());
     for (i, f) in files.into_iter().enumerate() {
         if f.url.is_empty() {
-            // Already in the store from an earlier manual download (another instance uses it): nothing to wait for.
-            if !f.sha1.is_empty() && store_path(paths, &f.sha1).is_file() {
-                continue;
+            let mut b = f.blocked.ok_or_else(|| anyhow!("a file has no download"))?;
+            if b.sha1.is_none() && !f.sha1.is_empty() {
+                b.sha1 = Some(f.sha1);
             }
-            blocked.push((i, f.blocked.ok_or_else(|| anyhow!("a file has no download"))?));
+            blocked.push((i, b));
         } else if f.sha1.is_empty() {
-            unhashed.push((i, f.url, f.size));
+            unhashed.push((i, f));
         } else {
             downloads.push(Download { url: f.url, path: store_path(paths, &f.sha1), sha1: Some(f.sha1), sha512: f.sha512, size: Some(f.size), max_size: None });
         }
     }
-    download::ensure_all(src.http, "downloading", downloads, Verify::Hash, 16, progress).await?;
-    for (i, url, size) in unhashed {
-        hashes[i] = fetch_unhashed(src.http, paths, &url, size, progress).await?;
-    }
     if !blocked.is_empty() {
-        let (indexes, mut wanted): (Vec<usize>, Vec<BlockedFile>) = blocked.into_iter().unzip();
-        let found = blocked::acquire(paths, &mut wanted, src.watch).await?;
+        let (indexes, wanted): (Vec<usize>, Vec<BlockedFile>) = blocked.into_iter().unzip();
+        let (paths_owned, watch) = (paths.clone(), src.watch.clone());
+        let found = tokio::task::spawn_blocking(move || blocked::take(&paths_owned, &wanted, &watch)).await??;
         for (i, sha1) in indexes.into_iter().zip(found) {
             hashes[i] = sha1;
         }
+    }
+    download::ensure_all(src.http, "downloading", downloads, Verify::Hash, 16, progress).await?;
+    for (i, f) in unhashed {
+        hashes[i] = fetch_unhashed(src.http, paths, &f, progress).await?;
     }
     Ok(hashes)
 }
@@ -752,12 +883,21 @@ impl Fetch {
                 file_name: f.filename.clone(),
                 size: f.size,
                 sha1: (!f.hashes.sha1.is_empty()).then(|| f.hashes.sha1.clone()),
+                md5: f.hashes.md5.clone(),
                 fingerprint: f.fingerprint,
                 page_url: format!("{site}/files/{file_id}"),
                 found: false,
             }
         });
-        Self { url: f.url.clone(), sha1: f.hashes.sha1.clone(), sha512: f.hashes.sha512.clone(), size: f.size, blocked }
+        Self {
+            url: f.url.clone(),
+            sha1: f.hashes.sha1.clone(),
+            sha512: f.hashes.sha512.clone(),
+            md5: f.hashes.md5.clone(),
+            fingerprint: f.fingerprint,
+            size: f.size,
+            blocked,
+        }
     }
 }
 
@@ -867,7 +1007,49 @@ pub async fn install(
     }
 
     let fetches = planned.iter().map(|p| Fetch::of_version(&p.version, &p.title, p.website.as_deref())).collect::<Result<Vec<_>>>()?;
-    let hashes = fetch_all(src, paths, fetches, progress).await?;
+    let mut hashes = fetch_all(src, paths, fetches, progress).await?;
+
+    // The same mod from another project (the other source, usually) is recognised by the mod id inside the jars, even
+    // when the files differ: a dependency is satisfied by the installed copy, a mod the user asked for is refused.
+    let probe: Vec<(String, ContentKind, PathBuf, bool, String)> = planned
+        .iter()
+        .zip(&hashes)
+        .map(|(p, sha1)| (p.version.project_id.clone(), p.kind, store_path(paths, sha1), p.dependency, p.title.clone()))
+        .collect();
+    let (entries, game_dir) = (manifest.entries.clone(), game.clone());
+    let duplicates = tokio::task::spawn_blocking(move || find_duplicates(&entries, &game_dir, &probe)).await?;
+    let mut skip = HashSet::new();
+    for (i, decision) in duplicates {
+        match decision {
+            Duplicate::Refuse(e) => return Err(e.into()),
+            Duplicate::UseInstalled(installed) => {
+                let id = planned[i].version.project_id.clone();
+                for p in planned.iter_mut().filter(|p| p.requires.contains(&id)) {
+                    p.requires.retain(|r| r != &id);
+                    if let Some(installed) = &installed
+                        && !p.requires.contains(installed)
+                    {
+                        p.requires.push(installed.clone());
+                    }
+                }
+                skip.insert(i);
+            }
+        }
+    }
+    if !skip.is_empty() {
+        let mut i = 0;
+        planned.retain(|_| {
+            let keep = !skip.contains(&i);
+            i += 1;
+            keep
+        });
+        let mut i = 0;
+        hashes.retain(|_| {
+            let keep = !skip.contains(&i);
+            i += 1;
+            keep
+        });
+    }
 
     for (p, sha1) in planned.into_iter().zip(hashes) {
         let file = p.version.primary_file().expect("checked above");
@@ -978,13 +1160,20 @@ pub(crate) fn version_is_newer(versions: &[Version], current_id: &str, candidate
     !candidate.date_published.is_empty() && candidate.date_published > current.date_published
 }
 
-pub async fn check_updates(src: &Sources<'_>, instance: &Instance) -> Result<Vec<Update>> {
+pub async fn check_updates(src: &Sources<'_>, instance: &Instance) -> Result<UpdateCheck> {
     let manifest = sync(src, instance).await?;
-    let mut updates = modrinth_updates(src, instance, &manifest).await?;
-    if let Some(cf) = src.cf {
-        updates.extend(curseforge_updates(cf, instance, &manifest).await?);
+    let mut results = Vec::new();
+    if manifest.entries.iter().any(|e| e.source() == Some(Source::Modrinth)) {
+        results.push((Source::Modrinth, modrinth_updates(src, instance, &manifest).await));
     }
-    Ok(updates)
+    if manifest.entries.iter().any(|e| e.source() == Some(Source::Curseforge)) {
+        let cf = match src.curseforge() {
+            Ok(cf) => curseforge_updates(cf, instance, &manifest).await,
+            Err(e) => Err(e),
+        };
+        results.push((Source::Curseforge, cf));
+    }
+    combine_update_results(results)
 }
 
 async fn modrinth_updates(src: &Sources<'_>, instance: &Instance, manifest: &ContentManifest) -> Result<Vec<Update>> {
@@ -1092,7 +1281,7 @@ async fn curseforge_updates(cf: &curseforge::CurseForge, instance: &Instance, ma
 
 /// Applies every available update (new required dependencies come along too).
 pub async fn apply_updates(src: &Sources<'_>, paths: &Paths, instance: &Instance, progress: &ProgressFn) -> Result<UpdateReport> {
-    let updates = check_updates(src, instance).await?;
+    let UpdateCheck { updates, warnings } = check_updates(src, instance).await?;
     let total = updates.len() as u64;
     let mut skipped = Vec::new();
     for (i, u) in updates.iter().enumerate() {
@@ -1121,7 +1310,7 @@ pub async fn apply_updates(src: &Sources<'_>, paths: &Paths, instance: &Instance
     }
     progress("updating", total, total);
     let manifest = sync(src, instance).await?;
-    Ok(UpdateReport { manifest, skipped })
+    Ok(UpdateReport { manifest, skipped, warnings })
 }
 
 /// Forgets the manifest entries for instance-relative paths (for example `mods/a.jar`), so the next sync
@@ -1401,6 +1590,120 @@ mod tests {
         let names: Vec<_> = after.entries.iter().map(|e| e.file_name.as_str()).collect();
         assert_eq!(names, ["mine.jar"], "sodium and lib were only there for iris");
         assert!(!mods.join("sodium.jar").exists() && !mods.join("lib.jar").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn update(project: &str) -> Update {
+        Update {
+            file_name: format!("{project}.jar"),
+            title: project.into(),
+            kind: ContentKind::Mod,
+            project_id: project.into(),
+            current: None,
+            new_version_id: format!("{project}-2"),
+            new_version_number: "2".into(),
+            duplicate_disabled: false,
+        }
+    }
+
+    #[test]
+    fn one_source_failing_keeps_the_other_sources_updates() {
+        let check = combine_update_results(vec![
+            (Source::Modrinth, Ok(vec![update("sodium")])),
+            (Source::Curseforge, Err(anyhow!("CurseForge returned 403 Forbidden"))),
+        ])
+        .unwrap();
+        assert_eq!(check.updates.iter().map(|u| u.project_id.as_str()).collect::<Vec<_>>(), ["sodium"]);
+        assert_eq!(check.warnings, ["Couldn't check CurseForge for updates: CurseForge returned 403 Forbidden"]);
+
+        // Every source failing is still an error (offline), and nothing to check is an empty result.
+        let err = combine_update_results(vec![(Source::Modrinth, Err(anyhow!("offline"))), (Source::Curseforge, Err(anyhow!("down")))]).unwrap_err();
+        assert_eq!(err.to_string(), "offline");
+        let none = combine_update_results(vec![]).unwrap();
+        assert!(none.updates.is_empty() && none.warnings.is_empty());
+    }
+
+    #[test]
+    fn a_refused_curseforge_key_fails_only_the_curseforge_check() {
+        let (base, _) = crate::curseforge::tests::mock(|_, _, _| (403, "{}".into()));
+        let cf = crate::curseforge::CurseForge::with_base("refused", &base);
+        let dir = std::env::temp_dir().join(format!("ferro-cf-updates-{}", uuid::Uuid::new_v4().simple()));
+        let inst = instance(&dir);
+        let manifest = ContentManifest { entries: vec![entry("cf.jar", "cf:10", false, &[]), entry("mr.jar", "sodium", false, &[])], ..Default::default() };
+        let cf_result = crate::curseforge::tests::run(curseforge_updates(&cf, &inst, &manifest));
+        assert!(cf_result.is_err());
+        let check = combine_update_results(vec![(Source::Modrinth, Ok(vec![update("sodium")])), (Source::Curseforge, cf_result)]).unwrap();
+        assert_eq!(check.updates.len(), 1);
+        assert!(check.warnings[0].starts_with("Couldn't check CurseForge for updates"), "{:?}", check.warnings);
+    }
+
+    #[test]
+    fn files_without_a_published_sha1_are_checked_against_size_fingerprint_and_md5() {
+        let dir = std::env::temp_dir().join(format!("ferro-unhashed-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("file.jar");
+        let bytes = b"curseforge file without sha1".to_vec();
+        std::fs::write(&path, &bytes).unwrap();
+        let good = Fetch {
+            url: "https://edge.forgecdn.net/files/1/2/file.jar".into(),
+            sha1: String::new(),
+            sha512: None,
+            md5: Some(blocked::md5_hex(&bytes)),
+            fingerprint: Some(curseforge::fingerprint(&bytes)),
+            size: bytes.len() as u64,
+            blocked: None,
+        };
+        check_unhashed(&path, &good).unwrap();
+        let bad = |f: Fetch| check_unhashed(&path, &f).unwrap_err().to_string();
+        assert!(bad(Fetch { size: good.size + 1, ..good.clone() }).contains("bytes"));
+        assert!(bad(Fetch { fingerprint: Some(good.fingerprint.unwrap() ^ 1), ..good.clone() }).contains("fingerprint"));
+        assert!(bad(Fetch { md5: Some(blocked::md5_hex(b"other")), ..good.clone() }).contains("MD5"));
+        // Nothing published beyond the size: the size still has to match.
+        check_unhashed(&path, &Fetch { md5: None, fingerprint: None, ..good.clone() }).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_same_mod_from_another_project_is_found_by_its_jar_mod_id() {
+        let dir = std::env::temp_dir().join(format!("ferro-dup-{}", uuid::Uuid::new_v4().simple()));
+        let game = dir.join("minecraft");
+        std::fs::create_dir_all(game.join("mods")).unwrap();
+        let jar = |id: &str, version: &str| crate::mod_ids::tests::jar(&[("fabric.mod.json", format!(r#"{{"id":"{id}","version":"{version}"}}"#).as_bytes())]);
+        // Modrinth's Sodium is installed; CurseForge's Sodium is a different build of the same mod.
+        std::fs::write(game.join("mods/sodium-mr.jar"), jar("sodium", "0.6.1")).unwrap();
+        std::fs::write(game.join("mods/other.jar"), jar("other", "1")).unwrap();
+        let installed = vec![entry("sodium-mr.jar", "AANobbMI", false, &[]), entry("other.jar", "other", false, &[])];
+        let incoming = dir.join("incoming");
+        std::fs::create_dir_all(&incoming).unwrap();
+        std::fs::write(incoming.join("cf-sodium"), jar("sodium", "0.6.0")).unwrap();
+        std::fs::write(incoming.join("cf-new"), jar("brand_new", "1")).unwrap();
+        let plan = |dependency: bool| {
+            vec![
+                ("cf:394468".to_string(), ContentKind::Mod, incoming.join("cf-sodium"), dependency, "Sodium".to_string()),
+                ("cf:1".to_string(), ContentKind::Mod, incoming.join("cf-new"), false, "Brand New".to_string()),
+            ]
+        };
+
+        let found = find_duplicates(&installed, &game, &plan(false));
+        assert_eq!(found.len(), 1);
+        match &found[0] {
+            (0, Duplicate::Refuse(e)) => {
+                let text = e.to_string();
+                assert!(text.contains("Sodium is already installed from Modrinth (sodium-mr.jar)"), "{text}");
+                assert!(is_content_conflict(&anyhow::Error::from(DuplicateModError { title: e.title.clone(), existing_file: e.existing_file.clone(), existing_source: e.existing_source })));
+            }
+            _ => panic!("the user's own pick is refused"),
+        }
+        assert!(matches!(find_duplicates(&installed, &game, &plan(true)).as_slice(), [(0, Duplicate::UseInstalled(Some(id)))] if id == "AANobbMI"));
+
+        // Replacing the installed project itself (an update) and a disabled copy don't count.
+        let mut replacing = plan(false);
+        replacing[0].0 = "AANobbMI".into();
+        assert!(find_duplicates(&installed, &game, &replacing).is_empty());
+        let mut disabled = installed.clone();
+        disabled[0].enabled = false;
+        std::fs::rename(game.join("mods/sodium-mr.jar"), game.join("mods/sodium-mr.jar.disabled")).unwrap();
+        assert!(find_duplicates(&disabled, &game, &plan(false)).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -530,6 +530,7 @@ new_instance_next :: proc() {
 	case .Import:
 		if app.import_path != "" {
 			// A dropped .mrpack still uses the direct modpack import flow.
+			if op_busy("importing a modpack") {return}
 			close_dialog()
 			path := strings.clone(app.import_path, context.temp_allocator)
 			replace(&app.import_path, "")

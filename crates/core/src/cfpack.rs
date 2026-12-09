@@ -162,11 +162,20 @@ pub(crate) async fn resolve(cf: &CurseForge, manifest: &Manifest, archive: &Path
             file_name: file.file_name.clone(),
             size: file.file_length,
             sha1: sha1.clone(),
+            md5: file.md5(),
             fingerprint: u32::try_from(file.file_fingerprint).ok(),
             page_url: project.map_or_else(|| format!("https://www.curseforge.com/projects/{}", w.project_id), |m| m.file_page(w.file_id)),
             found: false,
         });
-        let fetch = Fetch { url: file.url().unwrap_or_default().to_string(), sha1: sha1.clone().unwrap_or_default(), sha512: None, size: file.file_length, blocked };
+        let fetch = Fetch {
+            url: file.url().unwrap_or_default().to_string(),
+            sha1: sha1.clone().unwrap_or_default(),
+            sha512: None,
+            md5: file.md5(),
+            fingerprint: u32::try_from(file.file_fingerprint).ok(),
+            size: file.file_length,
+            blocked,
+        };
         version.name = title;
         out.push(PackFile { path, key: sha1.unwrap_or_else(|| prefixed(w.file_id)), project: Some(prefixed(w.project_id)), identity: Some(version), fetch });
     }

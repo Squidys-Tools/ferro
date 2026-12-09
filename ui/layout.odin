@@ -91,28 +91,34 @@ open_browse :: proc(kind: int, target := "") {
 	navigate(.Browse)
 }
 
-set_status :: proc(text: string) {
+Queued_Status :: struct {
+	text:    string,
+	warning: bool,
+}
+
+set_status :: proc(text: string, warning := false) {
 	replace(&app.status, text)
+	app.status_warning = warning
 	app.status_at = time.tick_now()
 	// Wake up once more to hide the toast again.
 	win.SetTimer(app.hwnd, 1, STATUS_SECONDS * 1000 + 50, nil)
 }
 
 // Drops can install several files in one gesture; each result gets its own toast instead of overwriting the last.
-queue_status :: proc(text: string) {
+queue_status :: proc(text: string, warning := false) {
 	if app.status == "" || time.duration_seconds(time.tick_since(app.status_at)) >= STATUS_SECONDS {
-		set_status(text)
+		set_status(text, warning)
 		return
 	}
-	append(&app.status_queue, strings.clone(text))
+	append(&app.status_queue, Queued_Status{strings.clone(text), warning})
 }
 
 advance_status_queue :: proc() {
 	if app.status == "" || len(app.status_queue) == 0 || time.duration_seconds(time.tick_since(app.status_at)) < STATUS_SECONDS {return}
 	next := app.status_queue[0]
 	ordered_remove(&app.status_queue, 0)
-	set_status(next)
-	delete(next)
+	set_status(next.text, next.warning)
+	delete(next.text)
 }
 
 frame :: proc(sync_interval: u32 = 1) {
@@ -573,7 +579,11 @@ toasts :: proc(W, H, pad: f32) {
 	if app.status != "" && time.duration_seconds(time.tick_since(app.status_at)) < STATUS_SECONDS {
 		lines := wrap_text(&fonts.body, app.status, w - 60 * s, 2)
 		r := toast(x, &y, w, len(lines))
-		glyph(g, .Check, r.x + 22 * s, r.y + r.h / 2, c.success)
+		if app.status_warning {
+			glyph(g, .Warning, r.x + 22 * s, r.y + r.h / 2, c.warning)
+		} else {
+			glyph(g, .Check, r.x + 22 * s, r.y + r.h / 2, c.success)
+		}
 		for line, i in lines {
 			draw_text(g, &fonts.body, line, r.x + 42 * s, r.y + 14 * s + f32(i) * fonts.body.height, c.text)
 		}
@@ -590,6 +600,9 @@ draw_dialog :: proc(W, H: f32) {
 	// The blocked-files dialog belongs to its operation and goes away by itself when that finishes. Close it before
 	// drawing anything, so the frame that closes it is a complete frame without the backdrop.
 	if app.dialog.kind == .Blocked && (app.blocked.request == 0 || app.blocked.request != app.op.request) {
+		// If something else took over `app.op` while the core still waits for the files, nobody could finish that
+		// wait any more: cancel it rather than leave the operation hanging behind a closed dialog.
+		cancel_blocked()
 		close_dialog()
 		return
 	}
@@ -800,7 +813,7 @@ dialog_blocked :: proc(inner: Rect) {
 	missing := blocked_missing()
 	page_title("Download from CurseForge", inner)
 	y := inner.y + fonts.title.height + 18 * s
-	intro := wrap_text(&fonts.body, "The authors of these files don't allow launchers to download them. Download each one from its CurseForge page; ferro picks it up as soon as it lands in the folder below and checks its fingerprint.", inner.w, 3)
+	intro := wrap_text(&fonts.body, "The authors of these files don't allow launchers to download them. Download each one from its CurseForge page; ferro picks it up as soon as it lands in the folder below and checks it is the exact file CurseForge lists.", inner.w, 3)
 	for line in intro {
 		muted(line, inner.x, y)
 		y += fonts.body.height + 2 * s

@@ -304,6 +304,19 @@ send :: proc(command: any) -> u64 {
 	return core_send(&app.core, command)
 }
 
+// True (with a status explaining why) while an operation is running or the CurseForge download dialog is waiting.
+// Starting another operation would replace `app.op`, and the blocked dialog belongs to the operation it was opened
+// for, so whatever would start one checks this first.
+op_busy :: proc(what: string) -> bool {
+	if app.op.request == 0 && app.dialog.kind != .Blocked {return false}
+	if app.dialog.kind == .Blocked {
+		set_status(concat({"Download the CurseForge files or cancel before ", what}), warning = true)
+	} else {
+		set_status(concat({app.op.label if app.op.label != "" else "Busy", ": wait for it to finish before ", what}), warning = true)
+	}
+	return true
+}
+
 op_start :: proc(request: u64, label: string, project := "") {
 	replace(&app.op_label, label)
 	app.op = {request = request, label = app.op_label}
@@ -498,6 +511,7 @@ handle_event :: proc(e: json.Object) {
 						if reason != "" {queue_status(concat({"Skipped ", title, ": ", reason}))}
 					}
 				}
+				queue_update_warnings(e, "update_warnings")
 			} else {
 				remove := -1
 				for u, i in app.updates {
@@ -552,6 +566,8 @@ handle_event :: proc(e: json.Object) {
 		if jstr(e, "instance") != app.content_for {
 			return
 		}
+		// A source that couldn't be checked (CurseForge down, say) is a warning; the other source's updates still show.
+		queue_update_warnings(e, "warnings")
 		a := store_reset(&app.updates_store)
 		clear(&app.updates)
 		for v in jarr(e, "updates") {
@@ -564,7 +580,8 @@ handle_event :: proc(e: json.Object) {
 				version_id = strings.clone(jstr(o, "new_version_id"), a),
 			})
 		}
-		app.updates_checked = true
+		// With a source that couldn't be checked, "Up to date" would be wrong: keep offering to check again.
+		app.updates_checked = len(jarr(e, "warnings")) == 0
 	case "search_results":
 		if request != app.search_req {
 			return
@@ -828,5 +845,12 @@ handle_event :: proc(e: json.Object) {
 			replace(&app.device_uri, "")
 		}
 		if app.game_mode {leave_game_mode()}
+	}
+}
+
+// Each warning (a source whose updates couldn't be checked) gets its own toast.
+queue_update_warnings :: proc(e: json.Object, field: string) {
+	for v in jarr(e, field) {
+		if text, ok := v.(json.String); ok && text != "" {queue_status(text, warning = true)}
 	}
 }

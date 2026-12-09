@@ -671,7 +671,7 @@ fn mrpack_pack(index: Index, archive: &Path) -> Result<Pack> {
         let path = normalized_relative(&f.path)?;
         let url = f.downloads.iter().find(|u| allowed_url(u)).ok_or_else(|| anyhow!("{} has no download from an allowed host", f.path))?;
         let sha1 = f.hashes.get("sha1").ok_or_else(|| anyhow!("{} has no sha1", f.path))?.clone();
-        let fetch = Fetch { url: url.clone(), sha1: sha1.clone(), sha512: f.hashes.get("sha512").cloned(), size: f.file_size, blocked: None };
+        let fetch = Fetch { url: url.clone(), sha1: sha1.clone(), sha512: f.hashes.get("sha512").cloned(), md5: None, fingerprint: None, size: f.file_size, blocked: None };
         files.push(PackFile { path, key: sha1, project: None, identity: None, fetch });
     }
     Ok(Pack {

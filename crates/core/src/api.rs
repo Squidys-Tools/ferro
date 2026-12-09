@@ -504,9 +504,25 @@ pub enum Event {
     /// `rgba` is base64 of `width` x `height` RGBA8 pixels.
     Image { request: u64, path: PathBuf, width: u32, height: u32, rgba: String },
     SearchResults { request: u64, hits: Vec<SearchHit>, offset: u32, total_hits: u32 },
-    Content { request: u64, instance: String, entries: Vec<ContentSummary>, #[serde(skip_serializing_if = "Vec::is_empty")] skipped_updates: Vec<SkippedUpdate> },
+    Content {
+        request: u64,
+        instance: String,
+        entries: Vec<ContentSummary>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        skipped_updates: Vec<SkippedUpdate>,
+        /// Sources whose updates couldn't be checked (and so weren't applied).
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        update_warnings: Vec<String>,
+    },
     LocalContentInstalled { request: u64, instance: String, file_name: String, kind: ContentKind, title: String },
-    Updates { request: u64, instance: String, updates: Vec<Update> },
+    Updates {
+        request: u64,
+        instance: String,
+        updates: Vec<Update>,
+        /// One per source that couldn't be checked; the other sources' updates are still listed.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<String>,
+    },
     InstanceDeleted { request: u64, instance: String, freed: CleanReport },
     InstanceSettings { request: u64, instance: String, config: InstanceConfig, total_memory_mb: u32 },
     /// `message` is a user-facing result when this event answers a repair/remove request.
@@ -834,14 +850,14 @@ async fn run(core: &Arc<Core>, sink: &Sink, watches: &Watches, request: u64, com
             emit_content(sink, request, instance, &manifest);
         }
         Command::CheckUpdates { instance } => {
-            let updates = core.check_updates(&instance).await?;
-            sink.emit(Event::Updates { request, instance, updates });
+            let check = core.check_updates(&instance).await?;
+            sink.emit(Event::Updates { request, instance, updates: check.updates, warnings: check.warnings });
         }
         Command::ApplyUpdates { instance } => {
             let progress = throttled_progress(sink.clone(), request);
             let w = watch();
             let report = core.apply_updates(&instance, &w.watch, &progress).await?;
-            emit_content_with_skips(sink, request, instance, &report.manifest, &report.skipped);
+            emit_content_with_skips(sink, request, instance, &report.manifest, &report.skipped, &report.warnings);
         }
         Command::ApplyUpdate { instance, project_id, version_id } => {
             let progress = throttled_progress(sink.clone(), request);
@@ -1119,12 +1135,12 @@ async fn emit_java_info(sink: &Sink, core: &Arc<Core>, request: u64, message: &s
 }
 
 fn emit_content(sink: &Sink, request: u64, instance: String, manifest: &ContentManifest) {
-    emit_content_with_skips(sink, request, instance, manifest, &[]);
+    emit_content_with_skips(sink, request, instance, manifest, &[], &[]);
 }
 
-fn emit_content_with_skips(sink: &Sink, request: u64, instance: String, manifest: &ContentManifest, skipped_updates: &[SkippedUpdate]) {
+fn emit_content_with_skips(sink: &Sink, request: u64, instance: String, manifest: &ContentManifest, skipped_updates: &[SkippedUpdate], update_warnings: &[String]) {
     let entries = manifest.entries.iter().map(ContentSummary::from).collect();
-    sink.emit(Event::Content { request, instance, entries, skipped_updates: skipped_updates.to_vec() });
+    sink.emit(Event::Content { request, instance, entries, skipped_updates: skipped_updates.to_vec(), update_warnings: update_warnings.to_vec() });
 }
 
 

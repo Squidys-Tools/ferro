@@ -3,9 +3,13 @@
 //! launcher watches a folder (normally Downloads) for them.
 //!
 //! The watched folder is read-only to us: only files with the expected name (or a browser's `name (1).jar` rename)
-//! and exact size are opened, a file is accepted only when its CurseForge fingerprint (and SHA-1, when published)
-//! matches, and accepted files are copied into the store, never moved. Nothing is placed in an instance until every
-//! blocked file is present, so cancelling leaves nothing half-installed.
+//! and exact size are opened, CurseForge's 32-bit fingerprint only picks out candidates, and a file is accepted only
+//! when its SHA-1 or MD5 matches what CurseForge publishes. Accepted files are copied, never moved.
+//!
+//! Waiting happens with no launcher locks held: an operation that needs blocked files stops with `NeedFiles` before
+//! it changes anything, the core waits (`wait`) while other operations, launches and cleanup carry on, and then runs
+//! the operation again, which re-resolves its plan and takes the files (`take`). Until then accepted copies live in
+//! `staging/blocked`, outside the store, so store cleanup can't remove them; leftovers are discarded afterwards.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -14,10 +18,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
+use md5::Digest;
 use serde::Serialize;
 
 use crate::content::store_path;
 use crate::paths::Paths;
+
+/// How long to keep waiting when no new file turns up.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BlockedFile {
@@ -29,11 +37,20 @@ pub struct BlockedFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha1: Option<String>,
     #[serde(skip)]
+    pub md5: Option<String>,
+    #[serde(skip)]
     pub fingerprint: Option<u32>,
     /// CurseForge page with the file's download button.
     pub page_url: String,
     /// The file was found and verified.
     pub found: bool,
+}
+
+impl BlockedFile {
+    /// CurseForge published a checksum a manual download can be verified against.
+    pub fn verifiable(&self) -> bool {
+        self.sha1.is_some() || self.md5.is_some()
+    }
 }
 
 pub type Report = Arc<dyn Fn(&[BlockedFile], &[PathBuf]) + Send + Sync>;
@@ -43,6 +60,8 @@ pub type Report = Arc<dyn Fn(&[BlockedFile], &[PathBuf]) + Send + Sync>;
 pub struct Watch {
     pub dirs: Vec<PathBuf>,
     pub poll: Duration,
+    /// Give up after this long without a new file turning up.
+    pub idle: Duration,
     cancel: Arc<AtomicBool>,
     /// Called with the full list whenever it changes (first call lists everything as missing).
     pub report: Report,
@@ -50,7 +69,7 @@ pub struct Watch {
 
 impl Watch {
     pub fn new(report: Report) -> Self {
-        Self { dirs: vec![], poll: Duration::from_secs(1), cancel: Arc::default(), report }
+        Self { dirs: vec![], poll: Duration::from_secs(1), idle: IDLE_TIMEOUT, cancel: Arc::default(), report }
     }
 
     /// A watch for callers that can't wait (nothing will ever be found, so blocked files fail immediately).
@@ -70,7 +89,7 @@ impl Watch {
         self.cancel.load(Ordering::SeqCst)
     }
 
-    fn can_wait(&self) -> bool {
+    pub fn can_wait(&self) -> bool {
         !self.dirs.is_empty()
     }
 }
@@ -90,6 +109,20 @@ impl std::error::Error for Cancelled {}
 pub fn is_cancelled(err: &anyhow::Error) -> bool {
     err.downcast_ref::<Cancelled>().is_some()
 }
+
+/// An operation stopped before changing anything because these files must be downloaded by hand first. The core
+/// waits for them without holding its locks and then runs the operation again.
+#[derive(Debug)]
+pub struct NeedFiles(pub Vec<BlockedFile>);
+
+impl std::fmt::Display for NeedFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let list: Vec<String> = self.0.iter().map(|b| format!("{} ({})", b.file_name, b.page_url)).collect();
+        write!(f, "{} file(s) must be downloaded from CurseForge by hand: {}", self.0.len(), list.join(", "))
+    }
+}
+
+impl std::error::Error for NeedFiles {}
 
 /// The user's Downloads folder.
 pub fn downloads_dir() -> Option<PathBuf> {
@@ -145,49 +178,139 @@ fn candidates(dirs: &[PathBuf], file: &BlockedFile) -> Vec<(PathBuf, SeenKey)> {
     out
 }
 
-/// Verifies a candidate and copies it into the store. `Ok(None)` means "not this file".
-fn verify_and_store(paths: &Paths, path: &Path, file: &BlockedFile) -> Result<Option<String>> {
-    if file.fingerprint.is_none() && file.sha1.is_none() {
-        // Nothing to check it against, so never trust a name and size alone.
+/// The file's SHA-1 when `bytes` are exactly that file: right size, matching fingerprint (when known) and a matching
+/// SHA-1 or MD5. The fingerprint is only 32 bits, so it never decides on its own.
+fn verify(bytes: &[u8], file: &BlockedFile) -> Result<Option<String>> {
+    if !file.verifiable() || bytes.len() as u64 != file.size {
         return Ok(None);
     }
+    if file.fingerprint.is_some_and(|fp| crate::curseforge::fingerprint(bytes) != fp) {
+        return Ok(None);
+    }
+    let sha1 = crate::download::sha1_reader(bytes)?;
+    let matches = match (&file.sha1, &file.md5) {
+        (Some(expected), _) => expected.eq_ignore_ascii_case(&sha1),
+        (None, Some(expected)) => expected.eq_ignore_ascii_case(&md5_hex(bytes)),
+        (None, None) => false,
+    };
+    Ok(matches.then_some(sha1))
+}
+
+pub(crate) fn md5_hex(bytes: &[u8]) -> String {
+    hex::encode(md5::Md5::digest(bytes))
+}
+
+/// Where accepted copies wait until the operation that needs them runs again. Store cleanup never looks here.
+pub fn staging_dir(paths: &Paths) -> PathBuf {
+    paths.root.join("staging").join("blocked")
+}
+
+fn staged_path(paths: &Paths, file: &BlockedFile) -> PathBuf {
+    let key: String = file.file_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect();
+    staging_dir(paths).join(key)
+}
+
+/// Verifies a candidate and copies it into staging. `Ok(false)` means "not this file".
+fn verify_and_stage(paths: &Paths, path: &Path, file: &BlockedFile) -> Result<bool> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    if bytes.len() as u64 != file.size {
-        return Ok(None);
+    if verify(&bytes, file)?.is_none() {
+        return Ok(false);
     }
-    if file.fingerprint.is_some_and(|fp| crate::curseforge::fingerprint(&bytes) != fp) {
-        return Ok(None);
+    let dest = staged_path(paths, file);
+    std::fs::create_dir_all(dest.parent().expect("staging path has a parent"))?;
+    let part = dest.with_extension(format!("{}.part", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&part, &bytes)?;
+    if let Err(e) = std::fs::rename(&part, &dest) {
+        let _ = std::fs::remove_file(&part);
+        return Err(e.into());
     }
-    let sha1 = crate::download::sha1_reader(bytes.as_slice())?;
-    if file.sha1.as_deref().is_some_and(|expected| !expected.eq_ignore_ascii_case(&sha1)) {
-        return Ok(None);
+    Ok(true)
+}
+
+/// The SHA-1 of a blocked file that is already available, moving a staged copy into the store. `None` when it still
+/// has to be downloaded by hand.
+fn claim(paths: &Paths, file: &BlockedFile) -> Result<Option<String>> {
+    if let Some(sha1) = &file.sha1
+        && store_path(paths, sha1).is_file()
+    {
+        return Ok(Some(sha1.clone()));
     }
+    let staged = staged_path(paths, file);
+    let Ok(bytes) = std::fs::read(&staged) else { return Ok(None) };
+    let Some(sha1) = verify(&bytes, file)? else {
+        let _ = std::fs::remove_file(&staged);
+        return Ok(None);
+    };
     let dest = store_path(paths, &sha1);
-    if !dest.is_file() {
+    if dest.is_file() {
+        let _ = std::fs::remove_file(&staged);
+    } else {
         std::fs::create_dir_all(dest.parent().expect("store path has a parent"))?;
-        let part = dest.with_extension("part");
-        std::fs::write(&part, &bytes)?;
-        std::fs::rename(&part, &dest)?;
+        std::fs::rename(&staged, &dest)?;
     }
     Ok(Some(sha1))
 }
 
-/// Waits until every file is in the store and returns each file's SHA-1 (in order). Errors with `Cancelled` when
-/// the watch is cancelled first.
-pub async fn acquire(paths: &Paths, files: &mut [BlockedFile], watch: &Watch) -> Result<Vec<String>> {
-    let mut hashes: Vec<Option<String>> = vec![None; files.len()];
+fn is_available(paths: &Paths, file: &BlockedFile) -> bool {
+    file.sha1.as_ref().is_some_and(|sha1| store_path(paths, sha1).is_file()) || staged_path(paths, file).is_file()
+}
+
+fn unverifiable_error(files: &[&BlockedFile]) -> anyhow::Error {
+    let list: Vec<String> = files.iter().map(|f| format!("{} ({})", f.file_name, f.page_url)).collect();
+    anyhow::anyhow!("CurseForge publishes no checksum for {}, so a manual download can't be verified; nothing was installed", list.join(", "))
+}
+
+/// Puts every blocked file in the store and returns their SHA-1s (in order) when all of them are available: already
+/// in the store, or found and staged by an earlier `wait`. Otherwise nothing moves and the error is `NeedFiles`
+/// listing what is missing (or, when the watch can't wait, a plain error naming the pages).
+pub fn take(paths: &Paths, files: &[BlockedFile], watch: &Watch) -> Result<Vec<String>> {
+    let missing: Vec<BlockedFile> = files.iter().filter(|f| !is_available(paths, f)).cloned().collect();
+    if !missing.is_empty() {
+        let unverifiable: Vec<&BlockedFile> = missing.iter().filter(|f| !f.verifiable()).collect();
+        if !unverifiable.is_empty() {
+            return Err(unverifiable_error(&unverifiable));
+        }
+        if !watch.can_wait() {
+            bail!("{}", NeedFiles(missing));
+        }
+        return Err(NeedFiles(missing).into());
+    }
+    let mut hashes = Vec::with_capacity(files.len());
+    let mut lost = Vec::new();
+    for f in files {
+        match claim(paths, f)? {
+            Some(sha1) => hashes.push(sha1),
+            None => lost.push(f.clone()),
+        }
+    }
+    if !lost.is_empty() {
+        return Err(NeedFiles(lost).into());
+    }
+    Ok(hashes)
+}
+
+/// Waits until every file has been found in the watched folders and staged. Call it with no launcher locks held.
+/// Errors with `Cancelled` when the watch is cancelled first, and gives up after `watch.idle` without a new file.
+pub async fn wait(paths: &Paths, files: &mut [BlockedFile], watch: &Watch) -> Result<()> {
+    let unverifiable: Vec<&BlockedFile> = files.iter().filter(|f| !f.verifiable()).collect();
+    if !unverifiable.is_empty() {
+        return Err(unverifiable_error(&unverifiable));
+    }
     if !watch.can_wait() {
-        let list: Vec<String> = files.iter().map(|f| format!("{} ({})", f.file_name, f.page_url)).collect();
-        bail!("{} file(s) must be downloaded from CurseForge by hand: {}", files.len(), list.join(", "));
+        bail!("{}", NeedFiles(files.to_vec()));
+    }
+    for f in files.iter_mut() {
+        f.found = staged_path(paths, f).is_file();
     }
     (watch.report)(files, &watch.dirs);
     let mut rejected: HashSet<SeenKey> = HashSet::new();
+    let mut last_progress = tokio::time::Instant::now();
     loop {
         if watch.is_cancelled() {
             return Err(Cancelled.into());
         }
         let mut changed = false;
-        for (i, file) in files.iter_mut().enumerate().filter(|(_, f)| !f.found) {
+        for file in files.iter_mut().filter(|f| !f.found) {
             let (dirs, probe) = (watch.dirs.clone(), file.clone());
             let found = tokio::task::spawn_blocking(move || candidates(&dirs, &probe)).await?;
             for (path, key) in found {
@@ -196,14 +319,13 @@ pub async fn acquire(paths: &Paths, files: &mut [BlockedFile], watch: &Watch) ->
                 }
                 let (p, f, store_paths) = (path.clone(), file.clone(), paths.clone());
                 // A file still being written or locked by the browser just gets another look next time.
-                match tokio::task::spawn_blocking(move || verify_and_store(&store_paths, &p, &f)).await? {
-                    Ok(Some(sha1)) => {
-                        hashes[i] = Some(sha1);
+                match tokio::task::spawn_blocking(move || verify_and_stage(&store_paths, &p, &f)).await? {
+                    Ok(true) => {
                         file.found = true;
                         changed = true;
                         break;
                     }
-                    Ok(None) => {
+                    Ok(false) => {
                         rejected.insert(key);
                     }
                     Err(_) => {}
@@ -211,15 +333,30 @@ pub async fn acquire(paths: &Paths, files: &mut [BlockedFile], watch: &Watch) ->
             }
         }
         if changed {
+            last_progress = tokio::time::Instant::now();
             (watch.report)(files, &watch.dirs);
         }
         if files.iter().all(|f| f.found) {
-            return Ok(hashes.into_iter().map(|h| h.expect("found files have a hash")).collect());
+            return Ok(());
+        }
+        if last_progress.elapsed() >= watch.idle {
+            bail!(
+                "stopped waiting for manually downloaded files after {} minute(s) without a new one; nothing was installed",
+                watch.idle.as_secs().div_ceil(60)
+            );
         }
         let deadline = tokio::time::Instant::now() + watch.poll;
         while tokio::time::Instant::now() < deadline && !watch.is_cancelled() {
             tokio::time::sleep(watch.poll.min(Duration::from_millis(100))).await;
         }
+    }
+}
+
+/// Removes staged copies an operation no longer needs (after it finished, failed or was cancelled). The originals in
+/// the watched folder are untouched.
+pub fn discard_staged(paths: &Paths, files: &[BlockedFile]) {
+    for f in files {
+        let _ = std::fs::remove_file(staged_path(paths, f));
     }
 }
 
@@ -242,10 +379,18 @@ mod tests {
             file_name: "blocked-1.0.jar".into(),
             size: bytes.len() as u64,
             sha1: sha1.then(|| crate::download::sha1_reader(bytes).unwrap()),
+            md5: None,
             fingerprint: Some(crate::curseforge::fingerprint(bytes)),
             page_url: "https://www.curseforge.com/minecraft/mc-mods/blocked/files/2".into(),
             found: false,
         }
+    }
+
+    fn watching(dir: &Path) -> Watch {
+        let mut watch = Watch::none();
+        watch.dirs = vec![dir.to_path_buf()];
+        watch.poll = Duration::from_millis(10);
+        watch
     }
 
     #[test]
@@ -260,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn waits_for_the_right_file_and_copies_it_into_the_store() {
+    fn waits_for_the_right_file_stages_it_and_take_moves_it_into_the_store() {
         let root = temp("root");
         let downloads = temp("downloads");
         let paths = Paths { root: root.clone() };
@@ -277,16 +422,28 @@ mod tests {
         watch.dirs = vec![downloads.clone()];
         watch.poll = Duration::from_millis(20);
 
+        // Before the wait, `take` asks for the file and moves nothing.
+        let err = take(&paths, &files, &watch).unwrap_err();
+        assert_eq!(err.downcast_ref::<NeedFiles>().map(|n| n.0.len()), Some(1), "{err:#}");
+
         let real_copy = real.clone();
         let dl = downloads.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(150));
             std::fs::write(dl.join("blocked-1.0 (1).jar"), &real_copy).unwrap();
         });
-        let hashes = crate::curseforge::tests::run(acquire(&paths, &mut files, &watch)).unwrap();
-        assert_eq!(hashes, [crate::download::sha1_reader(real.as_slice()).unwrap()]);
+        crate::curseforge::tests::run(wait(&paths, &mut files, &watch)).unwrap();
         assert!(files[0].found);
+        assert!(!root.join("store").exists(), "waiting only stages; the store is untouched until the operation runs again");
+        assert!(staging_dir(&paths).read_dir().unwrap().count() == 1);
+        // Store cleanup only walks `store/`, so it can't take the staged copy while the operation is unlocked.
+        crate::gc::clean_store(&paths).unwrap();
+        assert_eq!(staging_dir(&paths).read_dir().unwrap().count(), 1);
+
+        let hashes = take(&paths, &files, &watch).unwrap();
+        assert_eq!(hashes, [crate::download::sha1_reader(real.as_slice()).unwrap()]);
         assert_eq!(std::fs::read(store_path(&paths, &hashes[0])).unwrap(), real);
+        assert_eq!(staging_dir(&paths).read_dir().unwrap().count(), 0, "the staged copy moved into the store");
         assert!(downloads.join("blocked-1.0 (1).jar").exists(), "the Downloads copy is left alone");
         assert_eq!(std::fs::read(downloads.join("blocked-1.0.jar")).unwrap(), fake, "the impostor is left alone too");
         assert_eq!(*reports.lock().unwrap(), [0, 1], "reported missing first, then found");
@@ -295,22 +452,35 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_alone_is_enough_but_name_and_size_are_not() {
+    fn a_fingerprint_match_alone_is_never_enough() {
         let root = temp("root-fp");
         let downloads = temp("downloads-fp");
         let paths = Paths { root: root.clone() };
         let bytes = b"fingerprint only".to_vec();
-        std::fs::write(downloads.join("blocked-1.0.jar"), &bytes).unwrap();
-        let mut watch = Watch::none();
-        watch.dirs = vec![downloads.clone()];
-        watch.poll = Duration::from_millis(10);
+        let path = downloads.join("blocked-1.0.jar");
+        std::fs::write(&path, &bytes).unwrap();
 
-        let mut files = vec![blocked(&bytes, false)];
-        assert!(crate::curseforge::tests::run(acquire(&paths, &mut files, &watch)).is_ok());
+        // No SHA-1 and no MD5: the right name, size and fingerprint still aren't accepted, and nobody is asked to wait.
+        let unverifiable = blocked(&bytes, false);
+        assert!(!verify_and_stage(&paths, &path, &unverifiable).unwrap());
+        let err = take(&paths, std::slice::from_ref(&unverifiable), &watching(&downloads)).unwrap_err().to_string();
+        assert!(err.contains("no checksum") && err.contains("/files/2"), "{err}");
+        let err = crate::curseforge::tests::run(wait(&paths, &mut [unverifiable.clone()], &watching(&downloads))).unwrap_err().to_string();
+        assert!(err.contains("no checksum"), "{err}");
 
-        let mut unknown = blocked(&bytes, false);
-        unknown.fingerprint = None;
-        assert!(verify_and_store(&paths, &downloads.join("blocked-1.0.jar"), &unknown).unwrap().is_none());
+        // With the MD5 CurseForge publishes, the file is accepted; a wrong MD5 is rejected even with a matching fingerprint.
+        let mut with_md5 = unverifiable.clone();
+        with_md5.md5 = Some(md5_hex(&bytes).to_uppercase());
+        assert!(verify_and_stage(&paths, &path, &with_md5).unwrap());
+        assert_eq!(take(&paths, &[with_md5.clone()], &watching(&downloads)).unwrap(), [crate::download::sha1_reader(bytes.as_slice()).unwrap()]);
+        let mut wrong_md5 = with_md5.clone();
+        wrong_md5.md5 = Some(md5_hex(b"something else"));
+        assert!(!verify_and_stage(&paths, &path, &wrong_md5).unwrap());
+
+        // A matching SHA-1 with a mismatching fingerprint is rejected too: every published check has to agree.
+        let mut wrong_fp = blocked(&bytes, true);
+        wrong_fp.fingerprint = Some(wrong_fp.fingerprint.unwrap() ^ 1);
+        assert!(!verify_and_stage(&paths, &path, &wrong_fp).unwrap());
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(downloads);
     }
@@ -321,8 +491,7 @@ mod tests {
         let downloads = temp("downloads-cancel");
         let paths = Paths { root: root.clone() };
         let mut files = vec![blocked(b"never arrives", true)];
-        let mut watch = Watch::none();
-        watch.dirs = vec![downloads.clone()];
+        let mut watch = watching(&downloads);
         watch.poll = Duration::from_secs(30);
         let w = watch.clone();
         std::thread::spawn(move || {
@@ -330,13 +499,28 @@ mod tests {
             w.cancel();
         });
         let started = std::time::Instant::now();
-        let err = crate::curseforge::tests::run(acquire(&paths, &mut files, &watch)).unwrap_err();
+        let err = crate::curseforge::tests::run(wait(&paths, &mut files, &watch)).unwrap_err();
         assert!(is_cancelled(&err), "{err:#}");
         assert!(started.elapsed() < Duration::from_secs(5), "cancel interrupts the poll wait");
-        assert!(!root.join("store").exists(), "nothing was stored");
+        assert!(!root.join("store").exists() && !staging_dir(&paths).exists(), "nothing was stored");
 
-        let err = crate::curseforge::tests::run(acquire(&paths, &mut files, &Watch::none())).unwrap_err().to_string();
+        let err = take(&paths, &files, &Watch::none()).unwrap_err();
+        assert!(err.downcast_ref::<NeedFiles>().is_none(), "a watch that can't wait fails plainly");
+        let err = err.to_string();
         assert!(err.contains("blocked-1.0.jar") && err.contains("/files/2"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(downloads);
+    }
+
+    #[test]
+    fn gives_up_after_the_idle_timeout() {
+        let root = temp("root-idle");
+        let downloads = temp("downloads-idle");
+        let paths = Paths { root: root.clone() };
+        let mut watch = watching(&downloads);
+        watch.idle = Duration::from_millis(150);
+        let err = crate::curseforge::tests::run(wait(&paths, &mut [blocked(b"never arrives", true)], &watch)).unwrap_err();
+        assert!(!is_cancelled(&err) && err.to_string().contains("stopped waiting"), "{err:#}");
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(downloads);
     }

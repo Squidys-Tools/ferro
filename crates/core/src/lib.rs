@@ -22,6 +22,7 @@ pub mod launcher_update;
 pub mod local_content;
 pub mod logs;
 pub mod meta;
+pub mod mod_ids;
 pub mod modrinth;
 pub mod mrpack;
 pub mod nbt;
