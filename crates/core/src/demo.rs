@@ -840,6 +840,7 @@ pub fn generate(root: &Path, force: bool) -> Result<Summary> {
     generate_skins(&paths, &store.accounts)?;
     generate_themes(&paths)?;
     generate_cleanup_debris(&paths)?;
+    generate_launcher_update(&paths)?;
     Ok(Summary { root, instances, projects: cat.projects.len(), accounts: names.len() })
 }
 
@@ -2000,6 +2001,56 @@ fn generate_themes(paths: &Paths) -> Result<()> {
 }
 
 // Orphaned shared files, so Storage cleanup has something real but harmless to reclaim.
+/// Version the demo's fake install starts at, and the fake newer release it is offered.
+pub const DEMO_INSTALLED_VERSION: &str = "0.1.0";
+pub const DEMO_RELEASE_VERSION: &str = "0.2.0";
+
+/// Launcher self-update without a real install or the network: `demo/fake-install` plays the installed launcher
+/// (stub payload files plus a setup manifest), and `demo/releases.json` lists one newer release whose zip and
+/// `SHA256SUMS` sit in `demo/releases/`. "Restart to update" swaps the fake install and relaunches the real UI.
+fn generate_launcher_update(paths: &Paths) -> Result<()> {
+    use sha2::Sha256;
+    use std::io::Write;
+    let install = paths.root.join(crate::updater::DEMO_INSTALL);
+    std::fs::create_dir_all(install.join("licenses"))?;
+    let payload = |version: &str| -> Vec<(String, String)> {
+        vec![
+            ("ferro-ui.exe".into(), format!("demo ferro-ui {version}\n")),
+            ("ferro.dll".into(), format!("demo ferro.dll {version}\n")),
+            ("ferro.exe".into(), format!("demo ferro.exe {version}\n")),
+            ("README.txt".into(), format!("ferro {version} (demo stand-in files, not a real launcher)\n")),
+            ("licenses/HUGEICONS-LICENSE.txt".into(), "demo licence text\n".into()),
+        ]
+    };
+    let mut files: Vec<String> = Vec::new();
+    for (name, text) in payload(DEMO_INSTALLED_VERSION) {
+        std::fs::write(install.join(name.replace('/', "\\")), text)?;
+        files.push(name);
+    }
+    std::fs::write(install.join("uninstall.exe"), "demo uninstaller\n")?;
+    files.push("uninstall.exe".into());
+    write_json(&install.join(".ferro-install.json"), &json!({ "version": DEMO_INSTALLED_VERSION, "files": files }))?;
+
+    let assets = paths.root.join(crate::updater::DEMO_ASSETS);
+    std::fs::create_dir_all(&assets)?;
+    let zip_name = format!("ferro-{DEMO_RELEASE_VERSION}-windows-x64.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(assets.join(&zip_name))?);
+    for (name, text) in payload(DEMO_RELEASE_VERSION) {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())?;
+        zip.write_all(text.as_bytes())?;
+    }
+    zip.finish()?;
+    let hash = hex::encode(Sha256::digest(std::fs::read(assets.join(&zip_name))?));
+    std::fs::write(assets.join("SHA256SUMS"), format!("{hash}  {zip_name}\n"))?;
+    let asset = |name: &str| json!({ "name": name, "downloadUrl": format!("{}{name}", crate::updater::DEMO_URL_PREFIX) });
+    let releases = json!({ "items": [
+        { "tagName": format!("v{DEMO_RELEASE_VERSION}"), "prerelease": false, "draft": false, "githubAssets": [asset(&zip_name), asset("SHA256SUMS")] },
+        { "tagName": format!("v{DEMO_INSTALLED_VERSION}"), "prerelease": false, "draft": false, "githubAssets": [] }
+    ], "next": null });
+    write_json(&paths.root.join(crate::updater::DEMO_RELEASES), &releases)?;
+    Ok(())
+}
+
 fn generate_cleanup_debris(paths: &Paths) -> Result<()> {
     let files = [
         (paths.root.join("store").join("zz").join("orphan-mod.jar"), b"orphaned demo store file".as_slice()),

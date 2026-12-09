@@ -19,7 +19,6 @@ use crate::gc::{self, CleanReport};
 use crate::icons;
 use crate::local_content::{self, LocalInstall};
 use crate::launcher_import::{self, ImportCandidate, ImportIssue, ImportReport};
-use crate::launcher_update::{self, LauncherUpdate};
 use crate::logs;
 use crate::saves;
 use crate::servers;
@@ -76,9 +75,12 @@ pub struct Config {
     pub demo: bool,
     /// How the Instances page sorts its grid.
     pub instances_sort: InstancesSort,
-    /// Check GitCafe once when the UI starts; only a link is shown, nothing is downloaded.
+    /// Check for launcher updates automatically (hourly on Nightly, daily on Stable) and download them in the
+    /// background; installing waits for "Restart to update".
     #[serde(default = "default_check_updates")]
     pub check_updates: bool,
+    /// Release channel; unset follows the running build (a nightly build follows Nightly).
+    pub update_channel: Option<crate::self_update::Channel>,
 }
 
 fn default_check_updates() -> bool {
@@ -95,6 +97,7 @@ impl Default for Config {
             demo: false,
             instances_sort: InstancesSort::default(),
             check_updates: default_check_updates(),
+            update_channel: None,
         }
     }
 }
@@ -187,6 +190,11 @@ pub struct Core {
     error_log: ErrorLog,
     /// Collected diagnostics snapshots keyed by id so saving and URL generation use the exact reviewed report.
     diagnostics_snapshots: std::sync::Mutex<DiagnosticsSnapshots>,
+    /// Launcher self-update state (`updater.rs`).
+    pub(crate) updater: Arc<std::sync::Mutex<crate::updater::UpdateStatus>>,
+    pub(crate) update_busy: std::sync::atomic::AtomicBool,
+    /// Games started through this core that haven't exited; restarting into an update waits for them.
+    pub(crate) games_running: std::sync::atomic::AtomicUsize,
 }
 
 impl Core {
@@ -212,6 +220,9 @@ impl Core {
             demo,
             error_log: ErrorLog::default(),
             diagnostics_snapshots: Default::default(),
+            updater: Default::default(),
+            update_busy: Default::default(),
+            games_running: Default::default(),
         })
     }
 
@@ -219,7 +230,7 @@ impl Core {
         self.demo.is_some()
     }
 
-    fn http(&self) -> &reqwest::Client {
+    pub(crate) fn http(&self) -> &reqwest::Client {
         self.http.get_or_init(crate::download::client)
     }
 
@@ -265,14 +276,6 @@ impl Core {
         let bytes = toml::to_string_pretty(&*config)?;
         crate::fs::write_atomic(&self.paths.config(), bytes.as_bytes())?;
         Ok(config.clone())
-    }
-
-    /// Newer launcher release on GitCafe, if one is published. Demo roots never ask the network.
-    pub async fn launcher_update(&self) -> Result<Option<LauncherUpdate>> {
-        if self.demo.is_some() {
-            return Ok(None);
-        }
-        launcher_update::latest_release(self.http()).await
     }
 
     pub async fn versions(&self, snapshots: bool) -> Result<Vec<VersionSummary>> {

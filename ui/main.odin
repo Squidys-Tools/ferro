@@ -39,8 +39,7 @@ App :: struct {
 	version:         string,
 	demo:            bool, // the core runs on generated demo data (`ferro demo`)
 	check_updates:   bool,
-	update_version:  string,
-	update_url:      string,
+	update:          Update_View,
 	// window chrome: the top bar doubles as the title bar, except over these rects
 	chrome_hot:      [dynamic]Rect,
 	topbar_h:        f32,
@@ -526,6 +525,7 @@ wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lp
 }
 
 main :: proc() {
+	update_probe()
 	perf_init()
 	perf_event("main")
 	win.SetProcessDpiAwarenessContext(win.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
@@ -565,6 +565,7 @@ main :: proc() {
 	thumbs_reset()
 	skin_art_reset()
 	apply_title_bar()
+	update_handoff_load()
 
 	app.export_configs = true
 	app.export_local = true
@@ -579,7 +580,9 @@ main :: proc() {
 	}
 
 	app.dirty = true
-	win.ShowWindow(app.hwnd, win.SW_SHOWDEFAULT)
+	show := win.SW_SHOWDEFAULT
+	if app.update.handoff_clicked != 0 {show = win.SW_SHOWMAXIMIZED if app.update.show_maximized else win.SW_SHOWNORMAL}
+	win.ShowWindow(app.hwnd, show)
 	// Idle costs nothing: the loop sleeps until input, a core event or a theme file change.
 	for {
 		msg: win.MSG

@@ -548,7 +548,8 @@ page_instance :: proc(r: Rect) {
 	g, t, fonts, s := &app.gfx, &app.theme, &app.fonts, ui.scale
 	inst, ok := selected_instance()
 	if !ok {
-		app.page = .Instances
+		// Right after an update relaunch the instance list is still loading.
+		if !app.update.restore_instance {app.page = .Instances}
 		return
 	}
 	y := r.y + back_link(r.x, r.y)

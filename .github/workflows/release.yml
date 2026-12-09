@@ -68,8 +68,12 @@ jobs:
       - name: Publish GitHub release
         shell: pwsh
         run: |
-          $files = Get-ChildItem dist -File | Where-Object { $_.Name -like "*.zip" -or $_.Name -like "*-setup.exe" } | ForEach-Object { $_.FullName }
+          $files = @(Get-ChildItem dist -File | Where-Object { $_.Name -like "*.zip" -or $_.Name -like "*-setup.exe" } | ForEach-Object { $_.FullName })
           if (-not $files) { throw "no release files in dist" }
+          # The in-app updater only installs a zip it can verify against SHA256SUMS from the same release.
+          $lines = $files | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_ -Algorithm SHA256).Hash.ToLower(), (Split-Path $_ -Leaf) }
+          [System.IO.File]::WriteAllText("$PWD\dist\SHA256SUMS", (($lines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+          $files += (Resolve-Path dist\SHA256SUMS).Path
           gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $env:TAG @files --clobber --repo $env:GITHUB_REPOSITORY

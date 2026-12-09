@@ -195,6 +195,7 @@ frame :: proc(sync_interval: u32 = 1) {
 	skin_art_flush()
 	gfx_frame(g, c.canvas, sync_interval)
 	perf_presented()
+	update_after_present()
 	ui_end_frame()
 	control_end_frame()
 	if ui.clicked {app.dirty = true}
@@ -290,6 +291,8 @@ top_bar :: proc(W, pad: f32) {
 		app.menu = .Account
 		app.menu_anchor = r
 	}
+	// A downloaded update waits here until the user picks a moment to restart.
+	update_topbar_button(r.x - 12 * s, h)
 }
 
 default_account :: proc() -> (Account, bool) {
@@ -556,20 +559,7 @@ toasts :: proc(W, H, pad: f32) {
 		muted(fit_text(&fonts.body, detail if detail != "" else "Working...", r.w - 32 * s), r.x + 16 * s, r.y + 14 * s + fonts.strong.height)
 		progress_bar(g, {r.x + 16 * s, r.y + r.h - 8 * s, r.w - 32 * s, 3 * s}, app.op.done, app.op.total)
 	}
-	if app.update_version != "" {
-		r := toast(x, &y, w, 2)
-		glyph(g, .Info, r.x + 22 * s, r.y + 14 * s + fonts.body.height / 2, c.accent)
-		draw_text(g, &fonts.body, fit_text(&fonts.body, concat({"ferro ", app.update_version, " is available"}), r.w - 120 * s), r.x + 42 * s, r.y + 14 * s, c.text)
-		if link("View release", r.x + 42 * s, r.y + 16 * s + fonts.body.height, Icon.External) {
-			open_path(app.update_url)
-			replace(&app.update_version, "")
-			replace(&app.update_url, "")
-		}
-		if icon_button(.Close, {r.x + r.w - 32 * s, r.y + 8 * s, 24 * s, 24 * s}, "dismiss-update", framed = false) {
-			replace(&app.update_version, "")
-			replace(&app.update_url, "")
-		}
-	}
+	update_toast(x, &y, w, toast)
 	if app.status != "" && time.duration_seconds(time.tick_since(app.status_at)) < STATUS_SECONDS {
 		lines := wrap_text(&fonts.body, app.status, w - 60 * s, 2)
 		r := toast(x, &y, w, len(lines))

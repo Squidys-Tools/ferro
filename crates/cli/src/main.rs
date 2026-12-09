@@ -121,6 +121,11 @@ enum Cmd {
     },
     /// Remove unused mods, libraries, assets and Java runtimes.
     Clean,
+    /// Check for, download and install launcher updates (the install this ferro.exe runs from).
+    Update {
+        #[command(subcommand)]
+        command: UpdateCmd,
+    },
     /// List and manage Java runtimes and detected Java installations.
     Java {
         #[command(subcommand)]
@@ -210,6 +215,45 @@ enum Cmd {
         #[command(subcommand)]
         command: ui_control::UiCmd,
     },
+}
+
+#[derive(Subcommand)]
+enum UpdateCmd {
+    /// Show the installed version, channel, last check and any staged update.
+    Status,
+    /// Check the release channel (and download/stage a newer version when this install can update itself).
+    Check {
+        /// Switch the saved channel first.
+        #[arg(long, value_enum)]
+        channel: Option<ChannelArg>,
+    },
+    /// Same as `check`: downloads and stages the newest version for `apply`.
+    Download,
+    /// Swap the staged version into place, prove the new ferro.exe runs, and remove the old files.
+    Apply,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ChannelArg {
+    Stable,
+    Nightly,
+}
+
+fn print_update_status(s: &ferro_core::updater::UpdateStatus) {
+    let channel = s.channel.map_or("-", |c| c.as_str());
+    let last = if s.last_check == 0 { "never".to_string() } else { format!("{} (unix)", s.last_check) };
+    println!("installed {}  channel {channel}  last check {last}", s.current);
+    let version = s.version.as_deref().unwrap_or("-");
+    match s.phase {
+        ferro_core::updater::UpdatePhase::UpToDate => println!("up to date"),
+        ferro_core::updater::UpdatePhase::Available => println!("{version} is available: {}", s.url.as_deref().unwrap_or("")),
+        ferro_core::updater::UpdatePhase::Ready => println!("{version} is downloaded and ready; run `ferro update apply` or restart ferro-ui"),
+        ferro_core::updater::UpdatePhase::Error => println!("couldn't check for updates: {}", s.message.as_deref().unwrap_or("")),
+        _ => {}
+    }
+    if let Some(reason) = &s.reason {
+        println!("this install can't update itself: {reason}");
+    }
 }
 
 #[derive(Subcommand)]
@@ -520,6 +564,47 @@ async fn main() -> Result<()> {
         Cmd::Create { name, mc, loader, loader_version } => {
             let i = core.create_instance(&name, &mc, loader.kind(), loader_version).await?;
             println!("created `{}` ({} {:?}) at {}", i.id, i.config.minecraft, i.config.loader, i.dir.display());
+        }
+        Cmd::Update { command } => {
+            let core = Arc::new(core);
+            match command {
+                UpdateCmd::Status => print_update_status(&core.update_startup()),
+                UpdateCmd::Check { channel: Some(channel) } => {
+                    let channel = match channel {
+                        ChannelArg::Stable => ferro_core::self_update::Channel::Stable,
+                        ChannelArg::Nightly => ferro_core::self_update::Channel::Nightly,
+                    };
+                    core.update_config(|c| c.update_channel = Some(channel))?;
+                    core.update_startup();
+                    print_update_status(&core.check_launcher_update(Arc::new(|_| {})).await?);
+                }
+                UpdateCmd::Check { channel: None } | UpdateCmd::Download => {
+                    core.update_startup();
+                    let shown = std::sync::Mutex::new(String::new());
+                    let status = core
+                        .check_launcher_update(Arc::new(move |s| {
+                            if s.phase == ferro_core::updater::UpdatePhase::Downloading && s.total > 0 {
+                                let line = format!("downloading {} {}%", s.version.as_deref().unwrap_or(""), s.done * 100 / s.total);
+                                let mut shown = shown.lock().expect("progress line");
+                                if *shown != line {
+                                    eprint!("\r{line}");
+                                    *shown = line;
+                                }
+                            }
+                        }))
+                        .await?;
+                    eprintln!();
+                    print_update_status(&status);
+                    if status.phase == ferro_core::updater::UpdatePhase::Error {
+                        std::process::exit(1);
+                    }
+                }
+                UpdateCmd::Apply => {
+                    core.update_startup();
+                    let to = tokio::task::spawn_blocking(move || core.apply_update_offline()).await??;
+                    println!("updated to {to}");
+                }
+            }
         }
         Cmd::List => {
             for i in core.instances()? {
