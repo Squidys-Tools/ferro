@@ -3,6 +3,7 @@
 //! A front-end sends JSON `Command`s and gets back a request id. Results arrive later as JSON `Event`s carrying
 //! that id. The host calls `notify` whenever an event is queued so the UI can sleep until there is work.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Core;
 use crate::auth::{Account, AccountKind};
+use crate::blocked::{BlockedFile, Watch};
 use crate::content::{ContentEntry, ContentKind, ContentManifest, SkippedUpdate, Update};
 use crate::core::{InstancesSort, OnLaunch, SearchKind, VersionSummary};
 use crate::diagnostics::{self, DiagnosticsPreview};
@@ -34,6 +36,7 @@ use crate::modrinth::SearchHit;
 use crate::mrpack::{ExportOptions, ModpackUpdate};
 use crate::self_update::Channel;
 use crate::updater::{AlreadyChecking, StatusFn, UpdateStatus};
+use crate::source::Source;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -138,6 +141,9 @@ pub enum Command {
     /// Sent by the UI after its first frame; in a relaunched process it completes the update handoff.
     ConfirmLauncherUpdate,
     Search {
+        /// `modrinth` (default) or `curseforge`.
+        #[serde(default)]
+        source: Source,
         #[serde(default)]
         query: String,
         kind: SearchKind,
@@ -222,6 +228,10 @@ pub enum Command {
     },
     /// Removes unused store files, libraries, assets and Java runtimes.
     CleanStorage,
+    /// Stops waiting for manually downloaded files in request `target`; nothing from it is installed.
+    CancelBlocked {
+        target: u64,
+    },
     ListProjectVersions {
         project_id: String,
         /// Only versions that run in this instance.
@@ -376,6 +386,8 @@ pub struct ContentSummary {
     pub dependency: bool,
     pub duplicate_disabled: bool,
     pub icon_url: Option<String>,
+    /// `modrinth` or `curseforge` for content linked to a project; none for local files.
+    pub source: Option<&'static str>,
 }
 
 impl From<&ContentEntry> for ContentSummary {
@@ -390,6 +402,7 @@ impl From<&ContentEntry> for ContentSummary {
             dependency: e.dependency,
             duplicate_disabled: e.duplicate_disabled,
             icon_url: e.icon_url.clone().filter(|u| !u.is_empty()),
+            source: e.project_id.as_deref().map(|id| Source::of(id).as_str()),
         }
     }
 }
@@ -502,7 +515,8 @@ pub enum Event {
     LaunchCheck { request: u64, instance: String, problems: Vec<Problem> },
     GameExited { request: u64, code: Option<i32> },
     /// `themes_dir` is where user theme files live (created if missing).
-    Config { request: u64, theme: Option<String>, on_launch: OnLaunch, animation_ms: u32, instances_sort: InstancesSort, check_updates: bool, update_channel: Channel, themes_dir: PathBuf, root: PathBuf, demo: bool },
+    /// `curseforge` is false in a build without a CurseForge API key (and no key configured).
+    Config { request: u64, theme: Option<String>, on_launch: OnLaunch, animation_ms: u32, instances_sort: InstancesSort, check_updates: bool, update_channel: Channel, themes_dir: PathBuf, root: PathBuf, demo: bool, curseforge: bool },
     /// Launcher self-update state; `request` is 0 for background checks.
     LauncherUpdate {
         request: u64,
@@ -512,9 +526,25 @@ pub enum Event {
     /// `rgba` is base64 of `width` x `height` RGBA8 pixels.
     Image { request: u64, path: PathBuf, width: u32, height: u32, rgba: String },
     SearchResults { request: u64, hits: Vec<SearchHit>, offset: u32, total_hits: u32 },
-    Content { request: u64, instance: String, entries: Vec<ContentSummary>, #[serde(skip_serializing_if = "Vec::is_empty")] skipped_updates: Vec<SkippedUpdate> },
+    Content {
+        request: u64,
+        instance: String,
+        entries: Vec<ContentSummary>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        skipped_updates: Vec<SkippedUpdate>,
+        /// Sources whose updates couldn't be checked (and so weren't applied).
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        update_warnings: Vec<String>,
+    },
     LocalContentInstalled { request: u64, instance: String, file_name: String, kind: ContentKind, title: String },
-    Updates { request: u64, instance: String, updates: Vec<Update> },
+    Updates {
+        request: u64,
+        instance: String,
+        updates: Vec<Update>,
+        /// One per source that couldn't be checked; the other sources' updates are still listed.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<String>,
+    },
     InstanceDeleted { request: u64, instance: String, freed: CleanReport },
     InstanceSettings { request: u64, instance: String, config: InstanceConfig, total_memory_mb: u32 },
     /// `message` is a user-facing result when this event answers a repair/remove request.
@@ -556,6 +586,9 @@ pub enum Event {
         truncated: bool,
         body: String,
     },
+    /// Files request `request` waits for: CurseForge won't let launchers download them, so the user downloads each
+    /// from its `page_url` into one of `folders`. Sent again whenever one is found (`found`).
+    BlockedFiles { request: u64, files: Vec<BlockedFile>, folders: Vec<PathBuf> },
     Error { request: u64, message: String },
 }
 
@@ -614,6 +647,38 @@ pub struct Host {
     sink: Sink,
     rx: Mutex<mpsc::Receiver<String>>,
     next_id: AtomicU64,
+    watches: Watches,
+}
+
+/// Requests that may be waiting for manually downloaded files, so `cancel_blocked` can stop them.
+type Watches = Arc<Mutex<HashMap<u64, Watch>>>;
+
+/// A watch for request `request` that reports blocked files as events; removed from `watches` when dropped.
+struct RequestWatch {
+    watch: Watch,
+    request: u64,
+    watches: Watches,
+}
+
+impl RequestWatch {
+    fn new(sink: &Sink, watches: &Watches, request: u64) -> Self {
+        let sink = sink.clone();
+        let watch = Watch::new(Arc::new(move |files: &[BlockedFile], folders: &[PathBuf]| {
+            sink.emit(Event::BlockedFiles { request, files: files.to_vec(), folders: folders.to_vec() });
+        }));
+        if let Ok(mut map) = watches.lock() {
+            map.insert(request, watch.clone());
+        }
+        Self { watch, request, watches: watches.clone() }
+    }
+}
+
+impl Drop for RequestWatch {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.watches.lock() {
+            map.remove(&self.request);
+        }
+    }
 }
 
 impl Host {
@@ -623,7 +688,7 @@ impl Host {
         let (tx, rx) = mpsc::channel();
         let sink = Sink { tx, notify: Arc::new(notify) };
         rt.spawn(update_loop(core.clone(), sink.clone()));
-        Ok(Self { rt: Some(rt), core, sink, rx: Mutex::new(rx), next_id: AtomicU64::new(1) })
+        Ok(Self { rt: Some(rt), core, sink, rx: Mutex::new(rx), next_id: AtomicU64::new(1), watches: Watches::default() })
     }
 
     /// Queues a command and returns its request id. Parse errors are reported as an `error` event.
@@ -640,9 +705,10 @@ impl Host {
         let core = self.core.clone();
         // Counted from the moment it is queued, so a restart into an update can't slip in before it starts.
         let operation = command.blocks_update_restart().then(|| core.begin_operation());
+        let watches = self.watches.clone();
         self.rt.as_ref().expect("runtime alive").spawn(async move {
             let _operation = operation;
-            if let Err(e) = run(&core, &sink, request, command).await {
+            if let Err(e) = run(&core, &sink, &watches, request, command).await {
                 let message = format!("{e:#}");
                 core.record_error("command", &message);
                 sink.emit(Event::Error { request, message });
@@ -676,7 +742,8 @@ fn throttled_progress(sink: Sink, request: u64) -> ProgressFn {
     })
 }
 
-async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> Result<()> {
+async fn run(core: &Arc<Core>, sink: &Sink, watches: &Watches, request: u64, command: Command) -> Result<()> {
+    let watch = || RequestWatch::new(sink, watches, request);
     match command {
         Command::ListInstances => {
             let instances = core.instances()?.iter().map(InstanceSummary::from).collect();
@@ -841,8 +908,8 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
             let status = tokio::task::spawn_blocking(move || c.confirm_launcher_update()).await?;
             sink.emit(Event::LauncherUpdate { request, status });
         }
-        Command::Search { query, kind, instance, offset } => {
-            let r = core.search(&query, kind, instance.as_deref(), offset).await?;
+        Command::Search { source, query, kind, instance, offset } => {
+            let r = core.search(source, &query, kind, instance.as_deref(), offset).await?;
             sink.emit(Event::SearchResults { request, hits: r.hits, offset: r.offset, total_hits: r.total_hits });
         }
         Command::ListContent { instance } => {
@@ -851,7 +918,8 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
         }
         Command::InstallContent { instance, project_id, version_id } => {
             let progress = throttled_progress(sink.clone(), request);
-            let manifest = core.install_content(&instance, &project_id, version_id.as_deref(), &progress).await?;
+            let w = watch();
+            let manifest = core.install_content(&instance, &project_id, version_id.as_deref(), &w.watch, &progress).await?;
             emit_content(sink, request, instance, &manifest);
         }
         Command::RemoveContent { instance, kind, file_name } => {
@@ -863,17 +931,19 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
             emit_content(sink, request, instance, &manifest);
         }
         Command::CheckUpdates { instance } => {
-            let updates = core.check_updates(&instance).await?;
-            sink.emit(Event::Updates { request, instance, updates });
+            let check = core.check_updates(&instance).await?;
+            sink.emit(Event::Updates { request, instance, updates: check.updates, warnings: check.warnings });
         }
         Command::ApplyUpdates { instance } => {
             let progress = throttled_progress(sink.clone(), request);
-            let report = core.apply_updates(&instance, &progress).await?;
-            emit_content_with_skips(sink, request, instance, &report.manifest, &report.skipped);
+            let w = watch();
+            let report = core.apply_updates(&instance, &w.watch, &progress).await?;
+            emit_content_with_skips(sink, request, instance, &report.manifest, &report.skipped, &report.warnings);
         }
         Command::ApplyUpdate { instance, project_id, version_id } => {
             let progress = throttled_progress(sink.clone(), request);
-            let manifest = core.apply_update(&instance, &project_id, &version_id, &progress).await?;
+            let w = watch();
+            let manifest = core.apply_update(&instance, &project_id, &version_id, &w.watch, &progress).await?;
             emit_content(sink, request, instance, &manifest);
         }
         Command::CheckModpackUpdate { instance } => {
@@ -883,7 +953,8 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
         }
         Command::ApplyModpackUpdate { instance, version_id } => {
             let progress = throttled_progress(sink.clone(), request);
-            let instance = core.apply_modpack_update(&instance, &version_id, &progress).await?;
+            let w = watch();
+            let instance = core.apply_modpack_update(&instance, &version_id, &w.watch, &progress).await?;
             sink.emit(Event::InstanceCreated { request, instance: (&instance).into() });
         }
         Command::ImportDetect { paths } => {
@@ -897,12 +968,14 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
         }
         Command::ImportModpack { path } => {
             let progress = throttled_progress(sink.clone(), request);
-            let instance = core.import_modpack(&path, &progress).await?;
+            let w = watch();
+            let instance = core.import_modpack(&path, &w.watch, &progress).await?;
             sink.emit(Event::InstanceCreated { request, instance: (&instance).into() });
         }
         Command::InstallModpack { project_id, version_id } => {
             let progress = throttled_progress(sink.clone(), request);
-            let instance = core.install_modpack(&project_id, version_id.as_deref(), &progress).await?;
+            let w = watch();
+            let instance = core.install_modpack(&project_id, version_id.as_deref(), &w.watch, &progress).await?;
             sink.emit(Event::InstanceCreated { request, instance: (&instance).into() });
         }
         Command::ExportModpack { instance, path, options } => {
@@ -921,6 +994,12 @@ async fn run(core: &Arc<Core>, sink: &Sink, request: u64, command: Command) -> R
             let (manifest, install) = core.install_local_content(&instance, &path).await?;
             emit_content(sink, request, instance.clone(), &manifest);
             sink.emit(Event::LocalContentInstalled { request, instance, file_name: install.file_name, kind: install.kind, title: install.title });
+        }
+        Command::CancelBlocked { target } => {
+            if let Some(w) = watches.lock().ok().and_then(|map| map.get(&target).cloned()) {
+                w.cancel();
+            }
+            sink.emit(Event::Ok { request });
         }
         Command::CleanStorage => {
             let freed = core.clean_all().await?;
@@ -1087,7 +1166,7 @@ fn emit_config(sink: &Sink, core: &Core, request: u64, config: crate::core::Conf
     let themes_dir = core.paths.root.join("themes");
     let _ = std::fs::create_dir_all(&themes_dir);
     let root = std::path::absolute(&core.paths.root).unwrap_or_else(|_| core.paths.root.clone());
-    sink.emit(Event::Config { request, theme: config.theme, on_launch: config.on_launch, animation_ms: config.animation_ms, instances_sort: config.instances_sort, check_updates: config.check_updates, update_channel: core.update_channel(), themes_dir, root, demo: core.is_demo() });
+    sink.emit(Event::Config { request, theme: config.theme, on_launch: config.on_launch, animation_ms: config.animation_ms, instances_sort: config.instances_sort, check_updates: config.check_updates, update_channel: core.update_channel(), themes_dir, root, demo: core.is_demo(), curseforge: core.curseforge_available() });
 }
 
 /// Startup tidy-up, then the automatic check: at start and whenever the channel's interval has passed (hourly on
@@ -1177,12 +1256,12 @@ async fn emit_java_info(sink: &Sink, core: &Arc<Core>, request: u64, message: &s
 }
 
 fn emit_content(sink: &Sink, request: u64, instance: String, manifest: &ContentManifest) {
-    emit_content_with_skips(sink, request, instance, manifest, &[]);
+    emit_content_with_skips(sink, request, instance, manifest, &[], &[]);
 }
 
-fn emit_content_with_skips(sink: &Sink, request: u64, instance: String, manifest: &ContentManifest, skipped_updates: &[SkippedUpdate]) {
+fn emit_content_with_skips(sink: &Sink, request: u64, instance: String, manifest: &ContentManifest, skipped_updates: &[SkippedUpdate], update_warnings: &[String]) {
     let entries = manifest.entries.iter().map(ContentSummary::from).collect();
-    sink.emit(Event::Content { request, instance, entries, skipped_updates: skipped_updates.to_vec() });
+    sink.emit(Event::Content { request, instance, entries, skipped_updates: skipped_updates.to_vec(), update_warnings: update_warnings.to_vec() });
 }
 
 

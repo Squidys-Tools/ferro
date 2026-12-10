@@ -161,7 +161,7 @@ focus_search :: proc() -> bool {
 	case .Instances:
 		wid = id("field:Search instances")
 	case .Browse:
-		wid = id("field:Search Modrinth")
+		wid = id(concat({"field:", browse_search_label()}))
 	case .Instance:
 		if app.tab == .Logs {wid = id("field:Search this log")}
 	}

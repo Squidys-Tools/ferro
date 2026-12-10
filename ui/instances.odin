@@ -429,8 +429,8 @@ dialog_new_instance :: proc(panel: Rect) {
 				start_import_detect()
 			}
 		}
-		if button(g, fonts, t, "Import .mrpack file...", {r.x + 160 * s, y, 170 * s, 38 * s}, .Ghost) {
-			path, picked := file_dialog(save = false)
+		if button(g, fonts, t, "Import modpack file...", {r.x + 160 * s, y, 190 * s, 38 * s}, .Ghost) {
+			path, picked := file_dialog(save = false, filter = MODPACK_FILTER)
 			if picked {
 				op_start(send(struct {op, path: string} {"import_modpack", path}), "Importing modpack")
 				close_dialog()
@@ -530,6 +530,7 @@ new_instance_next :: proc() {
 	case .Import:
 		if app.import_path != "" {
 			// A dropped .mrpack still uses the direct modpack import flow.
+			if op_busy("importing a modpack") {return}
 			close_dialog()
 			path := strings.clone(app.import_path, context.temp_allocator)
 			replace(&app.import_path, "")
@@ -765,6 +766,7 @@ tab_content :: proc(r: Rect, inst: Instance, kind: int) {
 		text_color := c.text if e.enabled else c.text_muted
 		draw_text(g, &fonts.strong, fit_text(&fonts.strong, e.title, text_w), tx, row.y + base_row_h / 2 - fonts.strong.height - 1 * s, text_color)
 		detail := e.version if e.version != "" else e.file_name
+		if e.source == "curseforge" {detail = concat({detail, "  ·  CurseForge"})}
 		if e.dependency {detail = concat({detail, "  ·  dependency"})}
 		if !e.enabled {detail = concat({detail, "  ·  disabled"})}
 		dw := muted(fit_text(&fonts.body, detail, text_w * 0.7), tx, row.y + base_row_h / 2 + 2 * s)
@@ -793,7 +795,7 @@ tab_content :: proc(r: Rect, inst: Instance, kind: int) {
 		y += row_h + 8 * s
 	}
 	if count == 0 {
-		muted(concat({"No ", nouns[kind], " yet. Add some from Modrinth with Add content."}), r.x + 4 * s, y + 8 * s)
+		muted(concat({"No ", nouns[kind], " yet. Add some from Modrinth or CurseForge with Add content."}), r.x + 4 * s, y + 8 * s)
 	}
 	scroll_end(g, t, "content", list, y - offset - list.y)
 }

@@ -91,28 +91,34 @@ open_browse :: proc(kind: int, target := "") {
 	navigate(.Browse)
 }
 
-set_status :: proc(text: string) {
+Queued_Status :: struct {
+	text:    string,
+	warning: bool,
+}
+
+set_status :: proc(text: string, warning := false) {
 	replace(&app.status, text)
+	app.status_warning = warning
 	app.status_at = time.tick_now()
 	// Wake up once more to hide the toast again.
 	win.SetTimer(app.hwnd, 1, STATUS_SECONDS * 1000 + 50, nil)
 }
 
 // Drops can install several files in one gesture; each result gets its own toast instead of overwriting the last.
-queue_status :: proc(text: string) {
+queue_status :: proc(text: string, warning := false) {
 	if app.status == "" || time.duration_seconds(time.tick_since(app.status_at)) >= STATUS_SECONDS {
-		set_status(text)
+		set_status(text, warning)
 		return
 	}
-	append(&app.status_queue, strings.clone(text))
+	append(&app.status_queue, Queued_Status{strings.clone(text), warning})
 }
 
 advance_status_queue :: proc() {
 	if app.status == "" || len(app.status_queue) == 0 || time.duration_seconds(time.tick_since(app.status_at)) < STATUS_SECONDS {return}
 	next := app.status_queue[0]
 	ordered_remove(&app.status_queue, 0)
-	set_status(next)
-	delete(next)
+	set_status(next.text, next.warning)
+	delete(next.text)
 }
 
 frame :: proc(sync_interval: u32 = 1) {
@@ -564,7 +570,11 @@ toasts :: proc(W, H, pad: f32) {
 	if app.status != "" && time.duration_seconds(time.tick_since(app.status_at)) < STATUS_SECONDS {
 		lines := wrap_text(&fonts.body, app.status, w - 60 * s, 2)
 		r := toast(x, &y, w, len(lines))
-		glyph(g, .Check, r.x + 22 * s, r.y + r.h / 2, c.success)
+		if app.status_warning {
+			glyph(g, .Warning, r.x + 22 * s, r.y + r.h / 2, c.warning)
+		} else {
+			glyph(g, .Check, r.x + 22 * s, r.y + r.h / 2, c.success)
+		}
 		for line, i in lines {
 			draw_text(g, &fonts.body, line, r.x + 42 * s, r.y + 14 * s + f32(i) * fonts.body.height, c.text)
 		}
@@ -578,6 +588,15 @@ toasts :: proc(W, H, pad: f32) {
 draw_dialog :: proc(W, H: f32) {
 	g, t, fonts, s := &app.gfx, &app.theme, &app.fonts, ui.scale
 	c := &t.colors
+	// The blocked-files dialog belongs to its operation and goes away by itself when that finishes. Close it before
+	// drawing anything, so the frame that closes it is a complete frame without the backdrop.
+	if app.dialog.kind == .Blocked && (app.blocked.request == 0 || app.blocked.request != app.op.request) {
+		// If something else took over `app.op` while the core still waits for the files, nobody could finish that
+		// wait any more: cancel it rather than leave the operation hanging behind a closed dialog.
+		cancel_blocked()
+		close_dialog()
+		return
+	}
 	draw_slot(g, .Dialog_Backdrop, {0, 0, W, H})
 	w, h: f32
 	switch app.dialog.kind {
@@ -592,9 +611,13 @@ draw_dialog :: proc(W, H: f32) {
 	case .New_Instance: w, h = min(W - 80 * s, 860 * s), min(H - 80 * s, 540 * s)
 	case .Report_Problem: w, h = min(W - 80 * s, 820 * s), min(H - 80 * s, 660 * s)
 	case .Launch_Check: w, h = min(W - 80 * s, 760 * s), min(H - 80 * s, 560 * s)
+	case .Blocked: w, h = min(W - 80 * s, 760 * s), min(H - 80 * s, 236 * s + 3 * fonts.body.height + 68 * s * f32(max(1, len(app.blocked.files))))
 	}
 	panel := Rect{(W - w) / 2, (H - h) / 2, w, h}
-	if ui.escape || (ui.mouse_pressed && !contains(panel, ui.mouse)) {
+	if app.dialog.kind == .Blocked {
+		// The operation is waiting on this dialog: Escape cancels it and a stray click outside does nothing.
+		if ui.escape {cancel_blocked()}
+	} else if ui.escape || (ui.mouse_pressed && !contains(panel, ui.mouse)) {
 		close_dialog()
 		return
 	}
@@ -609,6 +632,8 @@ draw_dialog :: proc(W, H: f32) {
 		dialog_report_problem(inner)
 	case .Launch_Check:
 		dialog_launch_check(inner)
+	case .Blocked:
+		dialog_blocked(inner)
 	case .Rename_Skin:
 		dialog_rename_skin(inner)
 	case .Delete_Skin:
@@ -769,6 +794,71 @@ draw_dialog :: proc(W, H: f32) {
 
 // ---------------------------------------------------------------------------------------------------------------
 // Shared pieces
+
+// CurseForge files that need a manual download. Ferro never downloads them itself: it opens each file's page, and
+// the core picks a file up from the watched folder once its name, size and fingerprint match.
+dialog_blocked :: proc(inner: Rect) {
+	g, t, fonts, s := &app.gfx, &app.theme, &app.fonts, ui.scale
+	c := &t.colors
+	b := &app.blocked
+	missing := blocked_missing()
+	page_title("Download from CurseForge", inner)
+	y := inner.y + fonts.title.height + 18 * s
+	intro := wrap_text(&fonts.body, "The authors of these files don't allow launchers to download them. Download each one from its CurseForge page; ferro picks it up as soon as it lands in the folder below and checks it is the exact file CurseForge lists.", inner.w, 3)
+	for line in intro {
+		muted(line, inner.x, y)
+		y += fonts.body.height + 2 * s
+	}
+	folder := b.folders[0] if len(b.folders) > 0 else ""
+	if folder != "" {
+		y += 6 * s
+		muted(fit_text(&fonts.body, concat({"Watching ", folder}), inner.w), inner.x, y)
+		y += fonts.body.height
+	}
+	y += 14 * s
+
+	list := Rect{inner.x, y, inner.w, inner.y + inner.h - 62 * s - y}
+	offset := scroll_begin(g, "blocked", list)
+	ry := list.y + offset
+	row_h := 60 * s
+	for f in b.files {
+		row := Rect{list.x, ry, list.w - 12 * s, row_h}
+		draw_slot(g, .Panel, row)
+		if f.found {
+			glyph(g, .Check, row.x + 22 * s, row.y + row_h / 2, c.success)
+		} else {
+			glyph(g, .External, row.x + 22 * s, row.y + row_h / 2, c.text_muted)
+		}
+		tw := row.w - 44 * s - 150 * s
+		draw_text(g, &fonts.strong, fit_text(&fonts.strong, f.title, tw), row.x + 44 * s, row.y + 10 * s, c.text)
+		state := "found and verified" if f.found else "waiting"
+		muted(fit_text(&fonts.body, concat({f.file_name, "  ·  ", format_bytes(f.size), "  ·  ", state}), tw), row.x + 44 * s, row.y + 12 * s + fonts.strong.height)
+		if !f.found && button(g, fonts, t, "Open page", {row.x + row.w - 140 * s, row.y + (row_h - 36 * s) / 2, 128 * s, 36 * s}, .Secondary, f.file_name, Icon.External) {
+			open_path(f.page_url)
+		}
+		ry += row_h + 8 * s
+	}
+	scroll_end(g, t, "blocked", list, ry - offset - list.y)
+
+	by := inner.y + inner.h - 42 * s
+	if missing == 0 {
+		muted("All files found. Continuing...", inner.x, by + (42 * s - fonts.body.height) / 2)
+	} else {
+		muted(fmt.tprintf("%d of %d still missing", missing, len(b.files)), inner.x, by + (42 * s - fonts.body.height) / 2)
+	}
+	if button(g, fonts, t, "Cancelling..." if b.cancel != 0 else "Cancel", {inner.x + inner.w - 120 * s, by, 120 * s, 42 * s}, .Ghost) {
+		cancel_blocked()
+	}
+	if missing > 1 && button(g, fonts, t, "Open all pages", {inner.x + inner.w - 284 * s, by, 156 * s, 42 * s}, .Secondary) {
+		for f in b.files {
+			if !f.found {open_path(f.page_url)}
+		}
+	}
+	folder_x := inner.x + inner.w - (440 * s if missing > 1 else 276 * s)
+	if folder != "" && button(g, fonts, t, "Open folder", {folder_x, by, 148 * s, 42 * s}, .Ghost, icon = Icon.Folder) {
+		open_path(folder)
+	}
+}
 
 // Automation ids for per-problem fixes must be unique even when several rows have the same check id.
 launch_check_fix_automation :: proc(p: Launch_Check_Problem, index: int) -> string {

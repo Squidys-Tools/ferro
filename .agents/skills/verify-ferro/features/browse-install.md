@@ -4,9 +4,10 @@ Browse searches Modrinth (or, on a demo root, the fake catalog) for mods, resour
 
 ## Sub-features
 
+- `browse-source` covers the Modrinth / CurseForge switch next to the picker (`ferro ui click segment:browse-sourceCurseForge`). CurseForge on a demo root searches the fake `cf:` catalog; a build without a key shows "CurseForge isn't available in this build." Installing `hand-delivered` (a blocked file) opens "Download from CurseForge"; copy its jar from `demo/blocked` into `demo/downloads` to finish.
 - `browse-target` covers the target-instance picker (top left, "<name> · <version> · <loader>") and its dropdown menu of instances.
 - `browse-kinds` covers the tabs: Mods / Resource packs / Shaders / Modpacks (the heading changes to "Browse <kind>").
-- `browse-search` covers the "Search Modrinth" field, the result count ("133 results" on demo, "11.3k results" live), "Load more", and "No results."
+- `browse-search` covers the "Search Modrinth" / "Search CurseForge" field, the result count ("133 results" on demo, "11.3k results" live), "Load more", and "No results."
 - `browse-install` covers Install, then Installing..., then Installed, with dependencies pulled in.
 - `browse-versions` covers the Versions button, which opens a version picker dialog.
 - `browse-empty` covers what Browse shows with no instances: "Create one first." plus a New instance button.

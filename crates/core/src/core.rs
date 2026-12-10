@@ -6,7 +6,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{self, Account, AccountStore, DeviceCode};
-use crate::content::{self, ContentKind, ContentManifest, Update, UpdateReport};
+use crate::blocked::{self, Watch};
+use crate::curseforge::{self, CurseForge};
+use crate::content::{self, ContentKind, ContentManifest, UpdateReport};
 use crate::demo::{self, Catalog};
 use crate::diagnostics::{self, DiagnosticsReport, ErrorLog};
 use crate::duplicate;
@@ -23,11 +25,39 @@ use crate::logs;
 use crate::saves;
 use crate::servers;
 use crate::skins::{self, SkinEntry, SkinLibrary, SkinModel};
-use crate::modrinth::{Modrinth, SearchFilter, SearchResults, Version};
+use crate::modrinth::{Modrinth, Project, SearchFilter, SearchResults, Version};
 use crate::mrpack::{self, ExportOptions, ModpackUpdate};
 use crate::paths::Paths;
 use crate::preflight::{self, JavaFacts, JavaSource, LaunchCheck, ModFacts};
 use crate::settings::{self, InstanceChanges};
+use crate::source::{Source, Sources};
+
+/// Runs an operation that may need files CurseForge won't let us download. `$op` is an async block that takes the
+/// locks it needs; when it stops with `NeedFiles` (before changing anything), the files are waited for with no locks
+/// held, so other content operations, launches and cleanup carry on, and then `$op` runs again. Running it again
+/// re-resolves its plan under the locks, so a plan that changed meanwhile is handled like any other run (if it now
+/// needs different files, those are waited for too). Copies found while waiting are staged outside the store, so
+/// cleanup can't remove them, and any left unused are discarded. A macro rather than an `AsyncFnMut` because those
+/// futures aren't provably `Send` for `tokio::spawn` yet.
+macro_rules! with_blocked_files {
+    ($core:expr, $watch:expr, $op:expr) => {{
+        let mut waited = Vec::new();
+        let mut round = 0;
+        let result = loop {
+            round += 1;
+            match $op.await {
+                Err(e) => {
+                    if let Err(e) = $core.wait_for_blocked(e, round, $watch, &mut waited).await {
+                        break Err(e);
+                    }
+                }
+                ok => break ok,
+            }
+        };
+        $core.discard_staged(waited).await;
+        result
+    }};
+}
 
 /// Folder inside `instances/` that deleted instances are moved to before removal.
 const TRASH: &str = ".trash";
@@ -81,6 +111,9 @@ pub struct Config {
     pub check_updates: bool,
     /// Release channel; unset follows the running build (a nightly build follows Nightly).
     pub update_channel: Option<crate::self_update::Channel>,
+    /// Overrides the CurseForge API key built into this binary. `FERRO_CURSEFORGE_API_KEY` overrides both.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub curseforge_api_key: Option<String>,
 }
 
 fn default_check_updates() -> bool {
@@ -98,6 +131,7 @@ impl Default for Config {
             instances_sort: InstancesSort::default(),
             check_updates: default_check_updates(),
             update_channel: None,
+            curseforge_api_key: None,
         }
     }
 }
@@ -171,6 +205,8 @@ impl DiagnosticsSnapshots {
 pub struct Core {
     pub paths: Paths,
     http: std::sync::OnceLock<reqwest::Client>,
+    /// CurseForge client, `None` when no API key is available (CurseForge is then simply unavailable).
+    curseforge: std::sync::OnceLock<Option<CurseForge>>,
     config: std::sync::Mutex<Config>,
     accounts_lock: tokio::sync::Mutex<()>,
     /// Serialises edits to instance content manifests.
@@ -212,6 +248,7 @@ impl Core {
         Ok(Self {
             paths,
             http: Default::default(),
+            curseforge: Default::default(),
             config: std::sync::Mutex::new(config),
             accounts_lock: Default::default(),
             content_lock: Default::default(),
@@ -235,6 +272,58 @@ impl Core {
 
     pub(crate) fn http(&self) -> &reqwest::Client {
         self.http.get_or_init(crate::download::client)
+    }
+
+    fn curseforge(&self) -> Option<&CurseForge> {
+        self.curseforge
+            .get_or_init(|| curseforge::resolve_key(self.config().curseforge_api_key.as_deref()).map(CurseForge::new))
+            .as_ref()
+    }
+
+    /// True when CurseForge can be browsed (a key is available, or demo data answers offline).
+    pub fn curseforge_available(&self) -> bool {
+        self.demo.is_some() || self.curseforge().is_some()
+    }
+
+    /// Where blocked CurseForge files are looked for when the caller didn't say: the demo root's fake Downloads
+    /// folder on demo data, otherwise the user's Downloads folder.
+    pub fn default_downloads_dir(&self) -> Option<PathBuf> {
+        if self.demo.is_some() { Some(demo::downloads_dir(&self.paths)) } else { blocked::downloads_dir() }
+    }
+
+    fn watch_with_defaults(&self, watch: &Watch) -> Watch {
+        let mut watch = watch.clone();
+        if watch.dirs.is_empty() {
+            watch.dirs.extend(self.default_downloads_dir());
+        }
+        watch
+    }
+
+    fn sources<'a>(&'a self, watch: &'a Watch) -> Sources<'a> {
+        Sources { http: self.http(), cf: self.curseforge(), watch }
+    }
+
+    /// After an operation stopped with `NeedFiles`: waits for the files (no locks are held here) and says whether to run
+    /// the operation again. Anything else ends the run.
+    async fn wait_for_blocked(&self, err: anyhow::Error, round: usize, watch: &Watch, waited: &mut Vec<blocked::BlockedFile>) -> Result<()> {
+        const ROUNDS: usize = 4;
+        match err.downcast::<blocked::NeedFiles>() {
+            Ok(need) if round < ROUNDS => {
+                let mut files = need.0;
+                let waiting = blocked::wait(&self.paths, &mut files, watch).await;
+                waited.extend(files);
+                waiting
+            }
+            Ok(need) => Err(anyhow::anyhow!("{need}")),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn discard_staged(&self, waited: Vec<blocked::BlockedFile>) {
+        if !waited.is_empty() {
+            let paths = self.paths.clone();
+            let _ = tokio::task::spawn_blocking(move || blocked::discard_staged(&paths, &waited)).await;
+        }
     }
 
     fn instance_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -478,6 +567,23 @@ impl Core {
         if let Some(cat) = &self.demo {
             project_names.extend(cat.projects.iter().map(|p| (p.hit.project_id.clone(), p.hit.title.clone())));
         }
+        let mut mods: Vec<ModFacts> = manifest.entries.iter().filter_map(ModFacts::from_entry).collect();
+        if preflight::needs_jar_facts(&mods, &instance.config.loader) {
+            // Read-only: a requirement recorded with one source's project id may be installed from the other source.
+            let files: Vec<Option<PathBuf>> = manifest
+                .entries
+                .iter()
+                .filter(|e| e.kind == ContentKind::Mod)
+                .map(|e| e.enabled.then(|| e.path(&instance.game_dir())))
+                .collect();
+            let jars = tokio::task::spawn_blocking(move || {
+                files.into_iter().map(|f| f.map(|p| preflight::JarFacts::from(crate::mod_ids::read(&p)))).collect::<Vec<_>>()
+            })
+            .await?;
+            for (m, jar) in mods.iter_mut().zip(jars) {
+                m.jar = jar;
+            }
+        }
         let facts = preflight::LaunchFacts {
             required_java_major,
             java,
@@ -486,7 +592,7 @@ impl Core {
             total_memory_mb: self.physical_memory_mb(),
             instance_loader: instance.config.loader.clone(),
             minecraft: instance.config.minecraft.clone(),
-            mods: manifest.entries.iter().filter_map(ModFacts::from_entry).collect(),
+            mods,
             free_disk_bytes: self.free_disk_bytes(),
             project_names,
         };
@@ -557,8 +663,8 @@ impl Core {
         instance::find(&self.paths, id)
     }
 
-    /// Searches Modrinth. With an instance, results are limited to its Minecraft version and loader.
-    pub async fn search(&self, query: &str, kind: SearchKind, instance: Option<&str>, offset: u32) -> Result<SearchResults> {
+    /// Searches Modrinth or CurseForge. With an instance, results are limited to its Minecraft version and loader.
+    pub async fn search(&self, source: Source, query: &str, kind: SearchKind, instance: Option<&str>, offset: u32) -> Result<SearchResults> {
         let instance = instance.map(|i| self.instance(i)).transpose()?;
         let (project_type, loaders): (&str, &[&str]) = match (kind, &instance) {
             (SearchKind::Modpack, _) => ("modpack", &["fabric", "quilt", "neoforge", "forge"]),
@@ -569,7 +675,14 @@ impl Core {
         };
         let game_version = instance.as_ref().filter(|_| kind != SearchKind::Modpack).map(|i| i.config.minecraft.as_str());
         if let Some(cat) = &self.demo {
-            return Ok(cat.search(query, project_type, game_version, loaders, offset, 20));
+            return Ok(cat.search(source, query, project_type, game_version, loaders, offset, 20));
+        }
+        if source == Source::Curseforge {
+            let cf = self.curseforge().context(crate::source::CURSEFORGE_UNAVAILABLE)?;
+            let class = curseforge::class_for(project_type).context("unknown project type")?;
+            // CurseForge filters by one loader. A Quilt instance's list ends with Fabric, which has far more mods.
+            let loader = if kind == SearchKind::Mod && game_version.is_some() { loaders.last().copied() } else { None };
+            return cf.search(query, class, game_version, loader, offset, 20).await;
         }
         let filter = SearchFilter { project_type, game_version, loaders };
         Modrinth { http: self.http() }.search(query, &filter, offset, 20).await
@@ -583,19 +696,21 @@ impl Core {
             content::save(&instance, &manifest)?;
             return Ok(manifest);
         }
-        content::sync(self.http(), &instance).await
+        let watch = Watch::none();
+        content::sync(&self.sources(&watch), &instance).await
     }
 
-    pub async fn install_content(&self, instance: &str, project: &str, version: Option<&str>, progress: &ProgressFn) -> Result<ContentManifest> {
+    pub async fn install_content(&self, instance: &str, project: &str, version: Option<&str>, watch: &Watch, progress: &ProgressFn) -> Result<ContentManifest> {
         let instance = self.instance(instance)?;
-        let manifest = {
-            let _storage = self.storage_lock.read().await;
-            let _guard = self.content_lock.lock().await;
-            match &self.demo {
-                Some(cat) => demo::install(cat, &self.paths, &instance, project, version, true)?,
-                None => content::install(self.http(), &self.paths, &instance, Some(project), version, true, progress).await?,
-            }
-        };
+        let watch = self.watch_with_defaults(watch);
+        let manifest = with_blocked_files!(self, &watch, async {
+                let _storage = self.storage_lock.read().await;
+                let _guard = self.content_lock.lock().await;
+                match &self.demo {
+                    Some(cat) => demo::install_watched(cat, &self.paths, &instance, project, version, true, &watch).await,
+                    None => content::install(&self.sources(&watch), &self.paths, &instance, Some(project), version, true, progress).await,
+                }
+            })?;
         self.clean_store().await?;
         Ok(manifest)
     }
@@ -616,50 +731,56 @@ impl Core {
         content::set_enabled(&instance, kind, file_name, enabled)
     }
 
-    pub async fn check_updates(&self, instance: &str) -> Result<Vec<Update>> {
+    pub async fn check_updates(&self, instance: &str) -> Result<content::UpdateCheck> {
         let instance = self.instance(instance)?;
         let _guard = self.content_lock.lock().await;
         match &self.demo {
-            Some(cat) => demo::check_updates(cat, &instance),
-            None => content::check_updates(self.http(), &instance).await,
+            Some(cat) => demo::check_update_sources(cat, &self.paths, &instance),
+            None => content::check_updates(&self.sources(&Watch::none()), &instance).await,
         }
     }
 
-    pub async fn apply_updates(&self, instance: &str, progress: &ProgressFn) -> Result<UpdateReport> {
+    pub async fn apply_updates(&self, instance: &str, watch: &Watch, progress: &ProgressFn) -> Result<UpdateReport> {
         let instance = self.instance(instance)?;
-        let report = {
-            let _storage = self.storage_lock.read().await;
-            let _guard = self.content_lock.lock().await;
-            match &self.demo {
-                Some(cat) => demo::apply_updates(cat, &self.paths, &instance, progress)?,
-                None => content::apply_updates(self.http(), &self.paths, &instance, progress).await?,
-            }
-        };
+        let watch = self.watch_with_defaults(watch);
+        let report = with_blocked_files!(self, &watch, async {
+                let _storage = self.storage_lock.read().await;
+                let _guard = self.content_lock.lock().await;
+                match &self.demo {
+                    Some(cat) => demo::apply_updates_watched(cat, &self.paths, &instance, &watch, progress).await,
+                    None => content::apply_updates(&self.sources(&watch), &self.paths, &instance, progress).await,
+                }
+            })?;
         self.clean_store().await?;
         Ok(report)
     }
 
     /// Applies one update; dependencies stay dependencies.
-    pub async fn apply_update(&self, instance: &str, project: &str, version: &str, progress: &ProgressFn) -> Result<ContentManifest> {
+    pub async fn apply_update(&self, instance: &str, project: &str, version: &str, watch: &Watch, progress: &ProgressFn) -> Result<ContentManifest> {
         let instance = self.instance(instance)?;
-        let manifest = {
-            let _storage = self.storage_lock.read().await;
-            let _guard = self.content_lock.lock().await;
-            match &self.demo {
-                Some(cat) => demo::install(cat, &self.paths, &instance, project, Some(version), false)?,
-                None => content::install(self.http(), &self.paths, &instance, Some(project), Some(version), false, progress).await?,
-            }
-        };
+        let watch = self.watch_with_defaults(watch);
+        let manifest = with_blocked_files!(self, &watch, async {
+                let _storage = self.storage_lock.read().await;
+                let _guard = self.content_lock.lock().await;
+                match &self.demo {
+                    Some(cat) => demo::install_watched(cat, &self.paths, &instance, project, Some(version), false, &watch).await,
+                    None => content::install(&self.sources(&watch), &self.paths, &instance, Some(project), Some(version), false, progress).await,
+                }
+            })?;
         self.clean_store().await?;
         Ok(manifest)
     }
 
-    pub async fn import_modpack(&self, path: &std::path::Path, progress: &ProgressFn) -> Result<Instance> {
-        let _storage = self.storage_lock.read().await;
-        match &self.demo {
-            Some(cat) => demo::import_modpack(cat, &self.paths, path, progress),
-            None => mrpack::import(self.http(), &self.paths, path, None, false, progress).await,
-        }
+    /// Creates an instance from a `.mrpack` or a CurseForge modpack zip.
+    pub async fn import_modpack(&self, path: &std::path::Path, watch: &Watch, progress: &ProgressFn) -> Result<Instance> {
+        let watch = self.watch_with_defaults(watch);
+        with_blocked_files!(self, &watch, async {
+            let _storage = self.storage_lock.read().await;
+            match &self.demo {
+                Some(cat) => demo::import_modpack_watched(cat, &self.paths, path, &watch, progress).await,
+                None => mrpack::import(&self.sources(&watch), &self.paths, path, None, progress).await,
+            }
+        })
     }
 
     /// Finds instances from other launchers. Demo roots scan only the fake launcher data inside the demo root.
@@ -693,12 +814,18 @@ impl Core {
                 };
                 match prepared {
                     Ok((instance, mut warnings)) => {
+                        // The CurseForge app records which project and file each mod came from; keep that link.
+                        if selection.source == crate::launcher_import::ImportSource::Curseforge && selection.path.is_dir()
+                            && let Err(e) = launcher_import::link_curseforge_addons(&instance, &selection.path)
+                        {
+                            warnings.push(format!("couldn't read the CurseForge app's mod list: {e:#}"));
+                        }
                         let sync = match &self.demo {
                             Some(cat) => demo::sync_catalog(cat, &instance),
-                            None => content::sync(self.http(), &instance).await,
+                            None => content::sync(&self.sources(&Watch::none()), &instance).await,
                         };
                         if let Err(e) = sync {
-                            warnings.push(format!("couldn't match imported files against Modrinth: {e:#}"));
+                            warnings.push(format!("couldn't match imported files against Modrinth or CurseForge: {e:#}"));
                         }
                         Ok((instance, warnings))
                     }
@@ -734,15 +861,16 @@ impl Core {
         Ok((manifest, install))
     }
 
-    pub async fn install_modpack(&self, project: &str, version: Option<&str>, progress: &ProgressFn) -> Result<Instance> {
-        let instance = {
-            let _storage = self.storage_lock.read().await;
-            match &self.demo {
-                Some(cat) => demo::install_modpack(cat, &self.paths, project, version, progress)?,
-                None => mrpack::install_from_modrinth(self.http(), &self.paths, project, version, progress).await?,
-            }
-        };
-        // The downloaded .mrpack itself is no longer needed.
+    pub async fn install_modpack(&self, project: &str, version: Option<&str>, watch: &Watch, progress: &ProgressFn) -> Result<Instance> {
+        let watch = self.watch_with_defaults(watch);
+        let instance = with_blocked_files!(self, &watch, async {
+                let _storage = self.storage_lock.read().await;
+                match &self.demo {
+                    Some(cat) => demo::install_modpack_watched(cat, &self.paths, project, version, &watch, progress).await,
+                    None => mrpack::install_from_source(&self.sources(&watch), &self.paths, project, version, progress).await,
+                }
+            })?;
+        // The downloaded pack archive itself is no longer needed.
         self.clean_store().await?;
         Ok(instance)
     }
@@ -758,28 +886,30 @@ impl Core {
         let instance = self.instance(instance)?;
         match &self.demo {
             Some(cat) => demo::check_modpack_update(cat, &instance),
-            None => mrpack::check_update(self.http(), &self.paths, &instance, progress).await,
+            None => mrpack::check_update(&self.sources(&Watch::none()), &self.paths, &instance, progress).await,
         }
     }
 
-    pub async fn apply_modpack_update(&self, instance: &str, version: &str, progress: &ProgressFn) -> Result<Instance> {
-        let instance = self.instance(instance)?;
-        let instance_lock = self.instance_lock(&instance.id);
-        let _instance_guard = instance_lock.lock().await;
-        if instance::game_is_running(&instance) {
-            anyhow::bail!("close `{}` before updating its modpack", instance.config.name);
-        }
-        let _operation_lock = mrpack::lock_instance_operation(&instance)?;
-        mrpack::recover_instance_updates(&instance.dir)?;
-        let instance = instance::find(&self.paths, &instance.id)?;
-        let updated = {
-            let _storage = self.storage_lock.read().await;
-            let _guard = self.content_lock.lock().await;
-            match &self.demo {
-                Some(cat) => demo::apply_modpack_update(cat, &self.paths, &instance, version, progress)?,
-                None => mrpack::apply_update(self.http(), &self.paths, &instance, version, progress).await?,
-            }
-        };
+    pub async fn apply_modpack_update(&self, instance: &str, version: &str, watch: &Watch, progress: &ProgressFn) -> Result<Instance> {
+        let id = self.instance(instance)?.id;
+        let watch = self.watch_with_defaults(watch);
+        let instance_lock = self.instance_lock(&id);
+        let updated = with_blocked_files!(self, &watch, async {
+                let _instance_guard = instance_lock.lock().await;
+                let instance = instance::find(&self.paths, &id)?;
+                if instance::game_is_running(&instance) {
+                    anyhow::bail!("close `{}` before updating its modpack", instance.config.name);
+                }
+                let _operation_lock = mrpack::lock_instance_operation(&instance)?;
+                mrpack::recover_instance_updates(&instance.dir)?;
+                let instance = instance::find(&self.paths, &instance.id)?;
+                let _storage = self.storage_lock.read().await;
+                let _guard = self.content_lock.lock().await;
+                match &self.demo {
+                    Some(cat) => demo::apply_modpack_update_watched(cat, &self.paths, &instance, version, &watch, progress).await,
+                    None => mrpack::apply_update(&self.sources(&watch), &self.paths, &instance, version, progress).await,
+                }
+            })?;
         self.clean_store().await?;
         Ok(updated)
     }
@@ -836,13 +966,37 @@ impl Core {
             let loaders = ContentKind::from_project_type(&p.hit.project_type).map_or(&[][..], |k| k.loaders(&instance.config.loader));
             return cat.versions(project, loaders, Some(&instance.config.minecraft));
         }
-        let mr = Modrinth { http: self.http() };
+        let watch = Watch::none();
+        let src = self.sources(&watch);
         let Some(instance) = instance.map(|i| self.instance(i)).transpose()? else {
-            return mr.project_versions(project, &[], &[]).await;
+            return src.versions(project, &[], None).await;
         };
-        let p = mr.project(project).await?;
+        let p = src.project(project).await?;
         let loaders = ContentKind::from_project_type(&p.project_type).map_or(&[][..], |k| k.loaders(&instance.config.loader));
-        mr.project_versions(&p.id, loaders, &[&instance.config.minecraft]).await
+        src.versions(&p.id, loaders, Some(&instance.config.minecraft)).await
+    }
+
+    /// Finds a project by id or slug on one source (`cf:<id>`, a numeric CurseForge id, or a slug).
+    pub async fn resolve_project(&self, source: Source, id_or_slug: &str) -> Result<Project> {
+        let id_or_slug = id_or_slug.trim();
+        if let Some(cat) = &self.demo {
+            return cat.find_project(source, id_or_slug).map(|p| p.to_project());
+        }
+        let watch = Watch::none();
+        let src = self.sources(&watch);
+        match source {
+            Source::Modrinth => src.project(id_or_slug).await,
+            Source::Curseforge => {
+                if curseforge::is_curseforge(id_or_slug) {
+                    return src.project(id_or_slug).await;
+                }
+                if let Ok(id) = id_or_slug.parse::<u32>() {
+                    return src.project(&curseforge::prefixed(id)).await;
+                }
+                let cf = src.curseforge()?;
+                Ok(cf.find_slug(id_or_slug).await?.with_context(|| format!("CurseForge has no project `{id_or_slug}`"))?.to_project())
+            }
+        }
     }
 
     pub async fn icon(&self, url: &str, size: u32) -> Result<icons::Icon> {
@@ -963,10 +1117,11 @@ impl Core {
         let recent = self.error_log.snapshot();
         let extra = extra_errors.to_vec();
         let mut literal_secrets = Vec::new();
-        if let Some(id) = self.config().msa_client_id
-            && !id.trim().is_empty()
-        {
-            literal_secrets.push(id);
+        let config = self.config();
+        for secret in [config.msa_client_id, config.curseforge_api_key].into_iter().flatten() {
+            if !secret.trim().is_empty() {
+                literal_secrets.push(secret.trim().to_string());
+            }
         }
         tokio::task::spawn_blocking(move || diagnostics::collect(demo, &java, inst.as_ref(), &recent, &extra, &literal_secrets))
             .await
@@ -1391,7 +1546,7 @@ mod tests {
             .unwrap();
 
         let err = core
-            .apply_modpack_update("kitchen-sink", &update.new_version_id, &silent)
+            .apply_modpack_update("kitchen-sink", &update.new_version_id, &Watch::none(), &silent)
             .await
             .unwrap_err();
         assert!(
@@ -1403,7 +1558,7 @@ mod tests {
 
         drop(locked);
         let updated = core
-            .apply_modpack_update("kitchen-sink", &update.new_version_id, &silent)
+            .apply_modpack_update("kitchen-sink", &update.new_version_id, &Watch::none(), &silent)
             .await
             .unwrap();
         assert_eq!(updated.config.modpack.as_ref().unwrap().version, update.new_version_number);
@@ -1532,7 +1687,7 @@ mod tests {
             .await
             .unwrap();
         let err = core
-            .apply_modpack_update("kitchen-sink", &update.new_version_id, &silent)
+            .apply_modpack_update("kitchen-sink", &update.new_version_id, &Watch::none(), &silent)
             .await
             .unwrap_err();
         assert!(
@@ -1550,6 +1705,140 @@ mod tests {
             .status();
         let _ = launched.child.kill();
         let _ = launched.child.wait();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// While an install waits for a file the user has to download by hand, no launcher lock is held: other content
+    /// operations, store cleanup (which needs the storage write lock) and launches all go ahead. A file found while
+    /// waiting is staged outside the store, so cleanup can't remove it before the install links it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn other_work_proceeds_while_a_blocked_file_is_pending() {
+        use std::time::Duration;
+        let root = std::env::temp_dir().join(format!("ferro-blocked-pending-{}", uuid::Uuid::new_v4().simple()));
+        demo::generate(&root, false).unwrap();
+        let core = Arc::new(Core::new(Some(root.clone())).unwrap());
+        let silent: ProgressFn = Arc::new(|_, _, _| {});
+        let mixed = instance::list(&core.paths).unwrap().into_iter().find(|i| i.config.name == "Mixed Sources").unwrap().id;
+        let downloads = root.join("pending-downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+
+        let (missing_tx, mut missing_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+        let mut watch = Watch::new(Arc::new(move |files: &[blocked::BlockedFile], _: &[PathBuf]| {
+            let _ = missing_tx.send(files.iter().filter(|f| !f.found).count());
+        }));
+        watch.dirs = vec![downloads.clone()];
+        watch.poll = Duration::from_millis(20);
+        let (install_core, install_watch, install_progress, id) = (core.clone(), watch.clone(), silent.clone(), mixed.clone());
+        let installing =
+            tokio::spawn(async move { install_core.install_content(&id, demo::BLOCKED_SLUG, None, &install_watch, &install_progress).await });
+        let missing = tokio::time::timeout(Duration::from_secs(10), missing_rx.recv()).await.expect("the install starts waiting").unwrap();
+        assert_eq!(missing, 1);
+
+        let quick = Duration::from_secs(10);
+        tokio::time::timeout(quick, core.content("kitchen-sink")).await.expect("content isn't blocked").unwrap();
+        tokio::time::timeout(quick, core.content(&mixed)).await.expect("not even for the waiting instance").unwrap();
+        tokio::time::timeout(quick, core.check_updates("kitchen-sink")).await.expect("update checks aren't blocked").unwrap();
+        let other = core.content("kitchen-sink").await.unwrap().entries.into_iter().find(|e| e.kind == ContentKind::Mod).unwrap();
+        tokio::time::timeout(quick, core.set_content_enabled("kitchen-sink", other.kind, &other.file_name, false))
+            .await
+            .expect("other content edits aren't blocked")
+            .unwrap();
+        tokio::time::timeout(quick, core.clean_all()).await.expect("cleanup gets the storage write lock").unwrap();
+        let launched = tokio::time::timeout(quick, core.launch("kitchen-sink", None, None, Verify::Size, false, &silent))
+            .await
+            .expect("launching isn't blocked")
+            .unwrap();
+        stop_launched(launched);
+
+        // "Download" the file; the install finishes and links it.
+        for f in std::fs::read_dir(demo::blocked_source_dir(&core.paths)).unwrap().flatten() {
+            std::fs::copy(f.path(), downloads.join(f.file_name())).unwrap();
+        }
+        let manifest = tokio::time::timeout(quick, installing).await.expect("the install finishes").unwrap().unwrap();
+        let entry = manifest.entries.iter().find(|e| e.file_name.starts_with("hand-delivered")).expect("blocked mod installed");
+        let game = instance::find(&core.paths, &mixed).unwrap().game_dir();
+        assert!(entry.path(&game).is_file());
+        let staging = blocked::staging_dir(&core.paths);
+        assert!(!staging.exists() || std::fs::read_dir(&staging).unwrap().count() == 0, "nothing is left in staging");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Demo data: CurseForge's build of Loom API is the same mod (`loom_api` in the jar) as Modrinth's Loom API.
+    #[tokio::test]
+    async fn mixed_sources_never_install_the_same_mod_twice_and_preflight_matches_by_mod_id() {
+        let root = std::env::temp_dir().join(format!("ferro-mixed-dupes-{}", uuid::Uuid::new_v4().simple()));
+        demo::generate(&root, false).unwrap();
+        let core = Core::new(Some(root.clone())).unwrap();
+        let silent: ProgressFn = Arc::new(|_, _, _| {});
+        let mixed = instance::list(&core.paths).unwrap().into_iter().find(|i| i.config.name == "Mixed Sources").unwrap();
+        let cat = Catalog::load(&core.paths).unwrap();
+        let cf_loom = cat.find_project(Source::Curseforge, demo::CF_LOOM).unwrap().hit.project_id.clone();
+        core.install_content(&mixed.id, "loom-api", None, &Watch::none(), &silent).await.unwrap();
+
+        // Asking for CurseForge's copy next to Modrinth's is refused, and nothing changes.
+        let before = content::list(&mixed).entries.len();
+        let err = core.install_content(&mixed.id, &cf_loom, None, &Watch::none(), &silent).await.unwrap_err();
+        assert!(err.to_string().contains("already installed from Modrinth"), "{err:#}");
+        assert_eq!(content::list(&mixed).entries.len(), before);
+
+        // A CurseForge mod that needs CurseForge's Loom API uses the Modrinth one instead of a second copy.
+        let manifest = core.install_content(&mixed.id, demo::CF_LOOM_BRIDGE, None, &Watch::none(), &silent).await.unwrap();
+        assert!(!manifest.entries.iter().any(|e| e.project_id.as_deref() == Some(cf_loom.as_str())), "no second Loom API");
+        let bridge = manifest.entries.iter().find(|e| e.file_name.starts_with(demo::CF_LOOM_BRIDGE)).unwrap().clone();
+        assert_eq!(bridge.requires, ["loom-api"]);
+        let missing = |check: &LaunchCheck| check.problems.iter().any(|p| p.id == preflight::CheckId::MissingModDependency);
+        assert!(!missing(&core.launch_check(&mixed.id).await.unwrap()));
+
+        // A file identified by fingerprint records CurseForge's project id; its jar names `loom_api`, which the
+        // Modrinth jar provides, so preflight doesn't report a false missing mod.
+        let mut stored = content::list(&mixed);
+        stored.entries.iter_mut().find(|e| e.file_name == bridge.file_name).unwrap().requires = vec![cf_loom.clone()];
+        content::save(&mixed, &stored).unwrap();
+        assert!(!missing(&core.launch_check(&mixed.id).await.unwrap()), "satisfied by the jar's mod id");
+        let loom = content::list(&mixed).entries.into_iter().find(|e| e.project_id.as_deref() == Some("loom-api")).unwrap();
+        core.set_content_enabled(&mixed.id, loom.kind, &loom.file_name, false).await.unwrap();
+        assert!(missing(&core.launch_check(&mixed.id).await.unwrap()), "with Loom API disabled it really is missing");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Demo data: a simulated CurseForge outage still lists Modrinth updates, with a warning for CurseForge.
+    #[tokio::test]
+    async fn a_curseforge_outage_still_lists_modrinth_updates() {
+        let root = std::env::temp_dir().join(format!("ferro-cf-outage-{}", uuid::Uuid::new_v4().simple()));
+        demo::generate(&root, false).unwrap();
+        let core = Core::new(Some(root.clone())).unwrap();
+        let silent: ProgressFn = Arc::new(|_, _, _| {});
+        let mixed = instance::list(&core.paths).unwrap().into_iter().find(|i| i.config.name == "Mixed Sources").unwrap().id;
+        // Mixed Sources' outdated files are CurseForge ones; put one Modrinth mod a version behind too.
+        let mut older = None;
+        for e in content::list(&instance::find(&core.paths, &mixed).unwrap()).entries {
+            if e.source() != Some(Source::Modrinth) || e.dependency {
+                continue;
+            }
+            let Some(project) = e.project_id else { continue };
+            let versions = core.project_versions(&project, Some(&mixed)).await.unwrap();
+            if versions.len() >= 2 {
+                older = Some((project, versions.last().unwrap().id.clone()));
+                break;
+            }
+        }
+        let (project, version) = older.expect("a Modrinth mod with an older version");
+        core.apply_update(&mixed, &project, &version, &Watch::none(), &silent).await.unwrap();
+        let all = core.check_updates(&mixed).await.unwrap();
+        assert!(all.warnings.is_empty());
+        assert!(all.updates.iter().any(|u| u.project_id.starts_with("cf:")) && all.updates.iter().any(|u| !u.project_id.starts_with("cf:")));
+
+        std::fs::write(demo::curseforge_outage_marker(&core.paths), b"").unwrap();
+        let check = core.check_updates(&mixed).await.unwrap();
+        assert!(!check.updates.is_empty() && check.updates.iter().all(|u| !u.project_id.starts_with("cf:")), "{:?}", check.updates);
+        assert_eq!(check.warnings.len(), 1);
+        assert!(check.warnings[0].starts_with("Couldn't check CurseForge for updates"), "{:?}", check.warnings);
+        let report = core.apply_updates(&mixed, &Watch::none(), &silent).await.unwrap();
+        assert_eq!(report.warnings, check.warnings, "applying reports the skipped source too");
+
+        std::fs::remove_file(demo::curseforge_outage_marker(&core.paths)).unwrap();
+        let after = core.check_updates(&mixed).await.unwrap();
+        assert!(after.updates.iter().all(|u| u.project_id.starts_with("cf:")), "only the CurseForge updates are left: {:?}", after.updates);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

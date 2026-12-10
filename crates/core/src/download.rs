@@ -548,6 +548,17 @@ where
     serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", redacted_url(url)))
 }
 
+/// JSON from a request the caller builds (for headers such as an API key), with the usual retries, size cap and
+/// redacted errors. `url` is only used for error messages.
+pub(crate) async fn json_with<T, F>(url: &str, build: F) -> Result<T>
+where
+    T: serde::de::DeserializeOwned,
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    let bytes = bytes_for_url(url, build, Some(METADATA_MAX_BYTES)).await?;
+    serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", redacted_url(url)))
+}
+
 async fn text_with_policy(
     http: &reqwest::Client,
     url: &str,

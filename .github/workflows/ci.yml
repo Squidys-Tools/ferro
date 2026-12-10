@@ -61,6 +61,10 @@ jobs:
       - name: Release build (zip + installer)
         shell: pwsh
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1
+        env:
+          # Compiled into ferro.dll and ferro.exe. Empty for forks and PRs without the secret: the build then simply
+          # has no CurseForge.
+          CURSEFORGE_API_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
 
       - name: Odin UI tests
         run: odin test ui -out:target/odin-tests.exe
