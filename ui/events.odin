@@ -63,7 +63,7 @@ Account :: struct {
 }
 
 Content_Entry :: struct {
-	file_name, kind, title, version, project_id, icon_url: string,
+	file_name, kind, title, version, project_id, icon_url, source: string,
 	enabled, dependency, duplicate_disabled:         bool,
 }
 
@@ -108,6 +108,22 @@ Version_Row :: struct {
 	id, number, kind, games, loaders, date: string,
 }
 
+// CurseForge files whose authors don't allow launcher downloads. While `request` waits, the core watches `folders`
+// (read-only) and reports each file as found once a file with the expected name, size and fingerprint shows up.
+Blocked_File :: struct {
+	title, file_name, page_url: string,
+	size:                       u64,
+	found:                      bool,
+}
+
+Blocked_Files :: struct {
+	request: u64,
+	files:   [dynamic]Blocked_File,
+	folders: [dynamic]string,
+	store:   Store,
+	cancel:  u64, // the cancel_blocked request, so a second click doesn't send another
+}
+
 Launch_Check_Problem :: struct {
 	id, severity, title, detail, action, project_id, project: string,
 }
@@ -128,6 +144,7 @@ Dialog_Kind :: enum {
 	Export, // export options for `instance`
 	Report_Problem, // redacted diagnostics preview, zip export, and GitCafe issue link
 	Launch_Check, // pre-launch problems for `instance`; details live in `problems`
+	Blocked, // CurseForge files to download by hand for the running operation; details live in `app.blocked`
 }
 
 Dialog :: struct {
@@ -162,6 +179,46 @@ open_dialog :: proc(kind: Dialog_Kind, title: string, instance := "", project_id
 			op, project_id: string,
 			instance:       Maybe(string),
 		} {"list_project_versions", project_id, instance if instance != "" else nil})
+	}
+}
+
+set_blocked_files :: proc(request: u64, e: json.Object) {
+	b := &app.blocked
+	a := store_reset(&b.store)
+	if b.request != request {b.cancel = 0}
+	b.request = request
+	clear(&b.files)
+	clear(&b.folders)
+	for v in jarr(e, "files") {
+		o := v.(json.Object) or_continue
+		append(&b.files, Blocked_File {
+			title = strings.clone(jstr(o, "title"), a),
+			file_name = strings.clone(jstr(o, "file_name"), a),
+			page_url = strings.clone(jstr(o, "page_url"), a),
+			size = u64(jnum(o, "size")),
+			found = jbool(o, "found"),
+		})
+	}
+	for v in jarr(e, "folders") {
+		if s, ok := v.(json.String); ok {append(&b.folders, strings.clone(s, a))}
+	}
+	if app.dialog.kind != .Blocked && blocked_missing() > 0 {
+		if app.dialog.kind != .None {close_dialog()}
+		open_dialog(.Blocked, "Download from CurseForge")
+	}
+}
+
+blocked_missing :: proc() -> (n: int) {
+	for f in app.blocked.files {
+		if !f.found {n += 1}
+	}
+	return
+}
+
+// Stops waiting: the core cancels the operation and reports the cancellation as an error we turn into a status.
+cancel_blocked :: proc() {
+	if app.blocked.request != 0 && app.blocked.cancel == 0 {
+		app.blocked.cancel = send(struct {op: string, target: u64} {"cancel_blocked", app.blocked.request})
 	}
 }
 
@@ -247,6 +304,19 @@ send :: proc(command: any) -> u64 {
 	return core_send(&app.core, command)
 }
 
+// True (with a status explaining why) while an operation is running or the CurseForge download dialog is waiting.
+// Starting another operation would replace `app.op`, and the blocked dialog belongs to the operation it was opened
+// for, so whatever would start one checks this first.
+op_busy :: proc(what: string) -> bool {
+	if app.op.request == 0 && app.dialog.kind != .Blocked {return false}
+	if app.dialog.kind == .Blocked {
+		set_status(concat({"Download the CurseForge files or cancel before ", what}), warning = true)
+	} else {
+		set_status(concat({app.op.label if app.op.label != "" else "Busy", ": wait for it to finish before ", what}), warning = true)
+	}
+	return true
+}
+
 op_start :: proc(request: u64, label: string, project := "") {
 	replace(&app.op_label, label)
 	app.op = {request = request, label = app.op_label}
@@ -279,8 +349,9 @@ search :: proc(instance: string, kind: string, offset: int) {
 		op, query, kind: string,
 		instance:        Maybe(string),
 		offset:          int,
-	} {"search", query, kind, instance if instance != "" else nil, offset})
-	replace(&app.search_key, concat({instance, "|", kind}))
+		source:          string,
+	} {"search", query, kind, instance if instance != "" else nil, offset, BROWSE_SOURCE_IDS[app.browse_source]})
+	replace(&app.search_key, browse_search_key(instance, kind))
 	app.search_loading = true
 	if offset == 0 {scroll_reset("results")}
 }
@@ -440,6 +511,7 @@ handle_event :: proc(e: json.Object) {
 						if reason != "" {queue_status(concat({"Skipped ", title, ": ", reason}))}
 					}
 				}
+				queue_update_warnings(e, "update_warnings")
 			} else {
 				remove := -1
 				for u, i in app.updates {
@@ -462,6 +534,7 @@ handle_event :: proc(e: json.Object) {
 				enabled = jbool(o, "enabled"),
 				dependency = jbool(o, "dependency"),
 				duplicate_disabled = jbool(o, "duplicate_disabled"),
+				source = strings.clone(jstr(o, "source"), a),
 			})
 		}
 	case "local_content_installed":
@@ -493,6 +566,8 @@ handle_event :: proc(e: json.Object) {
 		if jstr(e, "instance") != app.content_for {
 			return
 		}
+		// A source that couldn't be checked (CurseForge down, say) is a warning; the other source's updates still show.
+		queue_update_warnings(e, "warnings")
 		a := store_reset(&app.updates_store)
 		clear(&app.updates)
 		for v in jarr(e, "updates") {
@@ -505,7 +580,8 @@ handle_event :: proc(e: json.Object) {
 				version_id = strings.clone(jstr(o, "new_version_id"), a),
 			})
 		}
-		app.updates_checked = true
+		// With a source that couldn't be checked, "Up to date" would be wrong: keep offering to check again.
+		app.updates_checked = len(jarr(e, "warnings")) == 0
 	case "search_results":
 		if request != app.search_req {
 			return
@@ -612,6 +688,7 @@ handle_event :: proc(e: json.Object) {
 		set_themes_dir(jstr(e, "themes_dir"))
 		replace(&app.root_dir, jstr(e, "root"))
 		app.demo = jbool(e, "demo")
+		app.curseforge = jbool(e, "curseforge")
 		app.check_updates = jbool(e, "check_updates")
 		app.animation_ms = int(jnum(e, "animation_ms"))
 		for id, mode in INSTANCE_SORT_IDS {
@@ -731,7 +808,18 @@ handle_event :: proc(e: json.Object) {
 			if app.logs.request == 0 {logs_read(app.logs.end)}
 		}
 		leave_game_mode()
+	case "blocked_files":
+		set_blocked_files(request, e)
 	case "error":
+		if request != 0 && request == app.blocked.request && strings.contains(jstr(e, "message"), "cancelled while waiting") {
+			// The user cancelled on purpose: not an error, and nothing was installed.
+			set_status("Cancelled. Nothing was installed.")
+			if request == app.op.request {app.op.request = 0}
+			app.blocked.request = 0
+			app.blocked.cancel = 0
+			if app.dialog.kind == .Blocked {close_dialog()}
+			return
+		}
 		replace(&app.error, jstr(e, "message"))
 		replace(&app.error_log, "")
 		if request == app.logs.request {app.logs.request = 0; app.logs.loaded = true}
@@ -757,5 +845,12 @@ handle_event :: proc(e: json.Object) {
 			replace(&app.device_uri, "")
 		}
 		if app.game_mode {leave_game_mode()}
+	}
+}
+
+// Each warning (a source whose updates couldn't be checked) gets its own toast.
+queue_update_warnings :: proc(e: json.Object, field: string) {
+	for v in jarr(e, field) {
+		if text, ok := v.(json.String); ok && text != "" {queue_status(text, warning = true)}
 	}
 }

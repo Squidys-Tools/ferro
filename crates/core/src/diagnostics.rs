@@ -661,12 +661,16 @@ impl Redactor {
                 }
             }
         }
-        if let Ok(msa_id) = std::env::var("FERRO_MSA_CLIENT_ID") {
-            let trimmed = msa_id.trim();
-            if !trimmed.is_empty() {
-                literal_secrets.push(trimmed.to_string());
+        for var in ["FERRO_MSA_CLIENT_ID", crate::curseforge::KEY_ENV] {
+            if let Ok(value) = std::env::var(var) {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    literal_secrets.push(trimmed.to_string());
+                }
             }
         }
+        // The key compiled into this build never appears in a report either.
+        literal_secrets.extend(crate::curseforge::compiled_key().map(str::to_string));
         Self::with_details(profiles, usernames, server_hosts, literal_secrets)
     }
 
@@ -7673,6 +7677,47 @@ java.lang.RuntimeException: SentinelBareUser crashed\n";
             &[sentinel_env],
         );
 
+        drop(host);
+    }
+
+    #[test]
+    fn curseforge_api_key_never_reaches_a_report_or_bundle() {
+        let root = TempPath::new("ferro-diag-cf", "");
+        demo::generate(&root, false).unwrap();
+        let sentinel = "SENTINEL_CF_KEY_$2a$10$abcdefghijklmnopqrstuv";
+        let cfg_path = root.join("config.toml");
+        let existing_cfg = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+        std::fs::write(&cfg_path, format!("curseforge_api_key = '{sentinel}'\n{existing_cfg}")).unwrap();
+
+        let log_path = root.join("instances").join("crash-test").join("minecraft").join("logs").join("latest.log");
+        let mut latest = std::fs::read_to_string(&log_path).unwrap();
+        latest.push_str(&format!("\n[12:05:00] [main/INFO]: x-api-key: {sentinel}\n[12:05:01] [main/INFO]: key={sentinel} done\n"));
+        std::fs::write(&log_path, latest).unwrap();
+
+        let host = crate::api::Host::new(Some(root.to_path_buf()), Box::new(|| {})).unwrap();
+        let req = host.send(&serde_json::json!({
+            "op": "collect_diagnostics",
+            "instance": "crash-test",
+            "extra_errors": [format!("CurseForge refused key {sentinel}")],
+        }).to_string());
+        let diag = wait_for_event(&host, req);
+        assert_eq!(diag["type"], "diagnostics", "{diag}");
+        assert!(!diag.to_string().contains("SENTINEL_CF_KEY"), "CurseForge key leaked in preview: {diag}");
+
+        let snapshot_id = diag["snapshot_id"].as_str().expect("snapshot_id present").to_string();
+        let bundle = root.join("cf-out.zip");
+        let save_req = host.send(&serde_json::json!({
+            "op": "save_diagnostics_bundle",
+            "snapshot_id": snapshot_id,
+            "path": bundle,
+            "title": "CurseForge bug",
+            "description": "Install failed",
+        }).to_string());
+        let saved = wait_for_event(&host, save_req);
+        assert_eq!(saved["type"], "diagnostics_saved", "{saved}");
+        for (name, content) in &read_zip_entries(&bundle) {
+            assert!(!content.contains("SENTINEL_CF_KEY"), "CurseForge key leaked in `{name}`:\n{content}");
+        }
         drop(host);
     }
 

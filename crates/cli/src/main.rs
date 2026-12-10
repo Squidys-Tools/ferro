@@ -5,6 +5,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use ferro_core::Core;
+use ferro_core::blocked::{BlockedFile, Watch};
+use ferro_core::source::Source;
 use ferro_core::content::{ContentKind, ContentManifest};
 use ferro_core::core::SearchKind;
 use ferro_core::download::{ProgressFn, Verify};
@@ -71,10 +73,12 @@ enum Cmd {
     },
     /// Run the pre-launch checks for an instance.
     Check { instance: String },
-    /// Search Modrinth.
+    /// Search Modrinth or CurseForge.
     Search {
         #[arg(default_value = "")]
         query: String,
+        #[arg(long, value_enum, default_value_t = SourceArg::Modrinth)]
+        source: SourceArg,
         #[arg(long, value_enum, default_value_t = KindArg::Mod)]
         kind: KindArg,
         /// Only show results compatible with this instance.
@@ -83,12 +87,18 @@ enum Cmd {
     },
     /// List an instance's mods, resource packs and shaders.
     Content { instance: String },
-    /// Install a Modrinth project (slug or id) and its required dependencies into an instance.
+    /// Install a project (slug or id) and its required dependencies into an instance.
     Install {
         instance: String,
         project: String,
         #[arg(long)]
         version: Option<String>,
+        /// Where the project comes from. CurseForge also takes a numeric project id.
+        #[arg(long, value_enum, default_value_t = SourceArg::Modrinth)]
+        source: SourceArg,
+        /// Folder to watch for files CurseForge won't let launchers download (default: your Downloads folder).
+        #[arg(long)]
+        downloads: Option<PathBuf>,
     },
     /// Remove a file from an instance (plus dependencies nothing else needs).
     Remove {
@@ -111,6 +121,9 @@ enum Cmd {
         instance: String,
         #[arg(long)]
         apply: bool,
+        /// Folder to watch for files CurseForge won't let launchers download (default: your Downloads folder).
+        #[arg(long)]
+        downloads: Option<PathBuf>,
     },
     /// Delete an instance (worlds included) and the files only it used.
     Delete {
@@ -341,18 +354,90 @@ async fn run_import(core: &Core, source: ImportSource, target: &str, include_ext
 
 #[derive(Subcommand)]
 enum ModpackCmd {
-    /// Install a modpack from Modrinth as a new instance.
+    /// Install a modpack from Modrinth or CurseForge as a new instance.
     Install {
         project: String,
         #[arg(long)]
         version: Option<String>,
+        #[arg(long, value_enum, default_value_t = SourceArg::Modrinth)]
+        source: SourceArg,
+        /// Folder to watch for files CurseForge won't let launchers download (default: your Downloads folder).
+        #[arg(long)]
+        downloads: Option<PathBuf>,
     },
-    /// Create an instance from a local .mrpack file.
-    Import { file: PathBuf },
+    /// Create an instance from a local .mrpack or CurseForge modpack .zip.
+    Import {
+        file: PathBuf,
+        #[arg(long)]
+        downloads: Option<PathBuf>,
+    },
     /// Export an instance as a .mrpack file.
     Export { instance: String, out: PathBuf },
-    /// Check a Modrinth modpack instance for a newer pack version; `--apply` installs it.
-    Update { instance: String, #[arg(long)] apply: bool },
+    /// Check a Modrinth or CurseForge modpack instance for a newer pack version; `--apply` installs it.
+    Update {
+        instance: String,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        downloads: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum SourceArg {
+    Modrinth,
+    Curseforge,
+}
+
+impl From<SourceArg> for Source {
+    fn from(s: SourceArg) -> Self {
+        match s {
+            SourceArg::Modrinth => Source::Modrinth,
+            SourceArg::Curseforge => Source::Curseforge,
+        }
+    }
+}
+
+/// A project id for `source`: Modrinth slugs and ids pass through; CurseForge slugs and numbers become `cf:<id>`.
+async fn project_id(core: &Core, source: SourceArg, project: &str) -> Result<String> {
+    match source {
+        SourceArg::Modrinth => Ok(project.to_string()),
+        SourceArg::Curseforge => Ok(core.resolve_project(Source::Curseforge, project).await?.id),
+    }
+}
+
+/// Lists files CurseForge won't let launchers download and waits for them in `downloads`. Ctrl+C while waiting
+/// cancels (nothing is installed); at any other time it quits as usual.
+fn blocked_watch(downloads: Option<PathBuf>) -> Watch {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let waiting = Arc::new(AtomicBool::new(false));
+    let flag = waiting.clone();
+    let mut watch = Watch::new(Arc::new(move |files: &[BlockedFile], folders: &[PathBuf]| {
+        let missing: Vec<&BlockedFile> = files.iter().filter(|f| !f.found).collect();
+        flag.store(!missing.is_empty(), Ordering::SeqCst);
+        if missing.is_empty() {
+            eprintln!("\nall manually downloaded files found; continuing");
+            return;
+        }
+        let folders: Vec<String> = folders.iter().map(|f| f.display().to_string()).collect();
+        eprintln!("\nCurseForge doesn't allow launchers to download these files. Download each into {}:", folders.join(" or "));
+        for f in &missing {
+            eprintln!("  {} ({}): {}", f.title, f.file_name, f.page_url);
+        }
+        eprintln!("waiting... (Ctrl+C cancels; nothing is installed until every file is here)");
+    }));
+    watch.dirs.extend(downloads);
+    let cancel = watch.clone();
+    tokio::spawn(async move {
+        while tokio::signal::ctrl_c().await.is_ok() {
+            if waiting.load(Ordering::SeqCst) {
+                cancel.cancel();
+            } else {
+                std::process::exit(130);
+            }
+        }
+    });
+    watch
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -594,31 +679,39 @@ async fn main() -> Result<()> {
                 anyhow::bail!("blocking pre-launch problems found");
             }
         }
-        Cmd::Search { query, kind, instance } => {
-            let r = core.search(&query, kind.into(), instance.as_deref(), 0).await?;
+        Cmd::Search { query, source, kind, instance } => {
+            let r = core.search(source.into(), &query, kind.into(), instance.as_deref(), 0).await?;
             for h in r.hits {
-                println!("{:<28} {:<36} {:>10} downloads  by {}", h.slug, h.title, h.downloads, h.author);
+                println!("{:<14} {:<28} {:<36} {:>10} downloads  by {}", h.project_id, h.slug, h.title, h.downloads, h.author);
             }
             eprintln!("{} results", r.total_hits);
         }
         Cmd::Content { instance } => print_content(&core.content(&instance).await?),
-        Cmd::Install { instance, project, version } => {
-            let m = core.install_content(&instance, &project, version.as_deref(), &progress_bar()).await?;
+        Cmd::Install { instance, project, version, source, downloads } => {
+            let project = project_id(&core, source, &project).await?;
+            let m = core.install_content(&instance, &project, version.as_deref(), &blocked_watch(downloads), &progress_bar()).await?;
             eprintln!();
             print_content(&m);
         }
         Cmd::Remove { instance, file, kind } => print_content(&core.remove_content(&instance, kind.into(), &file).await?),
         Cmd::Toggle { instance, file, kind, off } => print_content(&core.set_content_enabled(&instance, kind.into(), &file, !off).await?),
-        Cmd::Updates { instance, apply } => {
-            let updates = core.check_updates(&instance).await?;
+        Cmd::Updates { instance, apply, downloads } => {
+            let check = core.check_updates(&instance).await?;
+            for warning in &check.warnings {
+                eprintln!("warning: {warning}");
+            }
+            let updates = check.updates;
             for u in &updates {
                 println!("{:<32} {} -> {}", u.title, u.current.as_deref().unwrap_or("?"), u.new_version_number);
             }
             eprintln!("{} update(s)", updates.len());
             if apply && !updates.is_empty() {
-                let report = core.apply_updates(&instance, &progress_bar()).await?;
+                let report = core.apply_updates(&instance, &blocked_watch(downloads), &progress_bar()).await?;
                 for skipped in &report.skipped {
                     eprintln!("\nskipped {}: {}", skipped.title, skipped.reason);
+                }
+                for warning in &report.warnings {
+                    eprintln!("\nwarning: {warning}");
                 }
                 print_content(&report.manifest);
             }
@@ -707,13 +800,14 @@ async fn main() -> Result<()> {
             ImportCmd::Modrinth { ref target, include_external_links } => run_import(&core, ImportSource::Modrinth, target, include_external_links).await?,
         },
         Cmd::Modpack { command } => match command {
-            ModpackCmd::Install { project, version } => {
-                let i = core.install_modpack(&project, version.as_deref(), &progress_bar()).await?;
+            ModpackCmd::Install { project, version, source, downloads } => {
+                let project = project_id(&core, source, &project).await?;
+                let i = core.install_modpack(&project, version.as_deref(), &blocked_watch(downloads), &progress_bar()).await?;
                 eprintln!("
 created `{}` at {}", i.id, i.dir.display());
             }
-            ModpackCmd::Import { file } => {
-                let i = core.import_modpack(&file, &progress_bar()).await?;
+            ModpackCmd::Import { file, downloads } => {
+                let i = core.import_modpack(&file, &blocked_watch(downloads), &progress_bar()).await?;
                 eprintln!("
 created `{}` at {}", i.id, i.dir.display());
             }
@@ -721,13 +815,13 @@ created `{}` at {}", i.id, i.dir.display());
                 core.export_modpack(&instance, &out, Default::default()).await?;
                 eprintln!("wrote {}", out.display());
             }
-            ModpackCmd::Update { instance, apply } => {
+            ModpackCmd::Update { instance, apply, downloads } => {
                 let silent: ProgressFn = Arc::new(|_, _, _| {});
                 match core.check_modpack_update(&instance, &silent).await? {
                     Some(u) => {
                         println!("{} {} -> {} ({} file change(s))", u.title, u.current_version, u.new_version_number, u.changes.len());
                         if apply {
-                            let i = core.apply_modpack_update(&instance, &u.new_version_id, &progress_bar()).await?;
+                            let i = core.apply_modpack_update(&instance, &u.new_version_id, &blocked_watch(downloads), &progress_bar()).await?;
                             eprintln!("updated `{}` to {}", i.id, u.new_version_number);
                         }
                     }

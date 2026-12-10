@@ -41,9 +41,16 @@ run_drop_test_hook :: proc() {
 }
 
 handle_drop_paths :: proc(paths: []string) {
+	// Every drop that installs something starts an operation (and a modpack opens the New instance dialog), which
+	// would take over a running one and close the CurseForge download dialog while its files are still awaited.
+	if len(paths) > 0 && op_busy("dropping files") {
+		app.dirty = true
+		return
+	}
 	for path in paths {
 		ext := strings.to_lower(strings.trim_prefix(file_ext(path), "."), context.temp_allocator)
-		if ext == "mrpack" {
+		// Outside an instance a .zip can only be a modpack (a CurseForge export); on an instance page it is content.
+		if ext == "mrpack" || (ext == "zip" && app.page != .Instance) {
 			// Same flow as New instance -> Import, pre-filled with the dropped file.
 			open_new_instance()
 			app.new_type = .Import

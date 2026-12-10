@@ -19,6 +19,9 @@ use serde_json::json;
 use sha1::{Digest, Sha1};
 
 use crate::auth::{self, AccountStore};
+use crate::blocked::{self, BlockedFile, Watch};
+use crate::cfpack;
+use crate::curseforge;
 use crate::content::{self, ContentEntry, ContentKind, ContentManifest, Update, link_from_store, store_path};
 use crate::core::{Config, OnLaunch};
 use crate::download::ProgressFn;
@@ -26,11 +29,12 @@ use crate::instance::{self, Instance, InstanceConfig, JavaSettings, Loader, Load
 use crate::java_manage::DetectionInput;
 use crate::launch::{FileCheck, LaunchPlan, Launched, Timings};
 use crate::meta::{JavaVersion, Latest, LoaderVersion, Manifest, ManifestEntry, read_json, write_json};
-use crate::modrinth::{Dependency, DependencyType, Hashes, SearchHit, SearchResults, Version, VersionFile};
+use crate::modrinth::{Dependency, DependencyType, Hashes, Project, SearchHit, SearchResults, Version, VersionFile};
 use crate::mrpack::{self, ChangeAction, ModpackChange, ModpackUpdate};
 use crate::paths::Paths;
 use crate::servers::{self, Server, ServerAddress};
 use crate::skins::{self, SkinModel};
+use crate::source::Source;
 
 /// Present in every generated root; `generate` refuses to replace a folder without it.
 pub const MARKER: &str = ".ferro-demo";
@@ -92,12 +96,26 @@ impl Catalog {
             .ok_or_else(|| anyhow!("no demo project `{id_or_slug}`"))
     }
 
-    pub fn search(&self, query: &str, project_type: &str, game_version: Option<&str>, loaders: &[&str], offset: u32, limit: u32) -> SearchResults {
+    /// One source's project by id or slug. CurseForge also takes its bare numeric id.
+    pub fn find_project(&self, source: Source, id_or_slug: &str) -> Result<&CatalogProject> {
+        let id = match (source, id_or_slug.parse::<u32>()) {
+            (Source::Curseforge, Ok(n)) => curseforge::prefixed(n),
+            _ => id_or_slug.to_string(),
+        };
+        self.projects
+            .iter()
+            .filter(|p| p.source() == source)
+            .find(|p| p.hit.project_id == id || p.hit.slug == id_or_slug)
+            .ok_or_else(|| anyhow!("no demo {} project `{id_or_slug}`", source.as_str()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search(&self, source: Source, query: &str, project_type: &str, game_version: Option<&str>, loaders: &[&str], offset: u32, limit: u32) -> SearchResults {
         let q = query.trim().to_lowercase();
         let mut hits: Vec<&CatalogProject> = self
             .projects
             .iter()
-            .filter(|p| p.hit.project_type == project_type)
+            .filter(|p| p.source() == source && p.hit.project_type == project_type)
             .filter(|p| q.is_empty() || [&p.hit.title, &p.hit.description, &p.hit.author].iter().any(|s| s.to_lowercase().contains(&q)))
             .filter(|p| !compatible(p, loaders, game_version).is_empty())
             .collect();
@@ -110,6 +128,33 @@ impl Catalog {
     pub fn versions(&self, project: &str, loaders: &[&str], game_version: Option<&str>) -> Result<Vec<Version>> {
         Ok(compatible(self.project(project)?, loaders, game_version).into_iter().cloned().collect())
     }
+}
+
+impl CatalogProject {
+    pub fn source(&self) -> Source {
+        Source::of(&self.hit.project_id)
+    }
+
+    pub fn to_project(&self) -> Project {
+        Project {
+            id: self.hit.project_id.clone(),
+            slug: self.hit.slug.clone(),
+            title: self.hit.title.clone(),
+            project_type: self.hit.project_type.clone(),
+            icon_url: self.hit.icon_url.clone(),
+            website: (self.source() == Source::Curseforge).then(|| format!("{HOST}/cf/{}", self.hit.slug)),
+        }
+    }
+}
+
+/// Where demo mode "downloads" files CurseForge won't distribute: copy them here from `demo/blocked`.
+pub fn downloads_dir(paths: &Paths) -> PathBuf {
+    paths.root.join("demo").join("downloads")
+}
+
+/// The files a browser would download from CurseForge for the demo's blocked project.
+pub fn blocked_source_dir(paths: &Paths) -> PathBuf {
+    paths.root.join("demo").join("blocked")
 }
 
 /// Versions that run with any of `loaders` (empty = any) on `game_version` (None = any), newest first.
@@ -144,7 +189,10 @@ enum InstallCause {
     Dependency,
 }
 
-fn add(cat: &Catalog, paths: &Paths, instance: &Instance, manifest: &mut ContentManifest, project: &str, version: Option<&str>, cause: InstallCause) -> Result<()> {
+/// Adds a project to the manifest. For a dependency that turns out to be installed already as another project (the
+/// same mod id inside the jar, usually the same mod from the other source), nothing is added and the installed entry's
+/// project id comes back so the dependent can point at it instead.
+fn add(cat: &Catalog, paths: &Paths, instance: &Instance, manifest: &mut ContentManifest, project: &str, version: Option<&str>, cause: InstallCause) -> Result<Option<String>> {
     let dependency = matches!(cause, InstallCause::Dependency);
     let explicit = matches!(cause, InstallCause::Explicit);
     let p = cat.project(project)?;
@@ -159,12 +207,28 @@ fn add(cat: &Catalog, paths: &Paths, instance: &Instance, manifest: &mut Content
     {
         return Err(content::conflict_error(old.kind, &old.file_name));
     }
-    let v = match version {
-        Some(id) => p.versions.iter().find(|v| v.id == id).ok_or_else(|| anyhow!("{} has no version {id}", p.hit.title))?,
-        None => pick(&compatible(p, kind.loaders(&instance.config.loader), Some(&instance.config.minecraft)))
-            .ok_or_else(|| anyhow!("{} has no version for Minecraft {} with this loader", p.hit.title, instance.config.minecraft))?,
-    };
+    let v = choose_version(p, kind, &instance.config.loader, &instance.config.minecraft, version)?;
     let game = instance.game_dir();
+    let file = v.primary_file().context("demo version without a file")?;
+    let store = store_path(paths, &file.hashes.sha1);
+    if !store.exists() {
+        if file.url.is_empty() {
+            bail!("{} must be downloaded by hand from CurseForge ({})", file.filename, blocked_source_dir(paths).display());
+        }
+        std::fs::create_dir_all(store.parent().expect("store path has a parent"))?;
+        std::fs::write(&store, fake_file(&p.hit.slug, &v.version_number, &p.hit.project_type))?;
+    }
+    let duplicates = content::find_duplicates(
+        &manifest.entries,
+        &game,
+        &[(p.hit.project_id.clone(), kind, store.clone(), dependency, p.hit.title.clone())],
+    );
+    if let Some((_, decision)) = duplicates.into_iter().next() {
+        return match decision {
+            content::Duplicate::UseInstalled(installed) => Ok(installed),
+            content::Duplicate::Refuse(e) => Err(e.into()),
+        };
+    }
     let (dependency, enabled) = match existing {
         Some(i) => {
             let old = manifest.entries.remove(i);
@@ -173,12 +237,6 @@ fn add(cat: &Catalog, paths: &Paths, instance: &Instance, manifest: &mut Content
         }
         None => (dependency, true),
     };
-    let file = v.primary_file().context("demo version without a file")?;
-    let store = store_path(paths, &file.hashes.sha1);
-    if !store.exists() {
-        std::fs::create_dir_all(store.parent().expect("store path has a parent"))?;
-        std::fs::write(&store, fake_file(&p.hit.slug, &v.version_number, &p.hit.project_type))?;
-    }
     let requires: Vec<String> = content::required_dependencies(v);
     let entry = ContentEntry {
         file_name: file.filename.clone(),
@@ -190,7 +248,7 @@ fn add(cat: &Catalog, paths: &Paths, instance: &Instance, manifest: &mut Content
         sha1: file.hashes.sha1.clone(),
         sha512: None,
         size: file.size,
-        url: Some(file.url.clone()),
+        url: (!file.url.is_empty()).then(|| file.url.clone()),
         enabled,
         duplicate_disabled: false,
         dependency,
@@ -200,11 +258,199 @@ fn add(cat: &Catalog, paths: &Paths, instance: &Instance, manifest: &mut Content
         icon_url: Some(p.hit.icon_url.clone().unwrap_or_default()),
     };
     link_from_store(&store, &entry.path(&game))?;
+    let id = entry.project_id.clone();
     manifest.entries.push(entry);
     for dep in requires {
-        add(cat, paths, instance, manifest, &dep, None, InstallCause::Dependency)?;
+        if let Some(installed) = add(cat, paths, instance, manifest, &dep, None, InstallCause::Dependency)?
+            && let Some(e) = manifest.entries.iter_mut().find(|e| e.project_id == id)
+        {
+            e.requires.retain(|r| r != &dep);
+            if !e.requires.contains(&installed) {
+                e.requires.push(installed);
+            }
+        }
     }
-    Ok(())
+    Ok(None)
+}
+
+/// The version `add` installs: the requested one, or the newest release that runs on `minecraft` with `loader`.
+fn choose_version<'a>(p: &'a CatalogProject, kind: ContentKind, loader: &Loader, minecraft: &str, version: Option<&str>) -> Result<&'a Version> {
+    match version {
+        Some(id) => p.versions.iter().find(|v| v.id == id).ok_or_else(|| anyhow!("{} has no version {id}", p.hit.title)),
+        None => pick(&compatible(p, kind.loaders(loader), Some(minecraft)))
+            .ok_or_else(|| anyhow!("{} has no version for Minecraft {minecraft} with this loader", p.hit.title)),
+    }
+}
+
+/// A demo file CurseForge "won't distribute". Its "page" is the `demo/blocked` folder, which holds the real bytes:
+/// copying a file from there into `demo/downloads` stands in for downloading it in a browser.
+fn blocked_file(paths: &Paths, p: &CatalogProject, v: &Version, file: &VersionFile) -> BlockedFile {
+    BlockedFile {
+        project_id: p.hit.project_id.clone(),
+        file_id: v.id.clone(),
+        title: p.hit.title.clone(),
+        file_name: file.filename.clone(),
+        size: file.size,
+        sha1: Some(file.hashes.sha1.clone()),
+        md5: file.hashes.md5.clone(),
+        fingerprint: file.fingerprint,
+        page_url: blocked_source_dir(paths).to_string_lossy().into_owned(),
+        found: false,
+    }
+}
+
+/// Finds the blocked files an operation needs (mirroring `add`'s version choice and dependency walk) so they can be
+/// waited for before anything is written. Unknown projects are skipped here; the operation itself reports them.
+struct BlockedScan<'a> {
+    cat: &'a Catalog,
+    paths: &'a Paths,
+    loader: Loader,
+    minecraft: String,
+    seen: HashSet<String>,
+    files: Vec<BlockedFile>,
+}
+
+impl<'a> BlockedScan<'a> {
+    fn new(cat: &'a Catalog, paths: &'a Paths, loader: &Loader, minecraft: &str) -> Self {
+        Self { cat, paths, loader: loader.clone(), minecraft: minecraft.to_string(), seen: HashSet::new(), files: Vec::new() }
+    }
+
+    fn project(&mut self, project: &str, version: Option<&str>) {
+        if !self.seen.insert(format!("{project}@{}", version.unwrap_or_default())) {
+            return;
+        }
+        let Ok(p) = self.cat.project(project) else { return };
+        let Some(kind) = ContentKind::from_project_type(&p.hit.project_type) else { return };
+        let Ok(v) = choose_version(p, kind, &self.loader, &self.minecraft, version) else { return };
+        let Some(file) = v.primary_file() else { return };
+        if file.url.is_empty() && !store_path(self.paths, &file.hashes.sha1).exists() && !self.files.iter().any(|b| b.file_id == v.id) {
+            self.files.push(blocked_file(self.paths, p, v, file));
+        }
+        for dep in content::required_dependencies(v) {
+            self.project(&dep, None);
+        }
+    }
+
+    /// Moves every blocked file into the store, or stops with `blocked::NeedFiles` (before anything is written) so
+    /// the core can wait for them without holding its locks and run the operation again.
+    async fn acquire(self, watch: &Watch) -> Result<()> {
+        if !self.files.is_empty() {
+            blocked::take(self.paths, &self.files, watch)?;
+        }
+        Ok(())
+    }
+}
+
+/// `install`, after waiting for any files that must be downloaded by hand.
+pub async fn install_watched(cat: &Catalog, paths: &Paths, instance: &Instance, project: &str, version: Option<&str>, explicit: bool, watch: &Watch) -> Result<ContentManifest> {
+    let mut scan = BlockedScan::new(cat, paths, &instance.config.loader, &instance.config.minecraft);
+    scan.project(project, version);
+    scan.acquire(watch).await?;
+    install(cat, paths, instance, project, version, explicit)
+}
+
+/// `apply_updates`, after waiting for any files that must be downloaded by hand.
+pub async fn apply_updates_watched(cat: &Catalog, paths: &Paths, instance: &Instance, watch: &Watch, progress: &ProgressFn) -> Result<content::UpdateReport> {
+    let mut scan = BlockedScan::new(cat, paths, &instance.config.loader, &instance.config.minecraft);
+    for u in check_update_sources(cat, paths, instance)?.updates.iter().filter(|u| !u.duplicate_disabled) {
+        scan.project(&u.project_id, Some(&u.new_version_id));
+    }
+    scan.acquire(watch).await?;
+    apply_updates(cat, paths, instance, progress)
+}
+
+/// `install_modpack`, after waiting for any files that must be downloaded by hand.
+pub async fn install_modpack_watched(cat: &Catalog, paths: &Paths, project: &str, version: Option<&str>, watch: &Watch, progress: &ProgressFn) -> Result<Instance> {
+    let p = cat.project(project)?;
+    let v = pack_version(p, version)?;
+    let minecraft = v.game_versions.first().cloned().context("modpack without a Minecraft version")?;
+    let loader = loader_kind(&v.loaders).with_version(String::new());
+    let mut scan = BlockedScan::new(cat, paths, &loader, &minecraft);
+    for m in pack_mods(cat, v, &loader, &minecraft) {
+        scan.project(&m, None);
+    }
+    scan.acquire(watch).await?;
+    install_modpack(cat, paths, project, version, progress)
+}
+
+/// `apply_modpack_update`, after waiting for any files that must be downloaded by hand.
+pub(crate) async fn apply_modpack_update_watched(cat: &Catalog, paths: &Paths, instance: &Instance, new_version_id: &str, watch: &Watch, progress: &ProgressFn) -> Result<Instance> {
+    let info = instance.config.modpack.as_ref().context("not a modpack instance")?;
+    let project = cat.project(info.project_id.as_deref().context("only modpacks installed from Modrinth or CurseForge can be updated")?)?;
+    let newest = project.versions.iter().find(|v| v.id == new_version_id).context("unknown modpack version")?;
+    let minecraft = newest.game_versions.first().cloned().context("modpack version has no Minecraft version")?;
+    let loader = loader_kind(&newest.loaders).with_version(String::new());
+    let manifest = content::sync_local(instance)?;
+    let (install, conflicts) = pack_update_projects(cat, &manifest, &instance.game_dir(), newest, &loader, &minecraft);
+    let mut scan = BlockedScan::new(cat, paths, &loader, &minecraft);
+    for dep in install.difference(&conflicts) {
+        scan.project(dep, None);
+    }
+    scan.acquire(watch).await?;
+    apply_modpack_update(cat, paths, instance, new_version_id, progress)
+}
+
+/// Imports a `.mrpack` or a CurseForge modpack zip offline, waiting for blocked files before creating the instance.
+pub(crate) async fn import_modpack_watched(cat: &Catalog, paths: &Paths, archive: &Path, watch: &Watch, progress: &ProgressFn) -> Result<Instance> {
+    if !cfpack::is_curseforge_pack(archive) {
+        return import_modpack(cat, paths, archive, progress);
+    }
+    let manifest = cfpack::read_manifest(archive)?;
+    let loader = cfpack::loader_of(&manifest)?;
+    let overrides = cfpack::overrides_dir(&manifest)?;
+    let mut files = Vec::new();
+    let mut missing = Vec::new();
+    for f in manifest.files.iter().filter(|f| f.required) {
+        let (project_id, file_id) = (curseforge::prefixed(f.project_id), curseforge::prefixed(f.file_id));
+        let p = cat.project(&project_id).with_context(|| format!("CurseForge project {} is not in the offline demo catalog", f.project_id))?;
+        let v = p.versions.iter().find(|v| v.id == file_id).ok_or_else(|| anyhow!("{} has no file {}", p.hit.title, f.file_id))?;
+        let file = v.primary_file().context("demo version without a file")?;
+        let kind = ContentKind::from_project_type(&p.hit.project_type).with_context(|| format!("{} is not instance content", p.hit.title))?;
+        let rel = mrpack::safe_relative(&format!("{}/{}", kind.dir(), file.filename)).ok_or_else(|| anyhow!("unsafe modpack file name: {}", file.filename))?;
+        if file.url.is_empty() && !store_path(paths, &file.hashes.sha1).exists() {
+            missing.push(blocked_file(paths, p, v, file));
+        }
+        files.push((rel, p, v, file));
+    }
+    if !missing.is_empty() {
+        blocked::take(paths, &missing, watch)?;
+    }
+    progress("reading modpack", 0, 2);
+    let name = if manifest.name.trim().is_empty() { "CurseForge modpack".to_string() } else { manifest.name.clone() };
+    let config = InstanceConfig {
+        name: name.clone(),
+        minecraft: manifest.minecraft.version.clone(),
+        loader,
+        java: JavaSettings::default(),
+        window: None,
+        modpack: Some(ModpackInfo { name, version: manifest.version.clone(), project_id: None, version_id: None, icon_url: None, installed_paths: None }),
+        group: None,
+        created: 0,
+    };
+    let instance = instance::create(paths, config)?;
+    let game = instance.game_dir();
+    let result = (|| -> Result<()> {
+        mrpack::extract_overrides(archive, &[overrides], &game)?;
+        for (rel, p, v, file) in &files {
+            if game.join(rel).exists() {
+                continue;
+            }
+            let src = store_path(paths, &file.hashes.sha1);
+            if !src.exists() {
+                std::fs::create_dir_all(src.parent().expect("store path has parent"))?;
+                std::fs::write(&src, fake_file(&p.hit.slug, &v.version_number, &p.hit.project_type))?;
+            }
+            link_from_store(&src, &game.join(rel))?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = std::fs::remove_dir_all(paths.instances().join(&instance.id));
+        return Err(err);
+    }
+    progress("reading modpack", 2, 2);
+    sync_catalog(cat, &instance)?;
+    Ok(instance)
 }
 
 fn finish(instance: &Instance, mut manifest: ContentManifest) -> Result<ContentManifest> {
@@ -250,8 +496,30 @@ pub fn check_updates(cat: &Catalog, instance: &Instance) -> Result<Vec<Update>> 
     Ok(updates)
 }
 
+/// Marker file: while it exists, the demo answers as if CurseForge were down (update checks warn and skip it).
+pub fn curseforge_outage_marker(paths: &Paths) -> PathBuf {
+    paths.root.join("demo").join("curseforge-outage")
+}
+
+/// `check_updates`, split by source like the real check: during a simulated CurseForge outage the Modrinth
+/// results still come back, with a warning for CurseForge.
+pub fn check_update_sources(cat: &Catalog, paths: &Paths, instance: &Instance) -> Result<content::UpdateCheck> {
+    let all = check_updates(cat, instance)?;
+    if !curseforge_outage_marker(paths).exists() {
+        return Ok(content::UpdateCheck { updates: all, warnings: vec![] });
+    }
+    let has_cf = content::list(instance).entries.iter().any(|e| e.source() == Some(Source::Curseforge));
+    let (cf, mr): (Vec<Update>, Vec<Update>) = all.into_iter().partition(|u| u.project_id.starts_with("cf:"));
+    drop(cf);
+    let mut results = vec![(Source::Modrinth, Ok(mr))];
+    if has_cf {
+        results.push((Source::Curseforge, Err(anyhow!("CurseForge returned 503 Service Unavailable (demo outage)"))));
+    }
+    content::combine_update_results(results)
+}
+
 pub fn apply_updates(cat: &Catalog, paths: &Paths, instance: &Instance, progress: &ProgressFn) -> Result<content::UpdateReport> {
-    let updates = check_updates(cat, instance)?;
+    let content::UpdateCheck { updates, warnings } = check_update_sources(cat, paths, instance)?;
     let mut manifest = content::sync_local(instance)?;
     let total = updates.len() as u64;
     let mut skipped = Vec::new();
@@ -267,7 +535,7 @@ pub fn apply_updates(cat: &Catalog, paths: &Paths, instance: &Instance, progress
             });
             continue;
         }
-        match add(cat, paths, instance, &mut manifest, &u.project_id, Some(&u.new_version_id), InstallCause::Root) {
+        match add(cat, paths, instance, &mut manifest, &u.project_id, Some(&u.new_version_id), InstallCause::Root).map(|_| ()) {
             Ok(()) => {}
             Err(e) if content::is_content_conflict(&e) => skipped.push(content::SkippedUpdate {
                 file_name: u.file_name.clone(),
@@ -281,19 +549,13 @@ pub fn apply_updates(cat: &Catalog, paths: &Paths, instance: &Instance, progress
     }
     progress("updating", total, total);
     let manifest = finish(instance, manifest)?;
-    Ok(content::UpdateReport { manifest, skipped })
+    Ok(content::UpdateReport { manifest, skipped, warnings })
 }
 
 /// A modpack from the catalog becomes a new instance with its mods.
 pub fn install_modpack(cat: &Catalog, paths: &Paths, project: &str, version: Option<&str>, progress: &ProgressFn) -> Result<Instance> {
     let p = cat.project(project)?;
-    if p.hit.project_type != "modpack" {
-        bail!("{} is a {}, not a modpack", p.hit.title, p.hit.project_type);
-    }
-    let v = match version {
-        Some(id) => p.versions.iter().find(|v| v.id == id).ok_or_else(|| anyhow!("{} has no version {id}", p.hit.title))?,
-        None => pick(&p.versions.iter().collect::<Vec<_>>()).context("modpack has no versions")?,
-    };
+    let v = pack_version(p, version)?;
     let minecraft = v.game_versions.first().cloned().context("modpack without a Minecraft version")?;
     let kind = loader_kind(&v.loaders);
     let loader_version = newest_stable(&cat.loader_versions(kind, &minecraft)).context("no loader for this Minecraft version")?;
@@ -315,14 +577,7 @@ pub fn install_modpack(cat: &Catalog, paths: &Paths, project: &str, version: Opt
         created: 0,
     };
     let instance = instance::create(paths, config)?;
-    // Packs are built from generated mod lists; keep the ones that actually run on the pack's version and loader.
-    let loaders = ContentKind::Mod.loaders(&instance.config.loader);
-    let mods: Vec<String> = v
-        .dependencies
-        .iter()
-        .filter_map(|d| d.project_id.clone())
-        .filter(|m| cat.project(m).is_ok_and(|p| !compatible(p, loaders, Some(&instance.config.minecraft)).is_empty()))
-        .collect();
+    let mods = pack_mods(cat, v, &instance.config.loader, &instance.config.minecraft);
     let mut manifest = ContentManifest::default();
     for (i, m) in mods.iter().enumerate() {
         progress("modpack files", i as u64, mods.len() as u64);
@@ -330,8 +585,43 @@ pub fn install_modpack(cat: &Catalog, paths: &Paths, project: &str, version: Opt
     }
     progress("modpack files", mods.len() as u64, mods.len() as u64);
     finish(&instance, manifest)?;
-    write_pack_config(&instance, &p.hit.project_id, &v.version_number)?;
+    write_pack_config(&instance, &p.hit.slug, &v.version_number)?;
     Ok(instance)
+}
+
+fn pack_version<'a>(p: &'a CatalogProject, version: Option<&str>) -> Result<&'a Version> {
+    if p.hit.project_type != "modpack" {
+        bail!("{} is a {}, not a modpack", p.hit.title, p.hit.project_type);
+    }
+    match version {
+        Some(id) => p.versions.iter().find(|v| v.id == id).ok_or_else(|| anyhow!("{} has no version {id}", p.hit.title)),
+        None => pick(&p.versions.iter().collect::<Vec<_>>()).context("modpack has no versions"),
+    }
+}
+
+/// Packs are built from generated mod lists; keep the ones that actually run on the pack's version and loader.
+fn pack_mods(cat: &Catalog, v: &Version, loader: &Loader, minecraft: &str) -> Vec<String> {
+    let loaders = ContentKind::Mod.loaders(loader);
+    v.dependencies
+        .iter()
+        .filter_map(|d| d.project_id.clone())
+        .filter(|m| cat.project(m).is_ok_and(|p| !compatible(p, loaders, Some(minecraft)).is_empty()))
+        .collect()
+}
+
+/// The projects a pack version installs, and those of them that a file the user added already occupies (left alone).
+fn pack_update_projects(cat: &Catalog, manifest: &ContentManifest, game: &Path, newest: &Version, loader: &Loader, minecraft: &str) -> (HashSet<String>, HashSet<String>) {
+    let loaders = ContentKind::Mod.loaders(loader);
+    let install: HashSet<String> = pack_mods(cat, newest, loader, minecraft).into_iter().collect();
+    let conflicts = install
+        .iter()
+        .filter(|dep| {
+            !manifest.entries.iter().any(|e| e.project_id.as_deref() == Some(dep.as_str()))
+                && project_file_path(cat, dep, minecraft, loaders).ok().and_then(|path| mrpack::safe_relative(&path).map(|rel| game.join(rel).exists())).unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    (install, conflicts)
 }
 
 fn catalog_file<'a>(cat: &'a Catalog, sha1: &str) -> Option<(&'a CatalogProject, &'a Version, &'a VersionFile)> {
@@ -348,7 +638,8 @@ fn catalog_file<'a>(cat: &'a Catalog, sha1: &str) -> Option<(&'a CatalogProject,
 /// Re-identifies files against the demo catalog. Hashing is local and catalog lookups are in-memory.
 pub(crate) fn sync_catalog(cat: &Catalog, instance: &Instance) -> Result<ContentManifest> {
     let mut manifest = content::sync_local(instance)?;
-    for entry in &mut manifest.entries {
+    // Entries already linked (by a CurseForge app import, say) keep their project.
+    for entry in manifest.entries.iter_mut().filter(|e| e.project_id.is_none()) {
         if let Some((project, version, file)) = catalog_file(cat, &entry.sha1) {
             entry.project_id = Some(project.hit.project_id.clone());
             entry.version_id = Some(version.id.clone());
@@ -356,7 +647,7 @@ pub(crate) fn sync_catalog(cat: &Catalog, instance: &Instance) -> Result<Content
             entry.loaders = version.loaders.clone();
             entry.requires = content::required_dependencies(version);
             entry.title = project.hit.title.clone();
-            entry.url = Some(file.url.clone());
+            entry.url = (!file.url.is_empty()).then(|| file.url.clone());
             entry.icon_url = project.hit.icon_url.clone();
             entry.identified = true;
         }
@@ -420,7 +711,7 @@ pub(crate) fn import_modpack(cat: &Catalog, paths: &Paths, mrpack_path: &Path, p
     let instance = instance::create(paths, config)?;
     let game = instance.game_dir();
     let result = (|| -> Result<()> {
-        mrpack::extract_overrides(mrpack_path, &game)?;
+        mrpack::extract_overrides(mrpack_path, &["overrides".to_string(), "client-overrides".to_string()], &game)?;
         for f in index.files.iter().filter(|f| f.env.as_ref().is_none_or(|e| e.client != "unsupported")) {
             let rel = mrpack::safe_relative(&f.path).ok_or_else(|| anyhow!("unsafe modpack path: {}", f.path))?;
             if game.join(&rel).exists() { continue; }
@@ -525,22 +816,8 @@ pub(crate) fn apply_modpack_update(cat: &Catalog, paths: &Paths, instance: &Inst
 
     let mut manifest = content::sync_local(instance)?;
     let game = instance.game_dir();
-    let loaders = ContentKind::Mod.loaders(&updated.config.loader);
-    let new_projects: HashSet<String> = newest
-        .dependencies
-        .iter()
-        .filter_map(|d| d.project_id.clone())
-        .filter(|dep| cat.project(dep).is_ok_and(|p| !compatible(p, loaders, Some(&updated.config.minecraft)).is_empty()))
-        .collect();
+    let (new_projects, conflicts) = pack_update_projects(cat, &manifest, &game, &newest, &updated.config.loader, &updated.config.minecraft);
     let old_projects: HashSet<String> = old_version.iter().flat_map(|v| v.dependencies.iter()).filter_map(|d| d.project_id.clone()).collect();
-    let conflicts: HashSet<String> = new_projects
-        .iter()
-        .filter(|dep| {
-            !manifest.entries.iter().any(|e| e.project_id.as_deref() == Some(dep.as_str()))
-                && project_file_path(cat, dep, &updated.config.minecraft, loaders).ok().and_then(|path| mrpack::safe_relative(&path).map(|rel| game.join(rel).exists())).unwrap_or(false)
-        })
-        .cloned()
-        .collect();
     for dep in old_projects.difference(&new_projects) { remove_project(&mut manifest, &game, dep); }
     for dep in new_projects.iter().filter(|dep| !conflicts.contains(*dep)) { remove_project(&mut manifest, &game, dep); }
     progress("updating modpack", 0, new_projects.len() as u64);
@@ -835,12 +1112,66 @@ pub fn generate(root: &Path, force: bool) -> Result<Summary> {
     let store = AccountStore { default: Some(accounts[0].uuid.clone()), accounts };
     store.save(&paths)?;
 
+    generate_curseforge_files(&paths, &cat)?;
     let instances = generate_instances(&paths, &cat)?;
     generate_import_sources(&paths, &cat)?;
     generate_skins(&paths, &store.accounts)?;
     generate_themes(&paths)?;
     generate_cleanup_debris(&paths)?;
     Ok(Summary { root, instances, projects: cat.projects.len(), accounts: names.len() })
+}
+
+/// The blocked project's files (what a browser would download from CurseForge), an empty demo Downloads folder for
+/// them, and a CurseForge modpack zip to import.
+fn generate_curseforge_files(paths: &Paths, cat: &Catalog) -> Result<()> {
+    let blocked = cat.project(BLOCKED_SLUG)?;
+    let dir = blocked_source_dir(paths);
+    std::fs::create_dir_all(&dir)?;
+    for v in &blocked.versions {
+        let file = v.primary_file().context("blocked demo version has no file")?;
+        std::fs::write(dir.join(&file.filename), fake_file(&blocked.hit.slug, &v.version_number, &blocked.hit.project_type))?;
+    }
+    std::fs::create_dir_all(downloads_dir(paths))?;
+    write_lines(&dir.join("README.txt"), &[
+        "Demo mode stands in for CurseForge's download page here.".into(),
+        "Copy the file ferro asks for into ../downloads to \"download\" it.".into(),
+    ])?;
+
+    // A CurseForge pack zip (manifest.json + overrides) built from the newest Cobble Quest release.
+    let pack = cat.project("cobble-quest")?;
+    let version = pick(&pack.versions.iter().collect::<Vec<_>>()).context("demo pack has no versions")?;
+    let minecraft = version.game_versions.first().context("demo pack has no Minecraft version")?;
+    let fabric = newest_stable(&cat.loader_versions(LoaderKind::Fabric, minecraft)).context("demo loader")?;
+    let loader = Loader::Fabric { version: fabric.clone() };
+    let mut files = Vec::new();
+    for m in pack_mods(cat, version, &loader, minecraft) {
+        let p = cat.project(&m)?;
+        let v = choose_version(p, ContentKind::Mod, &loader, minecraft, None)?;
+        files.push(json!({"projectID": curseforge::numeric_id(&p.hit.project_id)?, "fileID": curseforge::numeric_id(&v.id)?, "required": true}));
+    }
+    let manifest = json!({
+        "minecraft": {"version": minecraft, "modLoaders": [{"id": format!("fabric-{fabric}"), "primary": true}]},
+        "manifestType": "minecraftModpack",
+        "manifestVersion": 1,
+        "name": "Cobble Quest (zip)",
+        "version": version.version_number,
+        "author": pack.hit.author,
+        "files": files,
+        "overrides": "overrides"
+    });
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(paths.root.join("demo").join("cobble-quest-curseforge.zip"))?);
+    let options = zip::write::SimpleFileOptions::default();
+    {
+        use std::io::Write;
+        zip.start_file("manifest.json", options)?;
+        zip.write_all(serde_json::to_string_pretty(&manifest)?.as_bytes())?;
+        zip.start_file("overrides/config/cobble-quest.toml", options)?;
+        zip.write_all(b"pack = \"cobble-quest\"\n")?;
+        zip.start_file("overrides/options.txt", options)?;
+        zip.write_all(b"renderDistance:10\n")?;
+    }
+    zip.finish()?;
+    Ok(())
 }
 
 /// The newest catalog file for a project, written with the exact bytes the catalog hashes. Imported demo content
@@ -939,6 +1270,11 @@ fn generate_import_sources(paths: &Paths, cat: &Catalog) -> Result<()> {
     let cf = base.join("curseforge/minecraft/Instances/CurseForge Import");
     std::fs::create_dir_all(&cf)?;
     write_bytes(&cf.join("icon.png"), &icon_png(55, 64))?;
+    // The app records the CurseForge project and file behind each mod; import links the mod to that project.
+    let anvil = cat.project(CF_LIBRARY)?;
+    let anvil_version = pick(&compatible(anvil, &["forge"], Some("1.20.1"))).context("demo library has no 1.20.1 forge version")?;
+    let anvil_file = anvil_version.primary_file().context("demo library version has no file")?;
+    write_catalog_content(cat, &cf.join("mods"), CF_LIBRARY, "1.20.1", &["forge"])?;
     write_lines(&cf.join("minecraftinstance.json"), &[serde_json::to_string_pretty(&json!({
         "name": "CurseForge Import",
         "gameVersion": "1.20.1",
@@ -946,7 +1282,12 @@ fn generate_import_sources(paths: &Paths, cat: &Catalog) -> Result<()> {
         "baseModLoader": {"name": "forge-47.4.28"},
         "isMemoryOverride": true,
         "allocatedMemory": 8192,
-        "javaArgsOverride": "-XX:+UseG1GC -Dcf=demo"
+        "javaArgsOverride": "-XX:+UseG1GC -Dcf=demo",
+        "installedAddons": [{
+            "addonID": curseforge::numeric_id(&anvil.hit.project_id)?,
+            "name": anvil.hit.title,
+            "installedFile": {"id": curseforge::numeric_id(&anvil_version.id)?, "fileName": anvil_file.filename, "displayName": anvil_version.version_number}
+        }]
     }))?])?;
     demo_game_bits(&cf)?;
     write_catalog_content(cat, &cf.join("mods"), "loom-api", "1.20.1", &["forge"])?;
@@ -1054,7 +1395,8 @@ fn fake_file(slug: &str, version: &str, project_type: &str) -> Vec<u8> {
         match project_type {
             "mod" => {
                 zip.start_file("fabric.mod.json", options).unwrap();
-                zip.write_all(format!("{{\"id\":\"{}\",\"version\":\"{}\"}}", slug.replace('-', "_"), version).as_bytes()).unwrap();
+                let (id, depends) = fake_mod_meta(slug);
+                zip.write_all(format!("{{\"id\":\"{id}\",\"version\":\"{version}\"{}}}", depends.unwrap_or_default()).as_bytes()).unwrap();
                 zip.start_file("META-INF/mods.toml", options).unwrap();
                 zip.write_all(marker.as_bytes()).unwrap();
             }
@@ -1237,6 +1579,126 @@ fn specs() -> Vec<Spec> {
     out
 }
 
+/// The demo's CurseForge-only project with downloads disabled: installing it asks for a manual download.
+pub const BLOCKED_SLUG: &str = "hand-delivered";
+/// CurseForge's library (most demo CurseForge mods need it).
+const CF_LIBRARY: &str = "anvil-lib";
+/// CurseForge's build of the demo's Modrinth Loom API: different project and bytes, same mod id (`loom_api`) inside
+/// the jar. Installing it next to the Modrinth one is refused as a duplicate.
+pub const CF_LOOM: &str = "loom-api-curseforge-build";
+/// A CurseForge mod that depends on CurseForge's Loom API; where Modrinth's Loom API is installed, that satisfies it.
+pub const CF_LOOM_BRIDGE: &str = "loom-bridge";
+
+/// The mod id a demo jar declares (`fabric.mod.json`), and the mod ids it says it needs.
+fn fake_mod_meta(slug: &str) -> (String, Option<&'static str>) {
+    match slug {
+        CF_LOOM => ("loom_api".into(), None),
+        CF_LOOM_BRIDGE => (slug.replace('-', "_"), Some(r#","depends":{"minecraft":"*","loom_api":"*"}"#)),
+        _ => (slug.replace('-', "_"), None),
+    }
+}
+
+const CF_MODS: [(&str, &str); 14] = [
+    ("Lantern Lights", "Hanging lanterns in every wood type, with soft flicker."),
+    ("Trail Markers", "Place cairns and signposts that show up on your map."),
+    ("Quarry Works", "A slow but steady automated quarry."),
+    ("Glider Wings", "Craftable gliders for early-game travel."),
+    ("Better Barrels", "Barrels that hold a single item type in bulk."),
+    ("Night Owl HUD", "Shows the moon phase and time until morning."),
+    ("Stack Counter", "Counts every item of a kind across your inventory."),
+    ("Fern and Moss", "Mossy ruins and lush ferns in old forests."),
+    ("Harbor Boats", "Bigger boats with chests and room for friends."),
+    ("Echo Bells", "Bells that ring across the whole village."),
+    ("Smelter Plus", "A furnace that smelts two stacks at once."),
+    ("Hearth Stones", "Teleport home once a day."),
+    ("Wanderer Maps", "Treasure maps from wandering traders."),
+    ("Sky Island Gen", "Floating islands above the clouds."),
+];
+
+/// CurseForge projects for the demo catalog (ids `cf:<n>`), keyed by slug in `requires` until `build_catalog` maps them.
+fn cf_specs() -> Vec<Spec> {
+    let mut out = vec![
+        Spec { title: "Anvil Lib".into(), project_type: "mod", description: "The shared library most CurseForge demo mods need.".into(), requires: vec![] },
+        Spec {
+            title: "Hand Delivered".into(),
+            project_type: "mod",
+            description: "Its author doesn't allow launchers to download it, so you download it in your browser.".into(),
+            requires: vec![CF_LIBRARY.into()],
+        },
+    ];
+    for (title, description) in CF_MODS {
+        out.push(Spec { title: title.into(), project_type: "mod", description: description.into(), requires: vec![CF_LIBRARY.into()] });
+    }
+    for (title, description) in [("Weathered Stone", "Older, cracked stone textures."), ("Candlelight UI", "Warm parchment menus."), ("Mossy Bricks 16x", "Moss on every brick.")] {
+        out.push(Spec { title: title.into(), project_type: "resourcepack", description: description.into(), requires: vec![] });
+    }
+    for (title, description) in [("Ember Glow", "Warm torchlight and glowing embers."), ("Lagoon Water", "Clear tropical water.")] {
+        out.push(Spec { title: title.into(), project_type: "shader", description: description.into(), requires: vec![] });
+    }
+    let mods: Vec<String> = CF_MODS.iter().map(|(t, _)| slugify(t)).collect();
+    let modpacks_at = out.len();
+    out.push(Spec {
+        title: "Forgotten Frontier".into(),
+        project_type: "modpack",
+        description: "A CurseForge pack whose newest version needs a file you download by hand.".into(),
+        requires: mods.iter().take(9).cloned().collect(),
+    });
+    out.push(Spec {
+        title: "Cobble Quest".into(),
+        project_type: "modpack",
+        description: "A small CurseForge pack for a cosy survival world.".into(),
+        requires: mods.iter().skip(6).cloned().collect(),
+    });
+    debug_assert_eq!(out.len(), modpacks_at + 2);
+    // Appended last so the other projects keep their ids.
+    out.push(Spec { title: "Loom API (CurseForge build)".into(), project_type: "mod", description: "The same Loom API, uploaded to CurseForge as its own project.".into(), requires: vec![] });
+    out.push(Spec { title: "Loom Bridge".into(), project_type: "mod", description: "Connects Loom machines across dimensions.".into(), requires: vec![CF_LOOM.into()] });
+    out
+}
+
+/// CurseForge-style catalog entries: numeric `cf:` ids, file ids that grow with each release, fingerprints, and an
+/// empty download URL for the blocked project.
+fn build_cf_projects() -> Vec<CatalogProject> {
+    let specs = cf_specs();
+    let ids: HashMap<String, String> = specs.iter().enumerate().map(|(n, s)| (slugify(&s.title), curseforge::prefixed(310_000 + n as u32 * 7))).collect();
+    let mut out = Vec::new();
+    for (n, spec) in specs.iter().enumerate() {
+        let slug = slugify(&spec.title);
+        let h = seed(&format!("cf/{slug}"));
+        let id = ids[&slug].clone();
+        let extra = if slug == "forgotten-frontier" { BLOCKED_SLUG } else { CF_LIBRARY };
+        let mut versions = build_versions(&slug, spec, h, extra);
+        let count = versions.len();
+        for (i, v) in versions.iter_mut().enumerate() {
+            v.id = curseforge::prefixed(5_000_000 + n as u32 * 1000 + (count - i) as u32);
+            v.project_id = id.clone();
+            if spec.project_type == "modpack" {
+                v.loaders = vec!["fabric".into()];
+            }
+            for d in &mut v.dependencies {
+                d.project_id = d.project_id.as_ref().map(|slug| ids.get(slug).cloned().unwrap_or_else(|| slug.clone()));
+            }
+            for f in &mut v.files {
+                let bytes = fake_file(&slug, &v.version_number, spec.project_type);
+                f.fingerprint = Some(curseforge::fingerprint(&bytes));
+                f.url = if slug == BLOCKED_SLUG { String::new() } else { format!("{HOST}/cf-files/{}", f.filename) };
+            }
+        }
+        let hit = SearchHit {
+            project_id: id,
+            slug: slug.clone(),
+            title: spec.title.clone(),
+            description: spec.description.clone(),
+            author: AUTHORS[(h % AUTHORS.len() as u64) as usize].to_string(),
+            downloads: 10f64.powf(3.0 + (h % 500) as f64 / 100.0) as u64,
+            project_type: spec.project_type.to_string(),
+            icon_url: Some(format!("{HOST}/icons/cf-{slug}.png")),
+        };
+        out.push(CatalogProject { hit, versions });
+    }
+    out
+}
+
 fn build_catalog() -> Catalog {
     let mut projects = Vec::new();
     for spec in specs() {
@@ -1254,9 +1716,10 @@ fn build_catalog() -> Catalog {
             project_type: spec.project_type.to_string(),
             icon_url: Some(format!("{HOST}/icons/{slug}.png")),
         };
-        let versions = build_versions(&slug, &spec, h);
+        let versions = build_versions(&slug, &spec, h, "x");
         projects.push(CatalogProject { hit, versions });
     }
+    projects.extend(build_cf_projects());
 
     let releases = [
         "26.3", "26.2", "26.1.2", "26.1.1", "26.1", "1.21.11", "1.21.10", "1.21.8", "1.21.5", "1.21.4", "1.21.1", "1.21", "1.20.6", "1.20.4", "1.20.1",
@@ -1305,9 +1768,10 @@ fn date(days_ago: u64) -> String {
     format!("{}-{m:02}-{d:02}T12:00:00Z", if m <= 2 { y + 1 } else { y })
 }
 
-fn build_versions(slug: &str, spec: &Spec, h: u64) -> Vec<Version> {
+/// `pack_extra` is the project a modpack's newest release adds.
+fn build_versions(slug: &str, spec: &Spec, h: u64, pack_extra: &str) -> Vec<Version> {
     // Libraries run everywhere, since so much depends on them.
-    let libraries = ["loom-api", "config-screens", "kotlin-for-loom", "x"];
+    let libraries = ["loom-api", "config-screens", "kotlin-for-loom", "x", CF_LIBRARY, BLOCKED_SLUG, CF_LOOM, CF_LOOM_BRIDGE];
     let (loaders, ext): (Vec<&str>, &str) = match spec.project_type {
         "resourcepack" => (vec!["minecraft"], "zip"),
         "shader" => (vec!["iris", "optifine"], "zip"),
@@ -1328,7 +1792,6 @@ fn build_versions(slug: &str, spec: &Spec, h: u64) -> Vec<Version> {
     let mut minor = 2 + span as u64 * 2;
     let mut versions = Vec::new();
     let mut age = h % 20;
-    let pack_extra = "x";
     for (gi, gv) in GAME_VERSIONS.iter().enumerate().skip(first).take(span) {
         // The newest Minecraft version gets two releases, so instances holding the older one see an update.
         let count = if gi == first { 2 } else { 1 };
@@ -1367,7 +1830,8 @@ fn build_versions(slug: &str, spec: &Spec, h: u64) -> Vec<Version> {
                     filename,
                     primary: true,
                     size: bytes.len() as u64,
-                    hashes: Hashes { sha1: sha1_hex(&bytes), sha512: None },
+                    hashes: Hashes { sha1: sha1_hex(&bytes), sha512: None, md5: None },
+                    fingerprint: None,
                 }],
                 dependencies: requires
                     .iter()
@@ -1401,7 +1865,7 @@ fn generate_instances(paths: &Paths, cat: &Catalog) -> Result<usize> {
     let mods_for = |loader: LoaderKind, minecraft: &str, skip: usize, count: usize| -> Vec<String> {
         cat.projects
             .iter()
-            .filter(|p| p.hit.project_type == "mod" && !["loom-api", "config-screens", "kotlin-for-loom"].contains(&p.hit.slug.as_str()))
+            .filter(|p| p.source() == Source::Modrinth && p.hit.project_type == "mod" && !["loom-api", "config-screens", "kotlin-for-loom"].contains(&p.hit.slug.as_str()))
             .filter(|p| !compatible(p, ContentKind::Mod.loaders(&loader.with_version(String::new())), Some(minecraft)).is_empty())
             .skip(skip)
             .take(count)
@@ -1409,7 +1873,20 @@ fn generate_instances(paths: &Paths, cat: &Catalog) -> Result<usize> {
             .collect()
     };
     let of_type = |t: &str, count: usize| -> Vec<String> {
-        cat.projects.iter().filter(|p| p.hit.project_type == t).take(count).map(|p| p.hit.slug.clone()).collect()
+        cat.projects.iter().filter(|p| p.source() == Source::Modrinth && p.hit.project_type == t).take(count).map(|p| p.hit.slug.clone()).collect()
+    };
+    // CurseForge mods for the mixed-source instance (never the blocked one, which needs a manual download).
+    let cf_mods = |minecraft: &str, count: usize| -> Vec<String> {
+        cat.projects
+            .iter()
+            .filter(|p| p.source() == Source::Curseforge && p.hit.project_type == "mod" && ![CF_LIBRARY, BLOCKED_SLUG, CF_LOOM, CF_LOOM_BRIDGE].contains(&p.hit.slug.as_str()))
+            .filter(|p| !compatible(p, &["fabric"], Some(minecraft)).is_empty())
+            .take(count)
+            .map(|p| p.hit.slug.clone())
+            .collect()
+    };
+    let cf_of_type = |t: &str, count: usize| -> Vec<String> {
+        cat.projects.iter().filter(|p| p.source() == Source::Curseforge && p.hit.project_type == t).take(count).map(|p| p.hit.slug.clone()).collect()
     };
     let long_name = "The Extremely Long Instance Name That Keeps Going To Test Truncation Everywhere In The Launcher";
     let mut plans = vec![
@@ -1431,13 +1908,17 @@ fn generate_instances(paths: &Paths, cat: &Catalog) -> Result<usize> {
         Plan { name: "A", minecraft: "26.3", loader: None, content: vec![], older: 0, disabled: 0, played: None, modpack: None },
         Plan { name: "", minecraft: "", loader: None, content: vec![], older: 0, disabled: 0, played: Some((3, 18.5, 27)), modpack: Some("skyblock-remastered") },
         Plan { name: "", minecraft: "", loader: None, content: vec![], older: 0, disabled: 0, played: None, modpack: Some("kitchen-sink") },
+        // Mods from both sources in one instance; the CurseForge ones come first and are one version behind.
+        Plan { name: "Mixed Sources", minecraft: "26.3", loader: Some(LoaderKind::Fabric), content: [cf_mods("26.3", 6), mods_for(LoaderKind::Fabric, "26.3", 20, 5), cf_of_type("resourcepack", 1), cf_of_type("shader", 1)].concat(), older: 3, disabled: 0, played: Some((6, 9.5, 14)), modpack: None },
+        // A CurseForge pack one version behind; its update adds the blocked file.
+        Plan { name: "", minecraft: "", loader: None, content: vec![], older: 0, disabled: 0, played: None, modpack: Some("forgotten-frontier") },
     ];
     let count = plans.len();
     let silent: ProgressFn = std::sync::Arc::new(|_, _, _| {});
     for plan in plans.drain(..) {
         let mut instance = match plan.modpack {
             Some(pack) => {
-                let older = (pack == "kitchen-sink" || pack == "skyblock-remastered")
+                let older = ["kitchen-sink", "skyblock-remastered", "forgotten-frontier"].contains(&pack)
                     .then(|| cat.project(pack).ok())
                     .flatten()
                     .and_then(|p| {
@@ -2127,7 +2608,7 @@ mod tests {
         // The content on disk matches the manifest, so a local sync keeps every entry.
         assert_eq!(content::sync_local(hoarder).unwrap().entries.len(), content::list(hoarder).entries.len());
         assert!(!check_updates(&cat, hoarder).unwrap().is_empty(), "some content is one version behind");
-        assert!(cat.search("", "mod", Some("26.3"), &["fabric"], 0, 20).total_hits > 50);
+        assert!(cat.search(Source::Modrinth, "", "mod", Some("26.3"), &["fabric"], 0, 20).total_hits > 50);
         // Crash Test's log explains its crash, and the fix (installing the library) is offered.
         let crash = instances.iter().find(|i| i.config.name == "Crash Test").unwrap();
         let problems = crate::logs::read(crash, "logs/game-output.log", 0).unwrap().problems;
@@ -2205,6 +2686,108 @@ mod tests {
         generate(&root, true).unwrap();
         std::fs::remove_file(root.join(MARKER)).unwrap();
         assert!(generate(&root, true).is_err(), "never replaces a folder without the marker");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn curseforge_demo_flows_work_offline() {
+        let root = std::env::temp_dir().join(format!("ferro-demo-cf-{}", uuid::Uuid::new_v4().simple()));
+        generate(&root, false).unwrap();
+        let paths = Paths { root: root.clone() };
+        let cat = Catalog::load(&paths).unwrap();
+        let silent: ProgressFn = std::sync::Arc::new(|_, _, _| {});
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+        // Search and lookups are per source.
+        let cf = cat.search(Source::Curseforge, "", "mod", Some("26.3"), &["fabric"], 0, 50);
+        assert!(cf.total_hits >= 3 && cf.hits.iter().all(|h| h.project_id.starts_with("cf:")), "{cf:?}");
+        assert!(cat.search(Source::Modrinth, "", "mod", None, &[], 0, 1000).hits.iter().all(|h| !h.project_id.starts_with("cf:")));
+        assert_eq!(cat.search(Source::Curseforge, "", "modpack", None, &[], 0, 20).total_hits, 2);
+        let anvil = cat.find_project(Source::Curseforge, CF_LIBRARY).unwrap();
+        let numeric = curseforge::numeric_id(&anvil.hit.project_id).unwrap().to_string();
+        assert_eq!(cat.find_project(Source::Curseforge, &numeric).unwrap().hit.slug, CF_LIBRARY);
+        assert!(cat.find_project(Source::Modrinth, CF_LIBRARY).is_err());
+        assert!(anvil.to_project().website.is_some());
+
+        // A mixed instance: CurseForge updates are found and applied like Modrinth ones.
+        let instances = instance::list(&paths).unwrap();
+        let mixed = instances.iter().find(|i| i.config.name == "Mixed Sources").expect("mixed instance");
+        let entries = content::list(mixed).entries;
+        assert!(entries.iter().any(|e| e.source() == Some(Source::Curseforge)) && entries.iter().any(|e| e.source() == Some(Source::Modrinth) && e.project_id.is_some()));
+        assert!(entries.iter().any(|e| e.project_id.as_deref() == Some(anvil.hit.project_id.as_str()) && e.dependency), "the CurseForge library came in as a dependency");
+        assert!(check_updates(&cat, mixed).unwrap().iter().any(|u| u.project_id.starts_with("cf:")));
+        rt.block_on(apply_updates_watched(&cat, &paths, mixed, &Watch::none(), &silent)).unwrap();
+        assert!(!check_updates(&cat, mixed).unwrap().iter().any(|u| u.project_id.starts_with("cf:")));
+
+        // The blocked project: without a folder to watch it fails with its page, and nothing changes.
+        let blocked = cat.project(BLOCKED_SLUG).unwrap();
+        let before = content::list(mixed).entries;
+        let err = rt.block_on(install_watched(&cat, &paths, mixed, BLOCKED_SLUG, None, true, &Watch::none())).unwrap_err().to_string();
+        assert!(err.contains("hand-delivered-") && err.contains("blocked"), "{err}");
+        assert_eq!(content::list(mixed).entries.len(), before.len());
+
+        // The demo operations stop with `NeedFiles` when a folder could be watched; the core does the waiting.
+        let downloads = downloads_dir(&paths);
+        let mut watch = Watch::none();
+        watch.dirs = vec![downloads.clone()];
+        let err = rt.block_on(install_watched(&cat, &paths, mixed, BLOCKED_SLUG, None, true, &watch)).unwrap_err();
+        assert!(err.downcast_ref::<blocked::NeedFiles>().is_some_and(|n| n.0.len() == 1), "{err:#}");
+        let core = crate::core::Core::new(Some(root.clone())).unwrap();
+
+        // Cancelling while waiting leaves nothing behind.
+        let mut watch = Watch::new(std::sync::Arc::new(|_, _| {}));
+        watch.dirs = vec![downloads.clone()];
+        watch.poll = Duration::from_millis(20);
+        let canceller = watch.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            canceller.cancel();
+        });
+        let err = rt.block_on(core.install_content(&mixed.id, BLOCKED_SLUG, None, &watch, &silent)).unwrap_err();
+        assert!(blocked::is_cancelled(&err), "{err:#}");
+        assert!(!blocked::staging_dir(&paths).exists() || std::fs::read_dir(blocked::staging_dir(&paths)).unwrap().count() == 0);
+        assert_eq!(content::list(mixed).entries.len(), before.len());
+        assert!(!std::fs::read_dir(mixed.game_dir().join("mods")).unwrap().flatten().any(|f| f.file_name().to_string_lossy().starts_with("hand-delivered")));
+
+        // "Downloading" it (copying from demo/blocked into the watched folder) lets the install finish.
+        let reports = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(usize, usize)>::new()));
+        let log = reports.clone();
+        let mut watch = Watch::new(std::sync::Arc::new(move |files: &[BlockedFile], _: &[PathBuf]| {
+            log.lock().unwrap().push((files.len(), files.iter().filter(|f| f.found).count()));
+        }));
+        watch.dirs = vec![downloads.clone()];
+        watch.poll = Duration::from_millis(20);
+        let (from, to) = (blocked_source_dir(&paths), downloads.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            for f in std::fs::read_dir(&from).unwrap().flatten().filter(|f| f.file_name().to_string_lossy().ends_with(".jar")) {
+                std::fs::copy(f.path(), to.join(f.file_name())).unwrap();
+            }
+        });
+        let manifest = rt.block_on(core.install_content(&mixed.id, BLOCKED_SLUG, None, &watch, &silent)).unwrap();
+        let entry = manifest.entries.iter().find(|e| e.project_id.as_deref() == Some(blocked.hit.project_id.as_str())).expect("blocked mod installed");
+        assert!(entry.url.is_none() && entry.path(&mixed.game_dir()).exists());
+        assert_eq!(*reports.lock().unwrap(), [(1, 0), (1, 1)]);
+        assert!(std::fs::read_dir(&downloads).unwrap().count() > 0, "the downloads folder is only read");
+
+        // The generated CurseForge pack is one version behind; its update adds the blocked file.
+        let frontier = instances.iter().find(|i| i.config.name == "Forgotten Frontier").expect("CurseForge pack instance");
+        assert!(frontier.config.modpack.as_ref().and_then(|m| m.project_id.as_deref()).is_some_and(curseforge::is_curseforge));
+        let update = check_modpack_update(&cat, frontier).unwrap().expect("pack update");
+        assert!(update.changes.iter().any(|c| c.action == ChangeAction::Add && c.path.contains("hand-delivered")), "{:?}", update.changes);
+        let updated = rt.block_on(core.apply_modpack_update(&frontier.id, &update.new_version_id, &watch, &silent)).unwrap();
+        assert!(content::list(&updated).entries.iter().any(|e| e.project_id.as_deref() == Some(blocked.hit.project_id.as_str())));
+
+        // CurseForge modpacks install from the catalog and import from a CurseForge zip.
+        let quest = rt.block_on(install_modpack_watched(&cat, &paths, "cobble-quest", None, &Watch::none(), &silent)).unwrap();
+        assert!(content::list(&quest).entries.iter().all(|e| e.source() == Some(Source::Curseforge)));
+        let zip = root.join("demo").join("cobble-quest-curseforge.zip");
+        let imported = rt.block_on(import_modpack_watched(&cat, &paths, &zip, &Watch::none(), &silent)).unwrap();
+        assert_eq!(imported.config.name, "Cobble Quest (zip)");
+        assert!(imported.game_dir().join("config/cobble-quest.toml").exists() && imported.game_dir().join("options.txt").exists());
+        let imported_entries = content::list(&imported).entries;
+        assert!(!imported_entries.is_empty() && imported_entries.iter().all(|e| e.source() == Some(Source::Curseforge) && e.version_id.is_some()));
+
         std::fs::remove_dir_all(root).unwrap();
     }
 

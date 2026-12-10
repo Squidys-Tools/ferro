@@ -1,5 +1,6 @@
-//! Modrinth modpacks (`.mrpack`): a zip with `modrinth.index.json` listing files to download, plus `overrides/`
-//! (and `client-overrides/`) copied over the game directory.
+//! Modpacks. Modrinth's `.mrpack` is a zip with `modrinth.index.json` listing files to download, plus `overrides/`
+//! (and `client-overrides/`) copied over the game directory; CurseForge zips (`cfpack`) resolve into the same `Pack`,
+//! so install, import and updates (which replace only files in the old/new pack file sets) are shared.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -9,11 +10,14 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 
-use crate::content::{self, ContentKind, ContentManifest, link_from_store, store_path};
-use crate::download::{self, Download, ProgressFn, Verify};
+use crate::cfpack;
+use crate::content::{self, ContentKind, ContentManifest, Fetch, link_from_store, store_path};
+use crate::curseforge::is_curseforge;
+use crate::download::{self, ProgressFn};
 use crate::instance::{self, Instance, InstanceConfig, Loader, ModpackInfo, version_component};
-use crate::modrinth::{Modrinth, Version, pick_version};
+use crate::modrinth::{Project, Version, pick_version};
 use crate::paths::Paths;
+use crate::source::Sources;
 
 const INDEX: &str = "modrinth.index.json";
 /// The format only allows downloads from these hosts.
@@ -124,32 +128,6 @@ fn normalized_relative(path: &str) -> Result<String> {
     Ok(rel.to_string_lossy().replace('\\', "/"))
 }
 
-/// Final client-visible files of a pack: indexed downloads first, overrides/client-overrides winning.
-fn pack_files(index: &Index, mrpack: &Path) -> Result<HashMap<String, String>> {
-    let mut files = HashMap::new();
-    for f in index.files.iter().filter(|f| f.env.as_ref().is_none_or(|e| e.client != "unsupported")) {
-        let rel = normalized_relative(&f.path)?;
-        let sha1 = f.hashes.get("sha1").ok_or_else(|| anyhow!("{} has no sha1", f.path))?;
-        files.insert(rel, sha1.clone());
-    }
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(mrpack)?)?;
-    for prefix in ["overrides/", "client-overrides/"] {
-        for i in 0..zip.len() {
-            let mut entry = zip.by_index(i)?;
-            let name = entry.name()?.into_owned();
-            let Some(rel) = name.strip_prefix(prefix).map(str::to_string) else { continue };
-            if entry.is_dir() || rel.is_empty() {
-                continue;
-            }
-            let rel = normalized_relative(&rel)?;
-            let mut bytes = Vec::new();
-            entry.read_to_end(&mut bytes)?;
-            files.insert(rel, hex::encode(sha1::Sha1::digest(&bytes)));
-        }
-    }
-    Ok(files)
-}
-
 fn diff_files(old: &HashMap<String, String>, new: &HashMap<String, String>) -> Vec<ModpackChange> {
     let mut changes = Vec::new();
     for (path, hash) in new {
@@ -251,9 +229,10 @@ fn mark_conflicts(changes: &mut [ModpackChange], plan: &FilePlan) {
 }
 
 /// Projects whose files the old pack shipped. The hash lookup is what still recognizes a pack mod after the user
-/// updated that mod on its own and its file name changed.
+/// updated that mod on its own and its file name changed; CurseForge packs name their projects outright.
 async fn pack_projects(
-    http: &reqwest::Client,
+    src: &Sources<'_>,
+    old_pack: &Pack,
     old_files: &HashMap<String, String>,
     manifest: &ContentManifest,
 ) -> Result<HashSet<String>> {
@@ -263,21 +242,16 @@ async fn pack_projects(
         .filter(|e| entry_path(e).is_some_and(|rel| old_files.contains_key(&rel)))
         .filter_map(|e| e.project_id.clone())
         .collect();
+    projects.extend(old_pack.files.iter().filter_map(|f| f.project.clone()));
     let hashes: Vec<String> = old_files
         .iter()
-        .filter(|(path, _)| is_content_path(path))
+        .filter(|(path, hash)| is_content_path(path) && hash.len() == 40)
         .map(|(_, hash)| hash.clone())
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
     if !hashes.is_empty() {
-        projects.extend(
-            Modrinth { http }
-                .versions_by_hash(&hashes)
-                .await?
-                .into_values()
-                .map(|v| v.project_id),
-        );
+        projects.extend(src.modrinth().versions_by_hash(&hashes).await?.into_values().map(|v| v.project_id));
     }
     Ok(projects)
 }
@@ -659,24 +633,118 @@ fn loader_text(loader: &Loader) -> String {
     }
 }
 
-fn read_pack(pack: &Path) -> Result<(Index, HashMap<String, String>)> {
-    let index = read_index(pack)?;
-    let files = pack_files(&index, pack)?;
-    Ok((index, files))
+/// A modpack resolved to concrete files, whatever its format (`.mrpack` or a CurseForge zip).
+pub(crate) struct Pack {
+    pub name: String,
+    pub version: String,
+    pub minecraft: String,
+    pub loader: Loader,
+    pub files: Vec<PackFile>,
+    /// The zip holding the overrides.
+    pub archive: PathBuf,
+    /// Folders inside `archive` copied over the game directory, in order (later ones win).
+    pub overrides: Vec<String>,
 }
 
-async fn download_pack(http: &reqwest::Client, paths: &Paths, version: &crate::modrinth::Version, progress: &ProgressFn) -> Result<PathBuf> {
-    let file = version.files.iter().find(|f| f.filename.ends_with(".mrpack")).context("modpack version has no .mrpack file")?;
-    let pack = store_path(paths, &file.hashes.sha1);
-    let item = Download { url: file.url.clone(), path: pack.clone(), sha1: Some(file.hashes.sha1.clone()), sha512: file.hashes.sha512.clone(), size: Some(file.size), max_size: None };
-    download::ensure_all(http, "modpack", vec![item], Verify::Hash, 1, progress).await?;
-    Ok(pack)
+pub(crate) struct PackFile {
+    /// Normalized game-relative path.
+    pub path: String,
+    /// What identifies the file when two pack versions are compared: its SHA-1, or `cf:<fileId>` when CurseForge
+    /// publishes no hash.
+    pub key: String,
+    /// The project it comes from, when the pack says so (CurseForge packs do).
+    pub project: Option<String>,
+    /// What the file is, when the pack says so; recorded in `content.json` instead of looking it up by hash.
+    pub identity: Option<Version>,
+    pub fetch: Fetch,
+}
+
+const MRPACK_OVERRIDES: [&str; 2] = ["overrides", "client-overrides"];
+
+/// The `.mrpack` index as a `Pack`: client files only, downloads only from the hosts the format allows.
+fn mrpack_pack(index: Index, archive: &Path) -> Result<Pack> {
+    let minecraft = index.dependencies.get("minecraft").context("modpack doesn't say which Minecraft version it needs")?.clone();
+    version_component("Minecraft", &minecraft)?;
+    let loader = loader_of(&index.dependencies)?;
+    let mut files = Vec::new();
+    for f in index.files.into_iter().filter(|f| f.env.as_ref().is_none_or(|e| e.client != "unsupported")) {
+        let path = normalized_relative(&f.path)?;
+        let url = f.downloads.iter().find(|u| allowed_url(u)).ok_or_else(|| anyhow!("{} has no download from an allowed host", f.path))?;
+        let sha1 = f.hashes.get("sha1").ok_or_else(|| anyhow!("{} has no sha1", f.path))?.clone();
+        let fetch = Fetch { url: url.clone(), sha1: sha1.clone(), sha512: f.hashes.get("sha512").cloned(), md5: None, fingerprint: None, size: f.file_size, blocked: None };
+        files.push(PackFile { path, key: sha1, project: None, identity: None, fetch });
+    }
+    Ok(Pack {
+        name: index.name,
+        version: index.version_id,
+        minecraft,
+        loader,
+        files,
+        archive: archive.to_path_buf(),
+        overrides: MRPACK_OVERRIDES.iter().map(|s| s.to_string()).collect(),
+    })
+}
+
+/// Reads a pack archive of either format. CurseForge packs need the API to resolve their files.
+pub(crate) async fn read_pack(src: &Sources<'_>, archive: &Path) -> Result<Pack> {
+    let path = archive.to_path_buf();
+    let format = tokio::task::spawn_blocking(move || -> Result<Result<Index, cfpack::Manifest>> {
+        if cfpack::is_curseforge_pack(&path) { Ok(Err(cfpack::read_manifest(&path)?)) } else { Ok(Ok(read_index(&path)?)) }
+    })
+    .await??;
+    match format {
+        Ok(index) => mrpack_pack(index, archive),
+        Err(manifest) => cfpack::resolve(src.curseforge()?, &manifest, archive).await,
+    }
+}
+
+/// Final client-visible files of a pack (path -> key): listed files first, overrides winning.
+async fn pack_files(pack: &Pack) -> Result<HashMap<String, String>> {
+    let mut files: HashMap<String, String> = pack.files.iter().map(|f| (f.path.clone(), f.key.clone())).collect();
+    let (archive, prefixes) = (pack.archive.clone(), pack.overrides.clone());
+    let overrides = tokio::task::spawn_blocking(move || override_hashes(&archive, &prefixes)).await??;
+    files.extend(overrides);
+    Ok(files)
+}
+
+fn override_hashes(archive: &Path, prefixes: &[String]) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(archive)?)?;
+    for prefix in prefixes {
+        let prefix = format!("{}/", prefix.trim_end_matches('/'));
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i)?;
+            let name = entry.name()?.into_owned();
+            let Some(rel) = name.strip_prefix(&prefix).map(str::to_string) else { continue };
+            if entry.is_dir() || rel.is_empty() {
+                continue;
+            }
+            let rel = normalized_relative(&rel)?;
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes)?;
+            out.push((rel, hex::encode(sha1::Sha1::digest(&bytes))));
+        }
+    }
+    Ok(out)
+}
+
+/// Puts a pack version's archive in the store (it may itself be a file CurseForge won't let us download).
+async fn download_pack(src: &Sources<'_>, paths: &Paths, version: &Version, project: &Project, progress: &ProgressFn) -> Result<PathBuf> {
+    let file = version
+        .files
+        .iter()
+        .find(|f| f.filename.ends_with(".mrpack"))
+        .or_else(|| is_curseforge(&version.id).then(|| version.primary_file()).flatten())
+        .context("modpack version has no pack file")?;
+    let fetch = Fetch::of_file(version, file, &project.title, project.website.as_deref());
+    let sha1 = content::fetch_all(src, paths, vec![fetch], progress).await?.remove(0);
+    Ok(store_path(paths, &sha1))
 }
 
 pub(crate) fn read_index(mrpack: &Path) -> Result<Index> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(mrpack).with_context(|| format!("opening {}", mrpack.display()))?)?;
     let mut text = String::new();
-    zip.by_name(INDEX).context("not a Modrinth modpack (no modrinth.index.json)")?.read_to_string(&mut text)?;
+    zip.by_name(INDEX).context("not a Modrinth or CurseForge modpack (no modrinth.index.json or manifest.json)")?.read_to_string(&mut text)?;
     let index: Index = serde_json::from_str(&text).context("parsing modrinth.index.json")?;
     if index.format_version != 1 || index.game != "minecraft" {
         bail!("unsupported modpack format {} for {}", index.format_version, index.game);
@@ -704,18 +772,19 @@ pub(crate) fn loader_of(deps: &HashMap<String, String>) -> Result<Loader> {
     Ok(Loader::Vanilla)
 }
 
-pub(crate) fn extract_overrides(mrpack: &Path, game_dir: &Path) -> Result<()> {
-    extract_overrides_except(mrpack, game_dir, &HashSet::new())
+pub(crate) fn extract_overrides(archive: &Path, prefixes: &[String], game_dir: &Path) -> Result<()> {
+    extract_overrides_except(archive, prefixes, game_dir, &HashSet::new())
 }
 
-fn extract_overrides_except(mrpack: &Path, game_dir: &Path, skip: &HashSet<String>) -> Result<()> {
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(mrpack)?)?;
-    // client-overrides are applied after overrides so they win.
-    for prefix in ["overrides/", "client-overrides/"] {
+fn extract_overrides_except(archive: &Path, prefixes: &[String], game_dir: &Path, skip: &HashSet<String>) -> Result<()> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(archive)?)?;
+    // Later prefixes are applied after earlier ones so they win (client-overrides over overrides).
+    for prefix in prefixes {
+        let prefix = format!("{}/", prefix.trim_end_matches('/'));
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i)?;
             let name = entry.name()?.into_owned();
-            let Some(rel) = name.strip_prefix(prefix).map(str::to_string) else {
+            let Some(rel) = name.strip_prefix(&prefix).map(str::to_string) else {
                 continue;
             };
             if entry.is_dir() || rel.is_empty() {
@@ -737,30 +806,26 @@ fn extract_overrides_except(mrpack: &Path, game_dir: &Path, skip: &HashSet<Strin
     Ok(())
 }
 
-/// Creates a new instance from a `.mrpack` file. On failure the half-made instance is removed again.
-pub async fn import(http: &reqwest::Client, paths: &Paths, mrpack: &Path, name: Option<&str>, offline: bool, progress: &ProgressFn) -> Result<Instance> {
-    let path = mrpack.to_path_buf();
-    let (index, installed_paths) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let (index, files) = read_pack(&path)?;
-        let mut paths: Vec<String> = files.keys().cloned().collect();
-        paths.sort();
-        Ok((index, paths))
-    })
-    .await??;
-    let minecraft = index.dependencies.get("minecraft").context("modpack doesn't say which Minecraft version it needs")?.clone();
-    version_component("Minecraft", &minecraft)?;
+/// Creates a new instance from a `.mrpack` or CurseForge modpack zip. On failure the half-made instance is removed
+/// again (including when the user cancels waiting for files CurseForge won't let us download).
+pub async fn import(src: &Sources<'_>, paths: &Paths, archive: &Path, name: Option<&str>, progress: &ProgressFn) -> Result<Instance> {
+    let pack = read_pack(src, archive).await?;
+    let mut installed_paths: Vec<String> = pack_files(&pack).await?.into_keys().collect();
+    installed_paths.sort();
     let config = InstanceConfig {
-        name: name.unwrap_or(&index.name).to_string(),
-        minecraft,
-        loader: loader_of(&index.dependencies)?,
+        name: name.unwrap_or(&pack.name).to_string(),
+        minecraft: pack.minecraft.clone(),
+        loader: pack.loader.clone(),
         java: Default::default(),
         window: None,
-        modpack: Some(ModpackInfo { name: index.name.clone(), version: index.version_id.clone(), project_id: None, version_id: None, icon_url: None, installed_paths: Some(installed_paths) }),
+        modpack: Some(ModpackInfo { name: pack.name.clone(), version: pack.version.clone(), project_id: None, version_id: None, icon_url: None, installed_paths: Some(installed_paths) }),
         group: None,
         created: 0,
     };
+    // Everything is fetched before the instance exists, so a cancelled or failed download leaves nothing behind.
+    let hashes = content::fetch_all(src, paths, pack.files.iter().map(|f| f.fetch.clone()).collect(), progress).await?;
     let instance = instance::create(paths, config)?;
-    match populate(http, paths, &instance, &index, mrpack, offline, progress).await {
+    match populate(src, paths, &instance, &pack, &hashes).await {
         Ok(()) => Ok(instance),
         Err(e) => {
             let _ = std::fs::remove_dir_all(&instance.dir);
@@ -769,66 +834,47 @@ pub async fn import(http: &reqwest::Client, paths: &Paths, mrpack: &Path, name: 
     }
 }
 
-async fn populate(http: &reqwest::Client, paths: &Paths, instance: &Instance, index: &Index, mrpack: &Path, offline: bool, progress: &ProgressFn) -> Result<()> {
-    let mut placements = Vec::new();
-    let mut downloads = Vec::new();
-    for f in index.files.iter().filter(|f| f.env.as_ref().is_none_or(|e| e.client != "unsupported")) {
-        let rel = safe_relative(&f.path).ok_or_else(|| anyhow!("modpack file has an unsafe path: {}", f.path))?;
-        let url = f.downloads.iter().find(|u| allowed_url(u)).ok_or_else(|| anyhow!("{} has no download from an allowed host", f.path))?;
-        let sha1 = f.hashes.get("sha1").ok_or_else(|| anyhow!("{} has no sha1", f.path))?;
-        downloads.push(Download { url: url.clone(), path: store_path(paths, sha1), sha1: Some(sha1.clone()), sha512: f.hashes.get("sha512").cloned(), size: Some(f.file_size), max_size: None });
-        placements.push((store_path(paths, sha1), instance.game_dir().join(rel)));
-    }
-    if offline && !downloads.is_empty() {
-        bail!("demo data is offline, so modpacks with downloaded files can't be imported");
-    }
-    download::ensure_all(http, "modpack files", downloads, Verify::Hash, 16, progress).await?;
+/// SHA-1 → what the pack says that file is.
+fn known_identities(pack: &Pack, hashes: &[String]) -> HashMap<String, Version> {
+    pack.files.iter().zip(hashes).filter_map(|(f, h)| f.identity.clone().map(|v| (h.clone(), v))).collect()
+}
+
+async fn populate(src: &Sources<'_>, paths: &Paths, instance: &Instance, pack: &Pack, hashes: &[String]) -> Result<()> {
     let game = instance.game_dir();
-    let pack = mrpack.to_path_buf();
+    let mut placements = Vec::new();
+    for (f, sha1) in pack.files.iter().zip(hashes) {
+        let rel = safe_relative(&f.path).ok_or_else(|| anyhow!("modpack file has an unsafe path: {}", f.path))?;
+        placements.push((store_path(paths, sha1), game.join(rel)));
+    }
+    let (archive, prefixes) = (pack.archive.clone(), pack.overrides.clone());
     tokio::task::spawn_blocking(move || -> Result<()> {
         for (src, dest) in placements {
             link_from_store(&src, &dest)?;
         }
-        extract_overrides(&pack, &game)
+        extract_overrides(&archive, &prefixes, &game)
     })
     .await??;
-    // Identifies every file on Modrinth by hash, so updates and export work for pack content too. Demo roots
-    // stay offline and only record the local files.
-    if offline {
-        let instance = instance.clone();
-        tokio::task::spawn_blocking(move || {
-            let manifest = content::sync_local(&instance)?;
-            content::save(&instance, &manifest)
-        })
-        .await??;
-    } else {
-        content::sync(http, instance).await?;
-    }
+    // Identifies every file (from the pack's own ids, else by hash), so updates and export work for pack content too.
+    content::sync_known(src, instance, &known_identities(pack, hashes)).await?;
     Ok(())
 }
 
-/// Downloads a modpack from Modrinth (latest release unless a version is given) and creates an instance from it.
-pub async fn install_from_modrinth(
-    http: &reqwest::Client,
-    paths: &Paths,
-    project: &str,
-    version: Option<&str>,
-    progress: &ProgressFn,
-) -> Result<Instance> {
-    let mr = Modrinth { http };
-    let project = mr.project(project).await?;
+/// Downloads a modpack from Modrinth or CurseForge (latest release unless a version is given) and creates an
+/// instance from it.
+pub async fn install_from_source(src: &Sources<'_>, paths: &Paths, project: &str, version: Option<&str>, progress: &ProgressFn) -> Result<Instance> {
+    let project = src.project(project).await?;
     if project.project_type != "modpack" {
         bail!("{} is a {}, not a modpack", project.title, project.project_type);
     }
     let version = match version {
-        Some(v) => mr.version(v).await?,
-        None => pick_version(&mr.project_versions(&project.id, &[], &[]).await?).cloned().context("modpack has no versions")?,
+        Some(v) => src.version(v).await?,
+        None => pick_version(&src.versions(&project.id, &[], None).await?).cloned().context("modpack has no versions")?,
     };
-    let file = version.files.iter().find(|f| f.filename.ends_with(".mrpack")).context("modpack version has no .mrpack file")?;
-    let pack = store_path(paths, &file.hashes.sha1);
-    let item = Download { url: file.url.clone(), path: pack.clone(), sha1: Some(file.hashes.sha1.clone()), sha512: file.hashes.sha512.clone(), size: Some(file.size), max_size: None };
-    download::ensure_all(http, "modpack", vec![item], Verify::Hash, 1, progress).await?;
-    let mut instance = import(http, paths, &pack, Some(&project.title), false, progress).await?;
+    if version.project_id != project.id {
+        bail!("{} is not a version of {}", version.id, project.title);
+    }
+    let pack = download_pack(src, paths, &version, &project, progress).await?;
+    let mut instance = import(src, paths, &pack, Some(&project.title), progress).await?;
     if let Some(info) = instance.config.modpack.as_mut() {
         info.project_id = Some(project.id);
         info.version_id = Some(version.id);
@@ -838,57 +884,37 @@ pub async fn install_from_modrinth(
     Ok(instance)
 }
 
-/// Finds the newest release of the instance's Modrinth modpack and compares its files with the installed version.
-pub async fn check_update(
-    http: &reqwest::Client,
-    paths: &Paths,
-    instance: &Instance,
-    progress: &ProgressFn,
-) -> Result<Option<ModpackUpdate>> {
-    let info = instance
-        .config
-        .modpack
-        .as_ref()
-        .context("not a modpack instance")?;
-    let (Some(project_id), Some(current_id)) = (&info.project_id, &info.version_id) else {
-        bail!("only modpacks installed from Modrinth can be updated");
+/// The modpack project and current version id of an instance installed from Modrinth or CurseForge.
+fn pack_origin(instance: &Instance) -> Result<(ModpackInfo, String, String)> {
+    let info = instance.config.modpack.as_ref().context("not a modpack instance")?.clone();
+    let (Some(project_id), Some(current_id)) = (info.project_id.clone(), info.version_id.clone()) else {
+        bail!("only modpacks installed from Modrinth or CurseForge can be updated");
     };
-    let mr = Modrinth { http };
-    let project = mr.project(project_id).await?;
+    Ok((info, project_id, current_id))
+}
+
+/// Finds the newest release of the instance's modpack and compares its files with the installed version.
+pub async fn check_update(src: &Sources<'_>, paths: &Paths, instance: &Instance, progress: &ProgressFn) -> Result<Option<ModpackUpdate>> {
+    let (info, project_id, current_id) = pack_origin(instance)?;
+    let project = src.project(&project_id).await?;
     if project.project_type != "modpack" {
-        bail!(
-            "{} is a {}, not a modpack",
-            project.title,
-            project.project_type
-        );
+        bail!("{} is a {}, not a modpack", project.title, project.project_type);
     }
-    let versions = mr.project_versions(&project.id, &[], &[]).await?;
+    let versions = src.versions(&project.id, &[], None).await?;
     if versions.is_empty() {
         bail!("modpack has no versions");
     }
-    let Some(newest) = newer_pack_version(&versions, current_id).cloned() else {
+    let Some(newest) = newer_pack_version(&versions, &current_id).cloned() else {
         return Ok(None);
     };
-    let current = mr.version(current_id).await?;
-    let new_pack = download_pack(http, paths, &newest, progress).await?;
-    let old_pack = download_pack(http, paths, &current, progress).await?;
-    let packs = tokio::task::spawn_blocking(move || -> Result<_> {
-        Ok((read_pack(&old_pack)?, read_pack(&new_pack)?))
-    })
-    .await??;
-    let ((old_index, old_files), (new_index, new_files)) = packs;
-    let loader = loader_of(&new_index.dependencies)?;
-    let _ = old_index;
-    let manifest = content::sync(http, instance).await?;
+    let current = src.version(&current_id).await?;
+    let new_pack = read_pack(src, &download_pack(src, paths, &newest, &project, progress).await?).await?;
+    let old_pack = read_pack(src, &download_pack(src, paths, &current, &project, progress).await?).await?;
+    let (old_files, new_files) = (pack_files(&old_pack).await?, pack_files(&new_pack).await?);
+    let manifest = content::sync(src, instance).await?;
     let old_files = owned_pack_files_async(instance.game_dir(), old_files, info.installed_paths.clone()).await?;
-    let projects = pack_projects(http, &old_files, &manifest).await?;
-    let plan = plan_update_files(
-        &instance.game_dir(),
-        &old_files,
-        &new_files,
-        &manifest,
-        &projects,
-    );
+    let projects = pack_projects(src, &old_pack, &old_files, &manifest).await?;
+    let plan = plan_update_files(&instance.game_dir(), &old_files, &new_files, &manifest, &projects);
     let mut changes = diff_files(&old_files, &new_files);
     mark_conflicts(&mut changes, &plan);
     Ok(Some(ModpackUpdate {
@@ -897,12 +923,8 @@ pub async fn check_update(
         current_version: info.version.clone(),
         new_version_id: newest.id,
         new_version_number: newest.version_number,
-        minecraft: new_index
-            .dependencies
-            .get("minecraft")
-            .cloned()
-            .unwrap_or_default(),
-        loader: loader_text(&loader),
+        minecraft: new_pack.minecraft.clone(),
+        loader: loader_text(&new_pack.loader),
         changes,
     }))
 }
@@ -910,121 +932,57 @@ pub async fn check_update(
 /// Replaces every file that came from the old pack with the new version's files. Files at other paths - mods and
 /// configs the user added - are not touched; when the new pack introduces a path the user already uses, the user's
 /// file wins and the conflict is reported in the preview.
-pub async fn apply_update(
-    http: &reqwest::Client,
-    paths: &Paths,
-    instance: &Instance,
-    new_version_id: &str,
-    progress: &ProgressFn,
-) -> Result<Instance> {
+pub async fn apply_update(src: &Sources<'_>, paths: &Paths, instance: &Instance, new_version_id: &str, progress: &ProgressFn) -> Result<Instance> {
     if crate::instance::game_is_running(instance) {
-        bail!(
-            "close `{}` before updating its modpack",
-            instance.config.name
-        );
+        bail!("close `{}` before updating its modpack", instance.config.name);
     }
-    let info = instance
-        .config
-        .modpack
-        .as_ref()
-        .context("not a modpack instance")?
-        .clone();
-    let (Some(project_id), Some(current_id)) = (info.project_id.clone(), info.version_id.clone())
-    else {
-        bail!("only modpacks installed from Modrinth can be updated");
-    };
-    let mr = Modrinth { http };
-    let project = mr.project(&project_id).await?;
-    let newest = mr.version(new_version_id).await?;
+    let (info, project_id, current_id) = pack_origin(instance)?;
+    let project = src.project(&project_id).await?;
+    let newest = src.version(new_version_id).await?;
     if newest.project_id != project.id {
         bail!("{new_version_id} is not a version of {}", project.title);
     }
-    let current = mr.version(&current_id).await?;
-    let new_pack = download_pack(http, paths, &newest, progress).await?;
-    let old_pack = download_pack(http, paths, &current, progress).await?;
-    let read_new = new_pack.clone();
-    let ((_, old_files), (new_index, new_files)) =
-        tokio::task::spawn_blocking(move || -> Result<_> {
-            Ok((read_pack(&old_pack)?, read_pack(&read_new)?))
-        })
-        .await??;
+    let current = src.version(&current_id).await?;
+    let new_archive = download_pack(src, paths, &newest, &project, progress).await?;
+    let new_pack = read_pack(src, &new_archive).await?;
+    let old_pack = read_pack(src, &download_pack(src, paths, &current, &project, progress).await?).await?;
+    let (old_files, new_files) = (pack_files(&old_pack).await?, pack_files(&new_pack).await?);
 
-    // Validate everything that determines the new instance metadata before touching the instance.
-    let minecraft = new_index
-        .dependencies
-        .get("minecraft")
-        .context("modpack doesn't say which Minecraft version it needs")?
-        .clone();
-    let loader = loader_of(&new_index.dependencies)?;
-
-    let manifest = content::sync(http, instance).await?;
+    let manifest = content::sync(src, instance).await?;
     let old_files = owned_pack_files_async(instance.game_dir(), old_files, info.installed_paths.clone()).await?;
-    let projects = pack_projects(http, &old_files, &manifest).await?;
-    let plan = plan_update_files(
-        &instance.game_dir(),
-        &old_files,
-        &new_files,
-        &manifest,
-        &projects,
-    );
+    let projects = pack_projects(src, &old_pack, &old_files, &manifest).await?;
+    let plan = plan_update_files(&instance.game_dir(), &old_files, &new_files, &manifest, &projects);
     let touched = plan.touched();
     let content_paths = content_mutation_paths(&touched);
 
+    // Replacement bytes are all in the store before the first instance file is moved (including files the user has
+    // to download by hand; cancelling that leaves the instance as it was).
+    let hashes = content::fetch_all(src, paths, new_pack.files.iter().map(|f| f.fetch.clone()).collect(), progress).await?;
     let mut placements = Vec::new();
-    let mut downloads = Vec::new();
-    for f in new_index
-        .files
-        .iter()
-        .filter(|f| f.env.as_ref().is_none_or(|e| e.client != "unsupported"))
-    {
-        let rel_text = normalized_relative(&f.path)?;
-        let rel = safe_relative(&rel_text)
-            .ok_or_else(|| anyhow!("modpack file has an unsafe path: {}", f.path))?;
-        let url = f
-            .downloads
-            .iter()
-            .find(|u| allowed_url(u))
-            .ok_or_else(|| anyhow!("{} has no download from an allowed host", f.path))?;
-        let sha1 = f
-            .hashes
-            .get("sha1")
-            .ok_or_else(|| anyhow!("{} has no sha1", f.path))?;
-        downloads.push(Download {
-            url: url.clone(),
-            path: store_path(paths, sha1),
-            sha1: Some(sha1.clone()),
-            sha512: f.hashes.get("sha512").cloned(),
-            size: Some(f.file_size),
-            max_size: None,
-        });
-        placements.push((
-            store_path(paths, sha1),
-            instance.game_dir().join(rel),
-            rel_text,
-        ));
+    for (f, sha1) in new_pack.files.iter().zip(&hashes) {
+        let rel = safe_relative(&f.path).ok_or_else(|| anyhow!("modpack file has an unsafe path: {}", f.path))?;
+        placements.push((store_path(paths, sha1), instance.game_dir().join(rel), f.path.clone()));
     }
-    // Replacement bytes are all in the store before the first instance file is moved.
-    download::ensure_all(http, "modpack files", downloads, Verify::Hash, 16, progress).await?;
+    let known = known_identities(&new_pack, &hashes);
 
     let block_instance = instance.clone();
     let game = instance.game_dir();
-    let pack = new_pack.clone();
+    let (archive, prefixes) = (new_pack.archive.clone(), new_pack.overrides.clone());
     let install = plan.install.clone();
     let conflicts = plan.conflicts.clone();
-    let (mut backup, file_result) =
-        tokio::task::spawn_blocking(move || -> Result<(UpdateBackup, Result<()>)> {
-            let backup = UpdateBackup::create(&block_instance, &touched)?;
-            let result = (|| -> Result<()> {
-                for (src, dest, rel) in placements {
-                    if install.contains(&rel) {
-                        link_from_store(&src, &dest)?;
-                    }
+    let (mut backup, file_result) = tokio::task::spawn_blocking(move || -> Result<(UpdateBackup, Result<()>)> {
+        let backup = UpdateBackup::create(&block_instance, &touched)?;
+        let result = (|| -> Result<()> {
+            for (src, dest, rel) in placements {
+                if install.contains(&rel) {
+                    link_from_store(&src, &dest)?;
                 }
-                extract_overrides_except(&pack, &game, &conflicts)
-            })();
-            Ok((backup, result))
-        })
-        .await??;
+            }
+            extract_overrides_except(&archive, &prefixes, &game, &conflicts)
+        })();
+        Ok((backup, result))
+    })
+    .await??;
     if let Err(e) = file_result {
         return Err(with_rollback(e, backup));
     }
@@ -1033,7 +991,7 @@ pub async fn apply_update(
 
     let content_result = async {
         content::forget_paths(instance, &content_paths)?;
-        content::sync(http, instance).await?;
+        content::sync_known(src, instance, &known).await?;
         Ok::<(), anyhow::Error>(())
     }
     .await;
@@ -1042,8 +1000,8 @@ pub async fn apply_update(
     }
 
     let mut updated = instance.clone();
-    updated.config.minecraft = minecraft;
-    updated.config.loader = loader;
+    updated.config.minecraft = new_pack.minecraft.clone();
+    updated.config.loader = new_pack.loader.clone();
     updated.config.modpack = Some(crate::instance::ModpackInfo {
         name: project.title,
         version: newest.version_number,
