@@ -33,6 +33,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+      # Installed launchers only install releases whose SHA256SUMS is signed; never publish one that isn't.
+      - name: Require the update signing key
+        shell: pwsh
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if (-not $env:UPDATE_SIGNING_KEY) { throw "The UPDATE_SIGNING_KEY secret is not set; refusing to build an unsigned release" }
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.TAG }}
@@ -69,11 +77,24 @@ jobs:
           # has no CurseForge.
           CURSEFORGE_API_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
 
+      - name: Checksums and signature
+        shell: pwsh
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          $files = @(Get-ChildItem dist -File | Where-Object { $_.Name -like "*.zip" -or $_.Name -like "*-setup.exe" } | ForEach-Object { $_.FullName })
+          if (-not $files) { throw "no release files in dist" }
+          # The in-app updater only installs files listed in a SHA256SUMS signed by a key built into ferro.
+          $lines = $files | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_ -Algorithm SHA256).Hash.ToLower(), (Split-Path $_ -Leaf) }
+          [System.IO.File]::WriteAllText("$PWD\dist\SHA256SUMS", (($lines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+          cargo run -p ferro-sign -- sign dist/SHA256SUMS
+          if ($LASTEXITCODE -ne 0) { throw "signing SHA256SUMS failed" }
+
       - name: Publish GitHub release
         shell: pwsh
         run: |
-          $files = Get-ChildItem dist -File | Where-Object { $_.Name -like "*.zip" -or $_.Name -like "*-setup.exe" } | ForEach-Object { $_.FullName }
-          if (-not $files) { throw "no release files in dist" }
+          $files = @(Get-ChildItem dist -File | Where-Object { $_.Name -like "*.zip" -or $_.Name -like "*-setup.exe" -or $_.Name -eq "SHA256SUMS" -or $_.Name -eq "SHA256SUMS.sig" } | ForEach-Object { $_.FullName })
+          if (-not ($files | Where-Object { $_ -like "*SHA256SUMS.sig" })) { throw "SHA256SUMS.sig is missing; refusing to publish an unsigned release" }
           gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $env:TAG @files --clobber --repo $env:GITHUB_REPOSITORY

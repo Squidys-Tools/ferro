@@ -36,6 +36,26 @@ pub fn process_creation_time(pid: u32) -> Option<u64> {
     }
 }
 
+/// True while the process `pid` created at `created` (see `process_creation_time`) is still running. A process
+/// that has exited stays openable while anything holds a handle to it, so this also checks it hasn't signalled.
+pub fn process_running(pid: u32, created: u64) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid);
+        if process.is_null() { return false; }
+        let mut creation: FILETIME = std::mem::zeroed();
+        let mut ignored: FILETIME = std::mem::zeroed();
+        let same = GetProcessTimes(process, &mut creation, &mut ignored, &mut ignored, &mut ignored) != 0
+            && (((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64) == created;
+        let running = same && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+        CloseHandle(process);
+        running
+    }
+}
+
 /// Moves a file or folder to the Recycle Bin, so deleting a world or screenshot can be undone.
 pub fn recycle(path: &std::path::Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
@@ -230,4 +250,23 @@ pub fn current_username() -> Option<String> {
     let end = (len as usize).saturating_sub(1).min(buf.len());
     let name = String::from_utf16_lossy(&buf[..end]).trim().to_string();
     (!name.is_empty()).then_some(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exited_process_is_not_running_while_its_handle_is_held() {
+        let mut child = std::process::Command::new("cmd").args(["/c", "exit 0"]).spawn().unwrap();
+        let pid = child.id();
+        let created = process_creation_time(pid).unwrap();
+        child.wait().unwrap();
+        // `child` still holds the process handle, so the process can still be opened and queried.
+        assert_eq!(process_creation_time(pid), Some(created));
+        assert!(!process_running(pid, created));
+        let me = std::process::id();
+        assert!(process_running(me, process_creation_time(me).unwrap()));
+        drop(child);
+    }
 }

@@ -34,6 +34,8 @@ use crate::skins::{SkinEntry, SkinLibrary, SkinModel};
 use crate::meta::LoaderVersion;
 use crate::modrinth::SearchHit;
 use crate::mrpack::{ExportOptions, ModpackUpdate};
+use crate::self_update::Channel;
+use crate::updater::{AlreadyChecking, StatusFn, UpdateStatus};
 use crate::source::Source;
 
 #[derive(Debug, Deserialize)]
@@ -121,7 +123,23 @@ pub enum Command {
         instances_sort: Option<InstancesSort>,
         #[serde(default)]
         check_updates: Option<bool>,
+        #[serde(default)]
+        update_channel: Option<Channel>,
     },
+    /// Launcher self-update status (answers with `launcher_update`).
+    GetLauncherUpdate,
+    /// Checks the update channel now and downloads/stages a newer version in the background.
+    CheckLauncherUpdate,
+    /// Debug: pretend a newer version is ready; restarting then only relaunches.
+    SimulateLauncherUpdate,
+    /// Swaps in the staged update and relaunches the UI with `state` (opaque UI state: page, window placement, ...).
+    /// On success the caller should exit at once; on failure the old version stays and an error is reported.
+    RestartToUpdate {
+        #[serde(default)]
+        state: serde_json::Value,
+    },
+    /// Sent by the UI after its first frame; in a relaunched process it completes the update handoff.
+    ConfirmLauncherUpdate,
     Search {
         /// `modrinth` (default) or `curseforge`.
         #[serde(default)]
@@ -498,9 +516,13 @@ pub enum Event {
     GameExited { request: u64, code: Option<i32> },
     /// `themes_dir` is where user theme files live (created if missing).
     /// `curseforge` is false in a build without a CurseForge API key (and no key configured).
-    Config { request: u64, theme: Option<String>, on_launch: OnLaunch, animation_ms: u32, instances_sort: InstancesSort, check_updates: bool, themes_dir: PathBuf, root: PathBuf, demo: bool, curseforge: bool },
-    /// Startup release check result; `request` is 0 because no command asked for it.
-    LauncherUpdate { request: u64, version: String, url: String },
+    Config { request: u64, theme: Option<String>, on_launch: OnLaunch, animation_ms: u32, instances_sort: InstancesSort, check_updates: bool, update_channel: Channel, themes_dir: PathBuf, root: PathBuf, demo: bool, curseforge: bool },
+    /// Launcher self-update state; `request` is 0 for background checks.
+    LauncherUpdate {
+        request: u64,
+        #[serde(flatten)]
+        status: UpdateStatus,
+    },
     /// `rgba` is base64 of `width` x `height` RGBA8 pixels.
     Image { request: u64, path: PathBuf, width: u32, height: u32, rgba: String },
     SearchResults { request: u64, hits: Vec<SearchHit>, offset: u32, total_hits: u32 },
@@ -570,6 +592,38 @@ pub enum Event {
     Error { request: u64, message: String },
 }
 
+impl Command {
+    /// Long or file-changing work that restarting into a launcher update must not cut short.
+    fn blocks_update_restart(&self) -> bool {
+        matches!(
+            self,
+            Command::CreateInstance { .. }
+                | Command::Launch { .. }
+                | Command::InstallContent { .. }
+                | Command::RemoveContent { .. }
+                | Command::SetContentEnabled { .. }
+                | Command::ApplyUpdates { .. }
+                | Command::ApplyUpdate { .. }
+                | Command::ApplyModpackUpdate { .. }
+                | Command::ImportInstances { .. }
+                | Command::ImportModpack { .. }
+                | Command::InstallModpack { .. }
+                | Command::ExportModpack { .. }
+                | Command::DeleteInstance { .. }
+                | Command::DuplicateInstance { .. }
+                | Command::InstallLocalContent { .. }
+                | Command::CleanStorage
+                | Command::BackupWorld { .. }
+                | Command::RestoreBackup { .. }
+                | Command::UpdateInstance { .. }
+                | Command::RepairJavaRuntime { .. }
+                | Command::RemoveJavaRuntime { .. }
+                | Command::ImportSkin { .. }
+                | Command::SaveDiagnosticsBundle { .. }
+        )
+    }
+}
+
 pub type Notify = Box<dyn Fn() + Send + Sync>;
 
 #[derive(Clone)]
@@ -633,14 +687,7 @@ impl Host {
         let core = Arc::new(Core::new(root)?);
         let (tx, rx) = mpsc::channel();
         let sink = Sink { tx, notify: Arc::new(notify) };
-        if core.config().check_updates && !core.is_demo() {
-            let (core, sink) = (core.clone(), sink.clone());
-            rt.spawn(async move {
-                if let Ok(Some(update)) = core.launcher_update().await {
-                    sink.emit(Event::LauncherUpdate { request: 0, version: update.version, url: update.url });
-                }
-            });
-        }
+        rt.spawn(update_loop(core.clone(), sink.clone()));
         Ok(Self { rt: Some(rt), core, sink, rx: Mutex::new(rx), next_id: AtomicU64::new(1), watches: Watches::default() })
     }
 
@@ -656,8 +703,11 @@ impl Host {
             }
         };
         let core = self.core.clone();
+        // Counted from the moment it is queued, so a restart into an update can't slip in before it starts.
+        let operation = command.blocks_update_restart().then(|| core.begin_operation());
         let watches = self.watches.clone();
         self.rt.as_ref().expect("runtime alive").spawn(async move {
+            let _operation = operation;
             if let Err(e) = run(&core, &sink, &watches, request, command).await {
                 let message = format!("{e:#}");
                 core.record_error("command", &message);
@@ -777,6 +827,7 @@ async fn run(core: &Arc<Core>, sink: &Sink, watches: &Watches, request: u64, com
             sink.emit(Event::LaunchCheck { request, instance, problems: check.problems });
         }
         Command::Launch { instance, account, server, verify, ignore_checks } => {
+            core.refuse_while_restarting()?;
             let progress = throttled_progress(sink.clone(), request);
             let verify = if verify { Verify::Strict } else { Verify::Size };
             let launched = match core.launch(&instance, account.as_deref(), server.as_deref(), verify, ignore_checks, &progress).await {
@@ -790,6 +841,7 @@ async fn run(core: &Arc<Core>, sink: &Sink, watches: &Watches, request: u64, com
                 }
             };
             let mut launched = launched;
+            core.note_game_started();
             // Stats are a nicety: failing to write them never fails the launch.
             let _ = core.record_play(&instance, None);
             sink.emit(Event::Launched { request, pid: launched.child.id(), timings: launched.timings });
@@ -797,6 +849,7 @@ async fn run(core: &Arc<Core>, sink: &Sink, watches: &Watches, request: u64, com
             tokio::task::spawn_blocking(move || {
                 let started = Instant::now();
                 let code = launched.child.wait().ok().and_then(|s| s.code());
+                core.note_game_exited();
                 let _ = core.record_play(&instance, Some(started.elapsed().as_secs()));
                 if let Some(c) = code
                     && c != 0
@@ -807,7 +860,8 @@ async fn run(core: &Arc<Core>, sink: &Sink, watches: &Watches, request: u64, com
             });
         }
         Command::GetConfig => emit_config(sink, core, request, core.config()),
-        Command::SetConfig { theme, on_launch, animation_ms, instances_sort, check_updates } => {
+        Command::SetConfig { theme, on_launch, animation_ms, instances_sort, check_updates, update_channel } => {
+            let channel_changed = update_channel.is_some_and(|c| c != core.update_channel());
             let config = core.update_config(|c| {
                 if theme.is_some() {
                     c.theme = theme;
@@ -824,8 +878,35 @@ async fn run(core: &Arc<Core>, sink: &Sink, watches: &Watches, request: u64, com
                 if let Some(check) = check_updates {
                     c.check_updates = check;
                 }
+                if update_channel.is_some() {
+                    c.update_channel = update_channel;
+                }
             })?;
             emit_config(sink, core, request, config);
+            // A new channel may offer a different version right away.
+            if channel_changed && core.config().check_updates {
+                let (core, sink) = (core.clone(), sink.clone());
+                tokio::spawn(async move { run_update_check(&core, &sink, 0).await });
+            }
+        }
+        Command::GetLauncherUpdate => sink.emit(Event::LauncherUpdate { request, status: core.update_status() }),
+        Command::CheckLauncherUpdate => run_update_check(core, sink, request).await,
+        Command::SimulateLauncherUpdate => sink.emit(Event::LauncherUpdate { request, status: core.simulate_launcher_update() }),
+        Command::RestartToUpdate { state } => {
+            let c = core.clone();
+            let restarting = tokio::task::spawn_blocking(move || c.restart_to_update(&state)).await?;
+            match restarting {
+                Ok(_) => sink.emit(Event::LauncherUpdate { request, status: core.update_status() }),
+                Err(e) => {
+                    sink.emit(Event::LauncherUpdate { request: 0, status: core.update_status() });
+                    return Err(e);
+                }
+            }
+        }
+        Command::ConfirmLauncherUpdate => {
+            let c = core.clone();
+            let status = tokio::task::spawn_blocking(move || c.confirm_launcher_update()).await?;
+            sink.emit(Event::LauncherUpdate { request, status });
         }
         Command::Search { source, query, kind, instance, offset } => {
             let r = core.search(source, &query, kind, instance.as_deref(), offset).await?;
@@ -1085,7 +1166,47 @@ fn emit_config(sink: &Sink, core: &Core, request: u64, config: crate::core::Conf
     let themes_dir = core.paths.root.join("themes");
     let _ = std::fs::create_dir_all(&themes_dir);
     let root = std::path::absolute(&core.paths.root).unwrap_or_else(|_| core.paths.root.clone());
-    sink.emit(Event::Config { request, theme: config.theme, on_launch: config.on_launch, animation_ms: config.animation_ms, instances_sort: config.instances_sort, check_updates: config.check_updates, themes_dir, root, demo: core.is_demo(), curseforge: core.curseforge_available() });
+    sink.emit(Event::Config { request, theme: config.theme, on_launch: config.on_launch, animation_ms: config.animation_ms, instances_sort: config.instances_sort, check_updates: config.check_updates, update_channel: core.update_channel(), themes_dir, root, demo: core.is_demo(), curseforge: core.curseforge_available() });
+}
+
+/// Startup tidy-up, then the automatic check: at start and whenever the channel's interval has passed (hourly on
+/// Nightly, daily on Stable). Installs that can't update themselves (dev builds) never check automatically.
+async fn update_loop(core: Arc<Core>, sink: Sink) {
+    let c = core.clone();
+    if let Ok(status) = tokio::task::spawn_blocking(move || c.update_startup()).await {
+        sink.emit(Event::LauncherUpdate { request: 0, status });
+    }
+    loop {
+        if core.config().check_updates && core.update_install().is_ok() && core.update_due() {
+            run_update_check(&core, &sink, 0).await;
+        }
+        tokio::time::sleep(Duration::from_secs(5 * 60)).await;
+    }
+}
+
+async fn run_update_check(core: &Arc<Core>, sink: &Sink, request: u64) {
+    let on: StatusFn = {
+        let sink = sink.clone();
+        let last = Mutex::new(Instant::now() - Duration::from_secs(1));
+        Arc::new(move |status: &UpdateStatus| {
+            // Download progress is coalesced like other progress; phase changes always go out.
+            let downloading = status.phase == crate::updater::UpdatePhase::Downloading && status.done > 0 && status.done < status.total;
+            let mut last = last.lock().expect("progress lock");
+            if !downloading || last.elapsed() >= Duration::from_millis(100) {
+                *last = Instant::now();
+                sink.emit(Event::LauncherUpdate { request, status: status.clone() });
+            }
+        })
+    };
+    match core.check_launcher_update(on).await {
+        Ok(_) => {}
+        Err(e) if e.is::<AlreadyChecking>() => {
+            let mut status = core.update_status();
+            status.message = Some(AlreadyChecking.to_string());
+            sink.emit(Event::LauncherUpdate { request, status });
+        }
+        Err(e) => sink.emit(Event::Error { request, message: format!("{e:#}") }),
+    }
 }
 
 async fn emit_servers(sink: &Sink, core: &Arc<Core>, request: u64, instance: String) -> Result<()> {

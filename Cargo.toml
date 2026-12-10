@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/ffi", "crates/cli", "crates/shaderc", "crates/installer"]
+members = ["crates/core", "crates/ffi", "crates/cli", "crates/shaderc", "crates/installer", "crates/sign"]
 
 [workspace.package]
 version = "0.1.0"
@@ -17,6 +17,10 @@ md-5 = "0.11.0"
 httpdate = "1.0.3"
 reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "json", "form", "query", "gzip", "system-proxy"] }
 sha2 = "=0.11.1"
+# Update signatures. Pinned: curve25519-dalek 5.1.0 was under two weeks old when this was added.
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
+curve25519-dalek = { version = "=5.0.0", default-features = false }
+getrandom = "0.4.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha1 = "0.11.0"

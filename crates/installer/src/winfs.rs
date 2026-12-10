@@ -456,6 +456,54 @@ impl SecureDir {
         Ok(cleanup)
     }
 
+    /// Removes what the launcher's in-app updater leaves in an install: the `.ferro-update` folder (downloads,
+    /// staged payload, swap journal, lock) and `<file>.old-<digits>` copies kept until a new version confirmed.
+    /// Handle-relative like the rest of the uninstaller: links are deleted, never followed, and only verified
+    /// non-reparse folders inside the root are entered. Failures come back as warnings (an old copy can still be
+    /// the image of a running process).
+    pub fn remove_in_app_update_leftovers(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let root = match open_directory_relative(self.root.as_raw_handle(), "", false) {
+            Ok(root) => root,
+            Err(error) => {
+                warnings.push(format!("couldn't open the install folder to remove update leftovers: {error}"));
+                return warnings;
+            }
+        };
+        let mut stack = vec![(root, String::new())];
+        while let Some((directory, prefix)) = stack.pop() {
+            let entries = match list_directory(&directory) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    warnings.push(format!("couldn't list {}: {error}", if prefix.is_empty() { "the install folder" } else { &prefix }));
+                    continue;
+                }
+            };
+            for entry in entries {
+                let is_directory = entry.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+                let is_reparse = entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+                let relative = if prefix.is_empty() { entry.name.clone() } else { format!("{prefix}/{}", entry.name) };
+                if prefix.is_empty() && entry.name.eq_ignore_ascii_case(".ferro-update") {
+                    if let Err(error) = remove_tree(&directory, &entry.name, is_directory && !is_reparse) {
+                        warnings.push(format!("couldn't remove {relative}: {error}"));
+                    }
+                } else if !is_directory && !is_reparse && is_in_app_old_file_name(&entry.name) {
+                    if let Err(error) = delete_child_file(&directory, &entry.name) {
+                        warnings.push(format!("couldn't remove {relative}: {error}"));
+                    }
+                } else if is_directory && !is_reparse {
+                    match open_directory_relative(directory.as_raw_handle(), &entry.name, false) {
+                        Ok(child) if verify_directory(&child, Path::new(&entry.name)).is_ok() => stack.push((child, relative)),
+                        Ok(_) => warnings.push(format!("skipped {relative}: it isn't a plain folder")),
+                        Err(error) if is_not_found(&error) => {}
+                        Err(error) => warnings.push(format!("couldn't open {relative}: {error}")),
+                    }
+                }
+            }
+        }
+        warnings
+    }
+
     pub fn read_file(&self, relative: &str) -> Result<Option<Vec<u8>>> {
         let parts = archive_parts(relative)?;
         let (parents, leaf) = parts.split_at(parts.len() - 1);
@@ -953,6 +1001,37 @@ fn list_directory(directory: &File) -> io::Result<Vec<DirectoryEntry>> {
         }
     }
     Ok(out)
+}
+
+/// `<file>.old-<digits>`: a payload file the launcher's in-app updater set aside.
+pub(crate) fn is_in_app_old_file_name(name: &str) -> bool {
+    name.rsplit_once(".old-").is_some_and(|(base, stamp)| !base.is_empty() && !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Deletes `name` in `parent` and, for a verified plain folder, everything in it first. Links (files or
+/// folders) are deleted themselves, never followed.
+fn remove_tree(parent: &File, name: &str, is_directory: bool) -> io::Result<()> {
+    if is_directory {
+        let directory = open_directory_relative(parent.as_raw_handle(), name, false)?;
+        verify_directory(&directory, Path::new(name))?;
+        for entry in list_directory(&directory)? {
+            let child_is_directory = entry.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 && entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0;
+            remove_tree(&directory, &entry.name, child_is_directory)?;
+        }
+    }
+    let file = match nt_create_file(
+        parent.as_raw_handle(),
+        name,
+        DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_OPEN,
+        FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT,
+    ) {
+        Ok(file) => file,
+        Err(error) if is_not_found(&error) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    delete_by_handle(&file)
 }
 
 fn delete_child_file(directory: &File, name: &str) -> io::Result<bool> {

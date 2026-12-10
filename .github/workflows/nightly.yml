@@ -97,6 +97,14 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 90
     steps:
+      # Installed launchers only install releases whose SHA256SUMS is signed; never publish one that isn't.
+      - name: Require the update signing key
+        shell: pwsh
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if (-not $env:UPDATE_SIGNING_KEY) { throw "The UPDATE_SIGNING_KEY secret is not set; refusing to build an unsigned nightly" }
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve.outputs.sha }}
@@ -164,6 +172,15 @@ jobs:
           $lines = $files | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name }
           [System.IO.File]::WriteAllText("$PWD\dist\SHA256SUMS", (($lines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
 
+      - name: Sign SHA256SUMS
+        shell: pwsh
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          # Fails when the key is missing or its public half isn't built into ferro (crates/core/src/update_key.rs).
+          cargo run -p ferro-sign -- sign dist/SHA256SUMS
+          if ($LASTEXITCODE -ne 0) { throw "signing SHA256SUMS failed" }
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly
@@ -171,6 +188,7 @@ jobs:
             dist/*.zip
             dist/*-setup.exe
             dist/SHA256SUMS
+            dist/SHA256SUMS.sig
           if-no-files-found: error
           retention-days: 1
 

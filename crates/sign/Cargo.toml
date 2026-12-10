@@ -1,0 +1,15 @@
+[package]
+name = "ferro-sign"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "ferro-sign"
+path = "src/main.rs"
+
+[dependencies]
+ferro-core.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+hex.workspace = true

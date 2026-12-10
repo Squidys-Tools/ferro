@@ -96,11 +96,8 @@ page_settings :: proc(r: Rect) {
 		ry += 18 * s
 		section_label("UPDATES", body.x + 2 * s, ry)
 		ry += fonts.strong.height + 10 * s
-		ctl = setting_row({body.x, ry, w, row_h}, "Check for updates", "Once when the launcher starts. New versions are only linked, never downloaded.", 52 * s, Icon.Refresh)
-		check := toggle("check-updates", app.check_updates, ctl)
-		if check != app.check_updates {set_check_updates(check)}
-		next(&ry, row_h)
-		ry += 18 * s
+		ry = update_settings(body, ry, w, row_h)
+		ry += 8 * s
 		section_label("MOTION", body.x + 2 * s, ry)
 		ry += fonts.strong.height + 10 * s
 		description := "Pages, tabs and dialogs fade in."
@@ -118,6 +115,9 @@ page_settings :: proc(r: Rect) {
 			inst, ok := selected_instance()
 			open_report_problem(inst.id if ok else "")
 		}
+		next(&ry, row_h)
+		ctl = setting_row({body.x, ry, w, row_h}, "Simulate: Update available", "Pretends a newer version is downloaded. Restart to update then only relaunches ferro; nothing is downloaded or replaced.", 180 * s, Icon.Refresh)
+		if button(g, fonts, t, "Simulate update", ctl, .Secondary) {update_simulate()}
 		next(&ry, row_h)
 		ry += 18 * s
 		section_label("ABOUT", body.x + 2 * s, ry)

@@ -392,6 +392,8 @@ handle_event :: proc(e: json.Object) {
 		}
 		// At startup, Home shows the instance played most recently.
 		if first_load && len(app.instances) > 0 {app.selected = recent_instances()[0]}
+		// A relaunch after an update reopens the instance page it was on.
+		app.update.restore_instance = false
 	case "instance_created":
 		o := e["instance"].(json.Object) or_else nil
 		app.tab = .Overview
@@ -679,8 +681,7 @@ handle_event :: proc(e: json.Object) {
 		freed := e["freed"].(json.Object) or_else nil
 		replace(&app.clean_result, fmt.tprintf("Removed %d unused files, freed %s", u64(jnum(freed, "files")), format_bytes(u64(jnum(freed, "bytes")))))
 	case "launcher_update":
-		replace(&app.update_version, jstr(e, "version"))
-		replace(&app.update_url, jstr(e, "url"))
+		update_event(e, request)
 	case "config":
 		for id, mode in ON_LAUNCH_IDS {
 			if id == jstr(e, "on_launch") {app.on_launch = mode}
@@ -690,6 +691,7 @@ handle_event :: proc(e: json.Object) {
 		app.demo = jbool(e, "demo")
 		app.curseforge = jbool(e, "curseforge")
 		app.check_updates = jbool(e, "check_updates")
+		replace(&app.update.channel, jstr(e, "update_channel"))
 		app.animation_ms = int(jnum(e, "animation_ms"))
 		for id, mode in INSTANCE_SORT_IDS {
 			if id == jstr(e, "instances_sort") {app.instances_sort = mode}
@@ -839,6 +841,7 @@ handle_event :: proc(e: json.Object) {
 		if request == app.diag.save_request {app.diag.save_request = 0; app.diag.saving = false}
 		if request == app.diag.url_request {app.diag.url_request = 0; app.diag.opening = false}
 		if request == app.form.request {app.form.saving = false}
+		update_restart_failed(request)
 		if request == app.msa_request {
 			app.msa_request = 0
 			replace(&app.device_code, "")

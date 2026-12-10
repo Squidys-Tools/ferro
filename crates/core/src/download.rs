@@ -1945,10 +1945,10 @@ mod tests {
                 if let Some(tx) = entered_tx.lock().unwrap().take() {
                     let _ = tx.send(());
                 }
-                let _ = release_rx
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(5));
+                // Hold the commit until the test releases it. A timeout here let a slow poll loop below
+                // outlast the hook, so the commit finished early and the second download legitimately took
+                // the lock and wrote its partial file. recv() still returns if the test panics (the sender drops).
+                let _ = release_rx.lock().unwrap().recv();
             }),
         );
 

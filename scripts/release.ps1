@@ -27,6 +27,8 @@ function Invoke-LicenseGenerator([string]$outDir) {
   if ($LASTEXITCODE -ne 0) { throw "licence generation failed" }
 }
 
+# Only binaries built here may update themselves in place (`self_update::RELEASE_BUILD`); dev builds never do.
+$env:FERRO_RELEASE_BUILD = "1"
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root "build.ps1")
 if ($LASTEXITCODE -ne 0) { throw "build failed" }
 
