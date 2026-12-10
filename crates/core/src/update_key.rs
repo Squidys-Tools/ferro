@@ -4,7 +4,7 @@
 
 /// Public keys (hex) that installed launchers trust. While this is empty, no release can be installed in-app:
 /// every update is only linked, and the release workflows refuse to sign.
-pub const RELEASE_KEYS: &[&str] = &[];
+pub const RELEASE_KEYS: &[&str] = &["dfce262fddf4e176bd33b2c332c4b14a071ef6b3749e46ced0ebcfdb5dd7ac5f"];
 
 /// A published test key. It is trusted only by demo installs and by builds compiled with `FERRO_UPDATE_TEST`
 /// set (local end-to-end tests), never by release builds.

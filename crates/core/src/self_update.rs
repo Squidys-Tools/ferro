@@ -783,7 +783,7 @@ impl Owner {
     }
 
     pub fn alive(&self) -> bool {
-        crate::win::process_creation_time(self.pid) == Some(self.created)
+        crate::win::process_running(self.pid, self.created)
     }
 }
 
