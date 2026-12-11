@@ -338,7 +338,8 @@ control_state :: proc() -> string {
 			selected_name,
 			app.status,
 			app.error,
-			app.op.label,
+			// The label outlives the operation (finish handlers read it), so only report it while one is running.
+			app.op.label if app.op.request != 0 else "",
 			app.launch.stage,
 			app.launch.running,
 			len(app.instances),
