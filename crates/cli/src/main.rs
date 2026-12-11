@@ -262,6 +262,7 @@ fn print_update_status(s: &ferro_core::updater::UpdateStatus) {
         ferro_core::updater::UpdatePhase::Available => println!("{version} is available: {}", s.url.as_deref().unwrap_or("")),
         ferro_core::updater::UpdatePhase::Ready => println!("{version} is downloaded and ready; run `ferro update apply` or restart ferro-ui"),
         ferro_core::updater::UpdatePhase::Error => println!("couldn't check for updates: {}", s.message.as_deref().unwrap_or("")),
+        ferro_core::updater::UpdatePhase::Failed => println!("{version} failed to start and was rolled back; it won't be offered again: {}", s.message.as_deref().unwrap_or("")),
         _ => {}
     }
     if let Some(reason) = &s.reason {

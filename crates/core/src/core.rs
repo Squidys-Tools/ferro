@@ -42,12 +42,14 @@ use crate::source::{Source, Sources};
 macro_rules! with_blocked_files {
     ($core:expr, $watch:expr, $op:expr) => {{
         let mut waited = Vec::new();
+        // Keeps startup cleanup in any ferro process away from the copies this operation is waiting with.
+        let mut hold = None;
         let mut round = 0;
         let result = loop {
             round += 1;
             match $op.await {
                 Err(e) => {
-                    if let Err(e) = $core.wait_for_blocked(e, round, $watch, &mut waited).await {
+                    if let Err(e) = $core.wait_for_blocked(e, round, $watch, &mut waited, &mut hold).await {
                         break Err(e);
                     }
                 }
@@ -55,6 +57,7 @@ macro_rules! with_blocked_files {
             }
         };
         $core.discard_staged(waited).await;
+        drop(hold);
         result
     }};
 }
@@ -245,6 +248,8 @@ impl Core {
         };
         let demo = if config.demo { Some(Catalog::load(&paths)?) } else { None };
         mrpack::recover_updates(&paths)?;
+        // Blocked CurseForge files staged by an operation that never finished (skipped while one is waiting).
+        blocked::clean_stale(&paths);
         Ok(Self {
             paths,
             http: Default::default(),
@@ -305,10 +310,13 @@ impl Core {
 
     /// After an operation stopped with `NeedFiles`: waits for the files (no locks are held here) and says whether to run
     /// the operation again. Anything else ends the run.
-    async fn wait_for_blocked(&self, err: anyhow::Error, round: usize, watch: &Watch, waited: &mut Vec<blocked::BlockedFile>) -> Result<()> {
+    async fn wait_for_blocked(&self, err: anyhow::Error, round: usize, watch: &Watch, waited: &mut Vec<blocked::BlockedFile>, hold: &mut Option<blocked::StagingHold>) -> Result<()> {
         const ROUNDS: usize = 4;
         match err.downcast::<blocked::NeedFiles>() {
             Ok(need) if round < ROUNDS => {
+                if hold.is_none() {
+                    *hold = Some(blocked::hold_staging(&self.paths)?);
+                }
                 let mut files = need.0;
                 let waiting = blocked::wait(&self.paths, &mut files, watch).await;
                 waited.extend(files);
@@ -1759,7 +1767,12 @@ mod tests {
         let game = instance::find(&core.paths, &mixed).unwrap().game_dir();
         assert!(entry.path(&game).is_file());
         let staging = blocked::staging_dir(&core.paths);
-        assert!(!staging.exists() || std::fs::read_dir(&staging).unwrap().count() == 0, "nothing is left in staging");
+        let leftovers = || std::fs::read_dir(&staging).map(|d| d.flatten().filter(|e| e.file_name() != ".lock").count()).unwrap_or(0);
+        assert_eq!(leftovers(), 0, "nothing is left in staging");
+        // A copy left by a process that died while waiting is removed when ferro next starts.
+        std::fs::write(staging.join("cf_99"), b"stale").unwrap();
+        drop(Core::new(Some(root.clone())).unwrap());
+        assert_eq!(leftovers(), 0, "stale staged copies are cleaned at startup");
         std::fs::remove_dir_all(root).unwrap();
     }
 

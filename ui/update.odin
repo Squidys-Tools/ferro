@@ -83,6 +83,8 @@ update_event :: proc(e: json.Object, request: u64) {
 			replace(&app.error, concat({"Couldn't check for updates: ", u.message}))
 		case "available", "ready":
 			replace(&u.dismissed, "")
+		case "failed":
+			set_status(concat({"ferro ", u.version, " failed to start before, so it isn't offered again. Waiting for a newer version."}), warning = true)
 		case:
 			done = false // checking or downloading: the result comes later
 		}
@@ -280,11 +282,17 @@ update_settings :: proc(body: Rect, ry: f32, w, row_h: f32) -> f32 {
 	case "available": title = concat({"ferro ", u.version, " is available"})
 	case "up_to_date": title = "ferro is up to date"
 	case "error": title = "Couldn't check for updates"
+	case "failed": title = concat({"ferro ", u.version, " couldn't be installed"})
 	case: title = "Updates"
 	}
 	current := u.current if u.current != "" else app.version
 	detail = concat({"Installed ", current, "  ·  last checked ", strings.to_lower(format_last_played(u.last_check), context.temp_allocator)})
 	if (u.phase == "error" || u.phase == "available") && u.message != "" {detail = u.message}
+	// A version that didn't start was rolled back and is skipped; a newer release installs as usual.
+	if u.phase == "failed" {
+		why := u.message if u.message != "" else "it didn't start"
+		detail = concat({"Rolled back to ", current, ": ", why, ". Skipped until a newer version."})
+	}
 	if u.reason != "" && u.phase != "error" {detail = concat({detail, "  ·  ", u.reason})}
 	ready := u.phase == "ready"
 	label := "Restart to update" if ready else "Check for updates"

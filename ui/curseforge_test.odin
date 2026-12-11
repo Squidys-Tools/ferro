@@ -13,6 +13,7 @@ reset_blocked_test_state :: proc() {
 	app.blocked.folders = nil
 	app.blocked.request = 0
 	app.blocked.cancel = 0
+	app.blocked.hidden = false
 	app.op.request = 0
 	// op_start's strings belong to the test that set them; free them here rather than in the next test.
 	for str in ([]^string{&app.op_label, &app.op_project, &app.op_stage}) {
@@ -268,4 +269,66 @@ test_a_source_that_could_not_be_checked_is_a_warning_next_to_the_other_sources_u
 	handle_event(test_event(`{"type":"updates","instance":"mixed","updates":[]}`, t))
 	testing.expect(t, app.updates_checked)
 	testing.expect_value(t, app.status, "")
+}
+
+@(test)
+test_blocked_dialog_can_wait_in_the_background :: proc(t: ^testing.T) {
+	sync.mutex_lock(&keyboard_test_lock)
+	defer sync.mutex_unlock(&keyboard_test_lock)
+	sync.mutex_lock(&microsoft_test_lock)
+	defer sync.mutex_unlock(&microsoft_test_lock)
+	reset_blocked_test_state()
+	defer reset_blocked_test_state()
+	saved := with_fake_core()
+	defer restore_core(saved)
+	page := app.page
+	defer app.page = page
+
+	open_blocked_dialog_for(7, t)
+	hide_blocked()
+	testing.expect_value(t, app.dialog.kind, Dialog_Kind.None)
+	testing.expect(t, blocked_waiting(), "the operation still waits")
+	testing.expect_value(t, sent_count("cancel_blocked"), 0)
+	// Another report for the same operation doesn't pop the dialog back over whatever the user is doing.
+	handle_event(test_event(`{"type":"blocked_files","request":7,"files":[{"title":"Hand Delivered","file_name":"a.jar","size":1,"page_url":"x","found":false},{"title":"B","file_name":"b.jar","size":1,"page_url":"y","found":true}],"folders":[]}`, t))
+	testing.expect_value(t, app.dialog.kind, Dialog_Kind.None)
+
+	// The drop and import guards still hold while it waits in the background.
+	app.page = .Home
+	handle_drop_paths({`C:\packs\pack.mrpack`})
+	testing.expect_value(t, sent_count("import_modpack"), 0)
+	testing.expect(t, strings.has_prefix(app.status, "Download the CurseForge files or cancel"), app.status)
+	testing.expect_value(t, app.op.request, u64(7))
+
+	// Escape in the dialog hides it too; the toast's Show files brings it back.
+	show_blocked()
+	testing.expect_value(t, app.dialog.kind, Dialog_Kind.Blocked)
+	ui.escape = true
+	draw_dialog(800, 600)
+	ui.escape = false
+	testing.expect_value(t, app.dialog.kind, Dialog_Kind.None)
+	testing.expect_value(t, sent_count("cancel_blocked"), 0)
+
+	// Cancel still works from the background.
+	cancel_blocked()
+	n, last := sent("cancel_blocked")
+	testing.expect_value(t, n, 1)
+	testing.expect(t, strings.contains(last, `"target":7`), last)
+	handle_event(test_event(`{"type":"error","request":7,"message":"cancelled while waiting for manually downloaded files; nothing was installed"}`, t))
+	testing.expect(t, !blocked_waiting())
+	testing.expect(t, !app.blocked.hidden)
+
+	// A new operation that needs files opens the dialog again.
+	app.op.request = 9
+	handle_event(test_event(`{"type":"blocked_files","request":9,"files":[{"title":"C","file_name":"c.jar","size":1,"page_url":"z","found":false}],"folders":[]}`, t))
+	testing.expect_value(t, app.dialog.kind, Dialog_Kind.Blocked)
+}
+
+@(test)
+test_small_file_sizes_show_bytes :: proc(t: ^testing.T) {
+	testing.expect_value(t, format_bytes(0), "0 B")
+	testing.expect_value(t, format_bytes(512), "512 B")
+	testing.expect_value(t, format_bytes(1023), "1023 B")
+	testing.expect_value(t, format_bytes(1024), "1 KB")
+	testing.expect_value(t, format_bytes(5 << 20), "5.0 MB")
 }
