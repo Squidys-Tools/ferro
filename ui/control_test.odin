@@ -67,3 +67,23 @@ test_control_button_automation_id_stays_stable_when_label_changes :: proc(t: ^te
 	testing.expect(t, control.stage == .Idle, "the request should be answered even after the visible count changes")
 	testing.expect_value(t, control.reply, `{"ok":true}`)
 }
+
+// The control pipe's `state.operation` kept saying "Installing" after the install finished, because finishing an
+// operation only clears its request id and keeps the label.
+@(test)
+test_control_state_reports_only_a_running_operation :: proc(t: ^testing.T) {
+	sync.mutex_lock(&keyboard_test_lock)
+	defer sync.mutex_unlock(&keyboard_test_lock)
+	old := app.op
+	defer app.op = old
+
+	app.op = {request = 12, label = "Installing"}
+	running := control_state()
+	defer delete(running)
+	testing.expect(t, strings.contains(running, `"operation":"Installing"`), running)
+
+	app.op.request = 0
+	finished := control_state()
+	defer delete(finished)
+	testing.expect(t, strings.contains(finished, `"operation":""`), finished)
+}
