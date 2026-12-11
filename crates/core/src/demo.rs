@@ -1133,6 +1133,10 @@ fn generate_curseforge_files(paths: &Paths, cat: &Catalog) -> Result<()> {
         std::fs::write(dir.join(&file.filename), fake_file(&blocked.hit.slug, &v.version_number, &blocked.hit.project_type))?;
     }
     std::fs::create_dir_all(downloads_dir(paths))?;
+    // A copy staged by an install that never finished (the process died while waiting): the next start removes it.
+    let staging = blocked::staging_dir(paths);
+    std::fs::create_dir_all(&staging)?;
+    std::fs::write(staging.join(DEMO_STALE_STAGED), b"left over by an install that never finished")?;
     write_lines(&dir.join("README.txt"), &[
         "Demo mode stands in for CurseForge's download page here.".into(),
         "Copy the file ferro asks for into ../downloads to \"download\" it.".into(),
@@ -1582,6 +1586,8 @@ fn specs() -> Vec<Spec> {
 
 /// The demo's CurseForge-only project with downloads disabled: installing it asks for a manual download.
 pub const BLOCKED_SLUG: &str = "hand-delivered";
+/// A leftover in `staging/blocked` that startup cleanup removes.
+pub const DEMO_STALE_STAGED: &str = "cf_demo-stale";
 /// CurseForge's library (most demo CurseForge mods need it).
 const CF_LIBRARY: &str = "anvil-lib";
 /// CurseForge's build of the demo's Modrinth Loom API: different project and bytes, same mod id (`loom_api`) inside
@@ -2647,6 +2653,10 @@ mod tests {
         let paths = Paths { root: root.clone() };
         let instances = instance::list(&paths).unwrap();
         assert_eq!(instances.len(), summary.instances);
+        let stale = blocked::staging_dir(&paths).join(DEMO_STALE_STAGED);
+        assert!(stale.is_file(), "the demo has a stale staged CurseForge copy");
+        assert_eq!(blocked::clean_stale(&paths), 1, "startup cleanup removes it");
+        assert!(!stale.exists());
         let survival = instances.iter().find(|i| i.config.name == "Survival Plus").unwrap();
         assert_eq!(crate::servers::list(survival).unwrap().len(), 4);
         assert!(!server_status("offline.demo.net").online);
@@ -2811,7 +2821,7 @@ mod tests {
         });
         let err = rt.block_on(core.install_content(&mixed.id, BLOCKED_SLUG, None, &watch, &silent)).unwrap_err();
         assert!(blocked::is_cancelled(&err), "{err:#}");
-        assert!(!blocked::staging_dir(&paths).exists() || std::fs::read_dir(blocked::staging_dir(&paths)).unwrap().count() == 0);
+        assert!(std::fs::read_dir(blocked::staging_dir(&paths)).map(|d| d.flatten().all(|e| e.file_name() == ".lock")).unwrap_or(true), "only the staging lock file is left");
         assert_eq!(content::list(mixed).entries.len(), before.len());
         assert!(!std::fs::read_dir(mixed.game_dir().join("mods")).unwrap().flatten().any(|f| f.file_name().to_string_lossy().starts_with("hand-delivered")));
 

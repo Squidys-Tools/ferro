@@ -65,3 +65,25 @@ clear_update_strings :: proc() {
 		replace(f, "")
 	}
 }
+
+// A manual check that finds only the version that failed to start before: a warning, and the click is answered.
+@(test)
+test_a_failed_version_is_reported_and_ends_the_check :: proc(t: ^testing.T) {
+	sync.mutex_lock(&keyboard_test_lock)
+	defer sync.mutex_unlock(&keyboard_test_lock)
+	old := app.update
+	app.update = {}
+	defer {
+		clear_update_strings()
+		app.update = old
+		replace(&app.status, "")
+		app.status_warning = false
+	}
+	app.update.check_request = 55
+	handle_event(test_event("{\"type\":\"launcher_update\",\"request\":55,\"phase\":\"failed\",\"version\":\"0.2.0\",\"current\":\"0.1.0\",\"message\":\"the new version exited during startup (code 1)\",\"last_check\":1765000000,\"supported\":true}", t))
+	testing.expect_value(t, app.update.check_request, u64(0))
+	testing.expect_value(t, app.update.phase, "failed")
+	testing.expect_value(t, app.update.last_check, i64(1765000000))
+	testing.expect(t, app.status_warning)
+	testing.expect_value(t, app.status, "ferro 0.2.0 failed to start before, so it isn't offered again. Waiting for a newer version.")
+}

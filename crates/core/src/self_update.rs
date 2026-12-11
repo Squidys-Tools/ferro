@@ -1220,6 +1220,20 @@ pub struct CheckState {
     pub last_attempt: u64,
     /// Failed attempts since the last success; automatic retries back off.
     pub failures: u32,
+    /// A version that was installed and rolled back because it didn't start (or failed its health check). It is
+    /// never staged or offered again; a strictly newer release is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_version: Option<String>,
+    /// Why `failed_version` was rolled back, shown in Settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_message: Option<String>,
+}
+
+impl CheckState {
+    /// True when `version` is the one that failed (or older): it must not be offered again.
+    pub fn refuses(&self, version: &str) -> bool {
+        self.failed_version.as_deref().is_some_and(|failed| !is_newer_version(version, failed))
+    }
 }
 
 impl CheckState {
@@ -1408,10 +1422,10 @@ mod tests {
         let day = Duration::from_secs(24 * 60 * 60);
         let now = 1_000_000;
         assert!(CheckState::default().due(day, now));
-        let ok = CheckState { last_check: now - 60, last_attempt: now - 60, failures: 0 };
+        let ok = CheckState { last_check: now - 60, last_attempt: now - 60, failures: 0, ..Default::default() };
         assert!(!ok.due(day, now));
         // Offline: retries after 5 min, then 10, 20, ... instead of on every 5-minute tick.
-        let failed = |failures, ago| CheckState { last_check: 0, last_attempt: now - ago, failures };
+        let failed = |failures, ago| CheckState { last_check: 0, last_attempt: now - ago, failures, ..Default::default() };
         assert!(!failed(1, 4 * 60).due(day, now));
         assert!(failed(1, 5 * 60).due(day, now));
         assert!(!failed(2, 9 * 60).due(day, now));

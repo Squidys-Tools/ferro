@@ -566,6 +566,18 @@ toasts :: proc(W, H, pad: f32) {
 		muted(fit_text(&fonts.body, detail if detail != "" else "Working...", r.w - 32 * s), r.x + 16 * s, r.y + 14 * s + fonts.strong.height)
 		progress_bar(g, {r.x + 16 * s, r.y + r.h - 8 * s, r.w - 32 * s, 3 * s}, app.op.done, app.op.total)
 	}
+	// A CurseForge download sent to the background: the operation still waits; bring its dialog back or cancel.
+	if blocked_waiting() && app.dialog.kind != .Blocked {
+		r := toast(x, &y, w, 2)
+		missing := blocked_missing()
+		glyph(g, .External, r.x + 22 * s, r.y + 14 * s + fonts.body.height / 2, c.warning)
+		title := "Waiting for 1 CurseForge file" if missing == 1 else fmt.tprintf("Waiting for %d CurseForge files", missing)
+		draw_text(g, &fonts.body, fit_text(&fonts.body, title, r.w - 58 * s), r.x + 42 * s, r.y + 14 * s, c.text)
+		ly := r.y + 16 * s + fonts.body.height
+		if link("Show files", r.x + 42 * s, ly, Icon.External) {show_blocked()}
+		label := "Cancelling..." if app.blocked.cancel != 0 else "Cancel"
+		if link(label, r.x + 42 * s + text_width(&fonts.body, "Show files") + 44 * s, ly) {cancel_blocked()}
+	}
 	update_toast(x, &y, w, toast)
 	if app.status != "" && time.duration_seconds(time.tick_since(app.status_at)) < STATUS_SECONDS {
 		lines := wrap_text(&fonts.body, app.status, w - 60 * s, 2)
@@ -611,12 +623,16 @@ draw_dialog :: proc(W, H: f32) {
 	case .New_Instance: w, h = min(W - 80 * s, 860 * s), min(H - 80 * s, 540 * s)
 	case .Report_Problem: w, h = min(W - 80 * s, 820 * s), min(H - 80 * s, 660 * s)
 	case .Launch_Check: w, h = min(W - 80 * s, 760 * s), min(H - 80 * s, 560 * s)
-	case .Blocked: w, h = min(W - 80 * s, 760 * s), min(H - 80 * s, 236 * s + 3 * fonts.body.height + 68 * s * f32(max(1, len(app.blocked.files))))
+	case .Blocked: w, h = min(W - 80 * s, 760 * s), min(H - 80 * s, 244 * s + 4 * fonts.body.height + 68 * s * f32(max(1, len(app.blocked.files))))
 	}
 	panel := Rect{(W - w) / 2, (H - h) / 2, w, h}
 	if app.dialog.kind == .Blocked {
-		// The operation is waiting on this dialog: Escape cancels it and a stray click outside does nothing.
-		if ui.escape {cancel_blocked()}
+		// The operation keeps waiting without the dialog: Escape sends it to the background (the toast brings it
+		// back) and a stray click outside does nothing.
+		if ui.escape {
+			hide_blocked()
+			return
+		}
 	} else if ui.escape || (ui.mouse_pressed && !contains(panel, ui.mouse)) {
 		close_dialog()
 		return
@@ -817,7 +833,7 @@ dialog_blocked :: proc(inner: Rect) {
 	}
 	y += 14 * s
 
-	list := Rect{inner.x, y, inner.w, inner.y + inner.h - 62 * s - y}
+	list := Rect{inner.x, y, inner.w, inner.y + inner.h - 70 * s - fonts.body.height - y}
 	offset := scroll_begin(g, "blocked", list)
 	ry := list.y + offset
 	row_h := 60 * s
@@ -842,20 +858,35 @@ dialog_blocked :: proc(inner: Rect) {
 
 	by := inner.y + inner.h - 42 * s
 	if missing == 0 {
-		muted("All files found. Continuing...", inner.x, by + (42 * s - fonts.body.height) / 2)
+		muted("All files found. Continuing...", inner.x, by - 8 * s - fonts.body.height)
 	} else {
-		muted(fmt.tprintf("%d of %d still missing", missing, len(b.files)), inner.x, by + (42 * s - fonts.body.height) / 2)
+		muted(fit_text(&fonts.body, fmt.tprintf("%d of %d still missing. Continue in background to keep using ferro while it waits.", missing, len(b.files)), inner.w), inner.x, by - 8 * s - fonts.body.height)
 	}
-	if button(g, fonts, t, "Cancelling..." if b.cancel != 0 else "Cancel", {inner.x + inner.w - 120 * s, by, 120 * s, 42 * s}, .Ghost) {
+	// Right to left: Cancel, Continue in background, Open all pages, Open folder.
+	bx := inner.x + inner.w
+	bw := f32(120 * s)
+	bx -= bw
+	if button(g, fonts, t, "Cancelling..." if b.cancel != 0 else "Cancel", {bx, by, bw, 42 * s}, .Ghost) {
 		cancel_blocked()
 	}
-	if missing > 1 && button(g, fonts, t, "Open all pages", {inner.x + inner.w - 284 * s, by, 156 * s, 42 * s}, .Secondary) {
-		for f in b.files {
-			if !f.found {open_path(f.page_url)}
+	bw = text_width(&fonts.body, "Continue in background") + 40 * s
+	bx -= bw + 8 * s
+	if button(g, fonts, t, "Continue in background", {bx, by, bw, 42 * s}, .Secondary) {
+		hide_blocked()
+		return
+	}
+	if missing > 1 {
+		bw = 156 * s
+		bx -= bw + 8 * s
+		if button(g, fonts, t, "Open all pages", {bx, by, bw, 42 * s}, .Secondary) {
+			for f in b.files {
+				if !f.found {open_path(f.page_url)}
+			}
 		}
 	}
-	folder_x := inner.x + inner.w - (440 * s if missing > 1 else 276 * s)
-	if folder != "" && button(g, fonts, t, "Open folder", {folder_x, by, 148 * s, 42 * s}, .Ghost, icon = Icon.Folder) {
+	bw = 148 * s
+	bx -= bw + 8 * s
+	if folder != "" && bx >= inner.x && button(g, fonts, t, "Open folder", {bx, by, bw, 42 * s}, .Ghost, icon = Icon.Folder) {
 		open_path(folder)
 	}
 }

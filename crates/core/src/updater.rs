@@ -22,6 +22,8 @@ pub const DEMO_RELEASES: &str = "demo/releases.json";
 pub const DEMO_ASSETS: &str = "demo/releases";
 /// Asset URLs in the demo release list point at files in `DEMO_ASSETS`.
 pub const DEMO_URL_PREFIX: &str = "demo:";
+/// In a demo root, this file makes Restart play a new version that exits during startup (it is rolled back).
+pub const DEMO_UPDATE_FAILS: &str = "demo/update-fails";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -36,6 +38,9 @@ pub enum UpdatePhase {
     Ready,
     Restarting,
     Error,
+    /// `version` was installed, didn't start and was rolled back. It isn't offered again; `message` says why it
+    /// failed. A newer release replaces this state.
+    Failed,
 }
 
 /// Everything the UI shows about launcher updates. Sent as the `launcher_update` event.
@@ -208,13 +213,20 @@ impl Core {
     /// Startup work: finish or undo an interrupted swap, tidy `.old-*` files, and pick up an already staged update
     /// (one the current channel wouldn't offer, such as a nightly after switching to Stable, is discarded).
     pub fn update_startup(&self) -> UpdateStatus {
+        // Installed some other way since (or a newer version is running): forget the version that failed.
+        if self.check_state().failed_version.is_some_and(|failed| !su::is_newer_version(&failed, &self.update_current())) {
+            self.edit_check_state(|s| {
+                s.failed_version = None;
+                s.failed_message = None;
+            });
+        }
         if let Ok(install) = self.update_install() {
             // The relaunched process tidies after confirming, once the old process has exited.
             if std::env::var_os(su::ENV_HANDOFF).is_none() {
                 su::cleanup(&install, &self.update_current());
             }
             if let Some(staged) = su::staged(&install) {
-                if staged.offered(self.update_channel(), &self.update_current()) {
+                if staged.offered(self.update_channel(), &self.update_current()) && !self.check_state().refuses(&staged.version) {
                     return self.set_update(|s| {
                         s.phase = UpdatePhase::Ready;
                         s.version = Some(staged.version);
@@ -224,7 +236,34 @@ impl Core {
                 self.discard_staged_update(&install);
             }
         }
+        // Still on a version older than the one that failed: say so until a newer release replaces it.
+        if let Some(failed) = self.check_state().failed_version {
+            return self.failed_status(&failed);
+        }
         self.update_status()
+    }
+
+    /// The new version didn't start (or failed its health check) and was rolled back: drop its staged files and
+    /// remember it, so it is never offered again. Call with the update lock held.
+    fn record_failed_update(&self, install: &Install, version: &str, message: &str) {
+        if su::staged(install).is_some_and(|s| s.version == version) {
+            su::discard_staged(install);
+        }
+        self.edit_check_state(|s| {
+            s.failed_version = Some(version.to_string());
+            s.failed_message = Some(message.to_string());
+        });
+    }
+
+    fn failed_status(&self, version: &str) -> UpdateStatus {
+        let message = self.check_state().failed_message;
+        self.set_update(|s| {
+            s.phase = UpdatePhase::Failed;
+            s.version = Some(version.to_string());
+            s.url = None;
+            s.message = message;
+            s.simulated = false;
+        })
     }
 
     /// Checks the channel and, when the install can update itself, downloads and stages the new version.
@@ -244,12 +283,13 @@ impl Core {
         }));
         self.edit_check_state(|s| s.last_attempt = crate::instance::unix_now());
         let status = match self.run_check(&on).await {
-            Ok(status) => {
+            Ok(_) => {
                 self.edit_check_state(|s| {
                     s.last_check = crate::instance::unix_now();
                     s.failures = 0;
                 });
-                status
+                // The status `run_check` built still carries the previous `last_check` (0 after the first check).
+                self.update_status()
             }
             Err(e) => {
                 let message = format!("{e:#}");
@@ -293,6 +333,13 @@ impl Core {
             Ok(install) => install,
             Err(_) => return Ok(self.linked(&release, None)),
         };
+        if self.check_state().refuses(&release.version) {
+            // The newest release is the one that failed to start here: keep the old version until a newer one.
+            if su::staged(&install).is_some() {
+                self.discard_staged_update(&install);
+            }
+            return Ok(self.failed_status(&release.version));
+        }
         let assets = match release.installable() {
             Ok(assets) => assets,
             Err(reason) => return Ok(self.linked(&release, Some(reason))),
@@ -490,6 +537,8 @@ impl Core {
             self.set_update(|s| s.phase = UpdatePhase::Ready);
             bail!(blocker);
         }
+        // Set when the swapped-in version itself failed (exited, hung or couldn't start), as opposed to the swap.
+        let mut new_version_failed = false;
         let result = (|| -> Result<()> {
             let handoff = su::Handoff::new()?;
             let mut journal = None;
@@ -504,6 +553,8 @@ impl Core {
             }
             let state_path = self.paths.root.join("cache").join("update-handoff.json");
             let mut child = None;
+            // Only a failure from here on (the new version starting) counts against the version.
+            let mut started = false;
             let relaunch = (|| -> Result<()> {
                 crate::fs::write_atomic(&state_path, serde_json::to_string(ui_state)?.as_bytes())?;
                 let mut command = std::process::Command::new(&exe);
@@ -517,6 +568,11 @@ impl Core {
                     command.env_remove(su::ENV_FROM);
                 } else {
                     command.env(su::ENV_FROM, &current);
+                }
+                started = true;
+                if self.is_demo() && self.paths.root.join(DEMO_UPDATE_FAILS).exists() {
+                    // Demo data: play a new version that dies during startup, to show the rollback.
+                    bail!("the new version exited during startup (code 1)");
                 }
                 let spawned = child.insert(command.spawn().with_context(|| format!("starting {}", exe.display()))?);
                 handoff.wait(spawned, HANDOFF_TIMEOUT)
@@ -539,14 +595,23 @@ impl Core {
             }
             if let (Some((install, lock)), Some(mut journal)) = (swapped, journal) {
                 su::rollback(&lock, install, &mut journal).context("restoring the old version")?;
+                new_version_failed = started;
             }
             Err(e)
         })();
         match result {
             Ok(()) => Ok(target),
             Err(e) => {
+                let cause = format!("{e:#}");
                 let message = format!("{:#}", e.context(format!("Update to {target} failed; still on {current}")));
                 self.record_error("update", &message);
+                if new_version_failed && let Some(install) = &install {
+                    // Restarting again would fail the same way: never offer this version again.
+                    let _lock = su::lock(install, Duration::from_secs(10));
+                    self.record_failed_update(install, &target, &cause);
+                    self.failed_status(&target);
+                    return Err(anyhow!(message));
+                }
                 self.set_update(|s| {
                     s.phase = if install.as_ref().is_some_and(|i| su::staged(i).is_some()) || status.simulated { UpdatePhase::Ready } else { UpdatePhase::Error };
                     s.message = Some(message.clone());
@@ -601,10 +666,15 @@ impl Core {
             su::discard_staged(&install);
             bail!("the staged update ({}) isn't offered on the {} channel for {current}", staged.version, self.update_channel().as_str());
         }
+        if self.check_state().refuses(&staged.version) {
+            su::discard_staged(&install);
+            bail!("{} failed to start here before and was rolled back; it won't be installed again", staged.version);
+        }
         let mut journal = su::swap(&lock, &install, &staged, &current, &su::stamp(), su::Owner::current(), None)?;
         let healthy = if install.kind == InstallKind::Demo { Ok(()) } else { su::check_cli_version(std::process::Command::new(install.dir.join("ferro.exe")), "new", &journal.to) };
         if let Err(e) = healthy {
             su::rollback(&lock, &install, &mut journal)?;
+            self.record_failed_update(&install, &journal.to, &format!("{e:#}"));
             return Err(e.context(format!("rolled back to {current}")));
         }
         drop(lock);
@@ -757,6 +827,58 @@ mod tests {
         assert!(status.message.as_deref().unwrap_or("").contains("isn't signed by a trusted"), "{status:?}");
         let install = core.update_install().unwrap();
         assert!(su::staged(&install).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Follow-up: the status sent at the end of the first check said "last checked never".
+    #[test]
+    fn the_check_result_carries_its_own_last_check() {
+        let (root, core, rt) = demo_core("lastcheck");
+        assert_eq!(core.update_status().last_check, 0);
+        let status = check(&core, &rt);
+        assert_eq!(status.phase, UpdatePhase::Ready);
+        assert!(status.last_check > 0, "{status:?}");
+        assert_eq!(status.last_check, core.check_state().last_check);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Follow-up: after a rollback the same broken version was offered as ready again.
+    #[test]
+    fn a_version_that_failed_to_start_is_not_offered_again() {
+        let (root, core, rt) = demo_core("failed");
+        assert_eq!(check(&core, &rt).phase, UpdatePhase::Ready);
+        let install = core.update_install().unwrap();
+        let before = std::fs::read(install.dir.join("ferro-ui.exe")).unwrap();
+
+        // The demo marker plays a new version that exits during startup: the swap is rolled back.
+        std::fs::write(root.join(DEMO_UPDATE_FAILS), "").unwrap();
+        let err = core.restart_to_update(&serde_json::Value::Null).unwrap_err().to_string();
+        assert!(err.contains("exited during startup") && err.contains("still on"), "{err}");
+        assert_eq!(std::fs::read(install.dir.join("ferro-ui.exe")).unwrap(), before, "old files are back");
+        let status = core.update_status();
+        assert_eq!(status.phase, UpdatePhase::Failed, "{status:?}");
+        assert_eq!(status.version.as_deref(), Some(crate::demo::DEMO_RELEASE_VERSION));
+        assert!(status.message.as_deref().unwrap_or("").contains("exited during startup"), "{status:?}");
+        assert!(su::staged(&install).is_none(), "the broken version's files are discarded");
+        assert_eq!(core.check_state().failed_version.as_deref(), Some(crate::demo::DEMO_RELEASE_VERSION));
+        assert!(core.restart_to_update(&serde_json::Value::Null).is_err(), "nothing to restart into");
+
+        // Checking again doesn't re-stage it, and a new process still shows the failure.
+        std::fs::remove_file(root.join(DEMO_UPDATE_FAILS)).unwrap();
+        let again = check(&core, &rt);
+        assert_eq!(again.phase, UpdatePhase::Failed, "{again:?}");
+        assert!(su::staged(&install).is_none());
+        let fresh = Core::new(Some(root.clone())).unwrap();
+        assert_eq!(fresh.update_startup().phase, UpdatePhase::Failed);
+        assert!(fresh.apply_update_offline().is_err());
+
+        // A strictly newer release is offered again (here: the failed version is recorded as an older one).
+        core.edit_check_state(|s| s.failed_version = Some("0.1.5".into()));
+        assert_eq!(check(&core, &rt).phase, UpdatePhase::Ready);
+        // Once ferro runs a version at or past the failed one, the record is forgotten.
+        core.edit_check_state(|s| s.failed_version = Some(crate::demo::DEMO_INSTALLED_VERSION.into()));
+        core.update_startup();
+        assert_eq!(core.check_state().failed_version, None);
         let _ = std::fs::remove_dir_all(root);
     }
 

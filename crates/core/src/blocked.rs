@@ -352,6 +352,52 @@ pub async fn wait(paths: &Paths, files: &mut [BlockedFile], watch: &Watch) -> Re
     }
 }
 
+/// Lock file inside the staging folder: operations waiting for blocked files hold it shared (in any ferro process),
+/// and startup cleanup only runs when it can take it exclusively.
+const STAGING_LOCK: &str = ".lock";
+
+/// Held by an operation from its first wait for blocked files until its leftovers are discarded.
+pub struct StagingHold(#[allow(dead_code)] std::fs::File);
+
+fn open_staging_lock(paths: &Paths) -> Result<std::fs::File> {
+    let dir = staging_dir(paths);
+    std::fs::create_dir_all(&dir)?;
+    Ok(std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(STAGING_LOCK))?)
+}
+
+/// Marks staged copies as in use until the returned hold is dropped. Waits briefly if startup cleanup is running.
+pub fn hold_staging(paths: &Paths) -> Result<StagingHold> {
+    let file = open_staging_lock(paths)?;
+    file.lock_shared()?;
+    Ok(StagingHold(file))
+}
+
+/// Startup: removes copies left in `staging/blocked` by an operation that never finished (a crash or a killed
+/// process), but only when no operation in any ferro process is waiting on them. Only plain files directly in that
+/// folder are removed; nothing else is touched. Returns how many were removed.
+pub fn clean_stale(paths: &Paths) -> usize {
+    let dir = staging_dir(paths);
+    if !dir.is_dir() {
+        return 0;
+    }
+    let Ok(lock) = open_staging_lock(paths) else { return 0 };
+    if lock.try_lock().is_err() {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(&dir) else { return 0 };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        if entry.file_name() == STAGING_LOCK {
+            continue;
+        }
+        // `file_type` doesn't follow links, so a link or junction placed here is never followed.
+        if entry.file_type().is_ok_and(|t| t.is_file()) && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Removes staged copies an operation no longer needs (after it finished, failed or was cancelled). The originals in
 /// the watched folder are untouched.
 pub fn discard_staged(paths: &Paths, files: &[BlockedFile]) {
@@ -510,6 +556,33 @@ mod tests {
         assert!(err.contains("blocked-1.0.jar") && err.contains("/files/2"), "{err}");
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(downloads);
+    }
+
+    #[test]
+    fn startup_cleans_stale_staged_copies_only_when_nobody_waits() {
+        let root = temp("root-stale");
+        let paths = Paths { root: root.clone() };
+        assert_eq!(clean_stale(&paths), 0, "no folder, nothing to do");
+        let dir = staging_dir(&paths);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("cf_2"), b"left over").unwrap();
+        std::fs::write(dir.join("cf_3.abc.part"), b"half").unwrap();
+        std::fs::write(dir.join("sub").join("keep"), b"x").unwrap();
+        std::fs::write(root.join("outside"), b"x").unwrap();
+
+        // An operation (here or in another ferro process) is waiting: nothing is touched.
+        let hold = hold_staging(&paths).unwrap();
+        assert_eq!(clean_stale(&paths), 0);
+        assert!(dir.join("cf_2").is_file());
+        // Two waiters at once are fine.
+        let second = hold_staging(&paths).unwrap();
+        drop((hold, second));
+
+        assert_eq!(clean_stale(&paths), 2);
+        assert!(!dir.join("cf_2").exists() && !dir.join("cf_3.abc.part").exists());
+        assert!(dir.join("sub").join("keep").is_file(), "folders are left alone");
+        assert!(root.join("outside").is_file(), "nothing outside staging/blocked is touched");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

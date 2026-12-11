@@ -122,6 +122,7 @@ Blocked_Files :: struct {
 	folders: [dynamic]string,
 	store:   Store,
 	cancel:  u64, // the cancel_blocked request, so a second click doesn't send another
+	hidden:  bool, // sent to the background: the core keeps waiting, a toast brings the dialog back
 }
 
 Launch_Check_Problem :: struct {
@@ -185,7 +186,10 @@ open_dialog :: proc(kind: Dialog_Kind, title: string, instance := "", project_id
 set_blocked_files :: proc(request: u64, e: json.Object) {
 	b := &app.blocked
 	a := store_reset(&b.store)
-	if b.request != request {b.cancel = 0}
+	if b.request != request {
+		b.cancel = 0
+		b.hidden = false
+	}
 	b.request = request
 	clear(&b.files)
 	clear(&b.folders)
@@ -202,7 +206,7 @@ set_blocked_files :: proc(request: u64, e: json.Object) {
 	for v in jarr(e, "folders") {
 		if s, ok := v.(json.String); ok {append(&b.folders, strings.clone(s, a))}
 	}
-	if app.dialog.kind != .Blocked && blocked_missing() > 0 {
+	if app.dialog.kind != .Blocked && !b.hidden && blocked_missing() > 0 {
 		if app.dialog.kind != .None {close_dialog()}
 		open_dialog(.Blocked, "Download from CurseForge")
 	}
@@ -213,6 +217,23 @@ blocked_missing :: proc() -> (n: int) {
 		if !f.found {n += 1}
 	}
 	return
+}
+
+// The running operation is waiting for CurseForge files (whether its dialog is open or hidden).
+blocked_waiting :: proc() -> bool {
+	return app.blocked.request != 0 && app.blocked.request == app.op.request && blocked_missing() > 0
+}
+
+// Sends the dialog to the background; the core keeps watching the folder and the toast brings it back.
+hide_blocked :: proc() {
+	app.blocked.hidden = true
+	if app.dialog.kind == .Blocked {close_dialog()}
+}
+
+show_blocked :: proc() {
+	app.blocked.hidden = false
+	if app.dialog.kind != .None {close_dialog()}
+	open_dialog(.Blocked, "Download from CurseForge")
 }
 
 // Stops waiting: the core cancels the operation and reports the cancellation as an error we turn into a status.
@@ -238,6 +259,8 @@ close_dialog :: proc() {
 
 format_bytes :: proc(n: u64) -> string {
 	switch {
+	case n < 1024:
+		return fmt.tprintf("%d B", n)
 	case n >= 1 << 30:
 		return fmt.tprintf("%.1f GB", f64(n) / f64(1 << 30))
 	case n >= 1 << 20:
@@ -309,7 +332,7 @@ send :: proc(command: any) -> u64 {
 // for, so whatever would start one checks this first.
 op_busy :: proc(what: string) -> bool {
 	if app.op.request == 0 && app.dialog.kind != .Blocked {return false}
-	if app.dialog.kind == .Blocked {
+	if app.dialog.kind == .Blocked || blocked_waiting() {
 		set_status(concat({"Download the CurseForge files or cancel before ", what}), warning = true)
 	} else {
 		set_status(concat({app.op.label if app.op.label != "" else "Busy", ": wait for it to finish before ", what}), warning = true)
@@ -819,6 +842,7 @@ handle_event :: proc(e: json.Object) {
 			if request == app.op.request {app.op.request = 0}
 			app.blocked.request = 0
 			app.blocked.cancel = 0
+			app.blocked.hidden = false
 			if app.dialog.kind == .Blocked {close_dialog()}
 			return
 		}
