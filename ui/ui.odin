@@ -290,6 +290,7 @@ Button_Style :: enum {
 	Primary,
 	Secondary,
 	Ghost,
+	Danger,
 }
 
 button :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, label: string, r: Rect, kind := Button_Style.Secondary, key := "", icon: Maybe(Icon) = nil, draw := true, automation := "") -> bool {
@@ -305,6 +306,8 @@ button :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, label: string, r: Rect, kind :
 		slot = .Button_Hover if hovered || pressed else .Button
 	case .Ghost:
 		slot = .Button_Ghost_Hover if hovered || pressed else .Content
+	case .Danger:
+		slot = .Button_Danger_Hover if hovered || pressed else .Button_Danger
 	}
 	if kind != .Ghost || hovered || pressed {draw_slot(g, slot, r, seed_of(label))}
 	color := slot_text(slot) if kind != .Ghost || hovered else t.colors.text
