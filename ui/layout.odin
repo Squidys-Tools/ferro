@@ -614,7 +614,7 @@ draw_dialog :: proc(W, H: f32) {
 	switch app.dialog.kind {
 	case .None:
 	case .Versions: w, h = min(W - 80 * s, 640 * s), min(H - 80 * s, 520 * s)
-	case .Delete, .Delete_Save, .Delete_Server, .Delete_Backup, .Delete_Skin: w, h = min(W - 80 * s, 560 * s), 220 * s
+	case .Delete, .Remove_Content, .Delete_Save, .Delete_Server, .Delete_Backup, .Delete_Skin: w, h = min(W - 80 * s, 560 * s), 220 * s
 	case .Rename_Skin: w, h = min(W - 80 * s, 560 * s), 240 * s
 	case .Server: w, h = min(W - 80 * s, 560 * s), 390 * s
 	case .Duplicate: w, h = min(W - 80 * s, 560 * s), 252 * s
@@ -756,6 +756,27 @@ draw_dialog :: proc(W, H: f32) {
 			}
 		}
 		if button(g, fonts, t, "Cancel", {inner.x + inner.w - 244 * s, by, 100 * s, 42 * s}, .Ghost) {
+			close_dialog()
+		}
+	case .Remove_Content:
+		page_title(fit_text(&fonts.title, concat({"Remove ", app.dialog.title, "?"}), inner.w), inner)
+		y := inner.y + fonts.title.height + 28 * s
+		file_line := concat({"The file ", app.dialog.file_name, " is deleted from this instance."})
+		muted(fit_text(&fonts.body, file_line, inner.w), inner.x, y)
+		first, count := content_dependents(app.dialog.project_id)
+		dependents := ""
+		if count == 1 {
+			dependents = concat({"Required by ", first, ". Removing it can break installed content."})
+		} else if count > 1 {
+			dependents = fmt.tprintf("Required by %s and %d more. Removing it can break installed content.", first, count - 1)
+		}
+		if dependents != "" {muted(fit_text(&fonts.body, dependents, inner.w), inner.x, y + fonts.body.height + 6 * s)}
+		by := inner.y + inner.h - 42 * s
+		if button(g, fonts, t, "Remove", {inner.x + inner.w - 120 * s, by, 120 * s, 42 * s}, .Danger) {
+			send(struct {op, instance, kind, file_name: string} {"remove_content", app.dialog.instance, app.dialog.file_kind, app.dialog.file_name})
+			close_dialog()
+		}
+		if button(g, fonts, t, "Cancel", {inner.x + inner.w - 232 * s, by, 100 * s, 42 * s}, .Ghost) {
 			close_dialog()
 		}
 	case .Delete:

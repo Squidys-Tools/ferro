@@ -695,6 +695,26 @@ update_for :: proc(e: Content_Entry) -> (string, bool) {
 	return u.version, ok
 }
 
+request_content_removal :: proc(instance: string, e: Content_Entry) {
+	title := e.title if e.title != "" else e.file_name
+	open_dialog(.Remove_Content, title, instance, e.project_id, e.file_name, e.kind)
+}
+
+// Installed entries that declare `project_id` as a required dependency. The first title is enough for the
+// confirmation copy; the count covers the rest.
+content_dependents :: proc(project_id: string) -> (first: string, count: int) {
+	if project_id == "" {return}
+	for e in app.content {
+		for required in e.requires {
+			if required != project_id {continue}
+			count += 1
+			if first == "" {first = e.title if e.title != "" else e.file_name}
+			break
+		}
+	}
+	return
+}
+
 // Mods, resource packs or shaders installed in the instance (`kind` indexes CONTENT_KINDS).
 tab_content :: proc(r: Rect, inst: Instance, kind: int) {
 	g, t, fonts, s := &app.gfx, &app.theme, &app.fonts, ui.scale
@@ -752,7 +772,7 @@ tab_content :: proc(r: Rect, inst: Instance, kind: int) {
 				} {"set_content_enabled", inst.id, e.kind, e.file_name, enabled})
 			}
 			if icon_button(.Delete, {row.x + row.w - 50 * s, row.y + (row_h - 36 * s) / 2, 36 * s, 36 * s}, key, framed = false, draw = false) && !busy {
-				send(struct {op, instance, kind, file_name: string} {"remove_content", inst.id, e.kind, e.file_name})
+				request_content_removal(inst.id, e)
 			}
 			y += row_h + 8 * s
 			continue
@@ -790,7 +810,7 @@ tab_content :: proc(r: Rect, inst: Instance, kind: int) {
 			} {"set_content_enabled", inst.id, e.kind, e.file_name, enabled})
 		}
 		if icon_button(.Delete, {row.x + row.w - 50 * s, row.y + (row_h - 36 * s) / 2, 36 * s, 36 * s}, key, framed = false) && !busy {
-			send(struct {op, instance, kind, file_name: string} {"remove_content", inst.id, e.kind, e.file_name})
+			request_content_removal(inst.id, e)
 		}
 		y += row_h + 8 * s
 	}

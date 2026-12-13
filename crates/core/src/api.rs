@@ -384,6 +384,8 @@ pub struct ContentSummary {
     pub project_id: Option<String>,
     pub enabled: bool,
     pub dependency: bool,
+    /// Project ids this entry requires; the UI uses them to explain removal consequences.
+    pub requires: Vec<String>,
     pub duplicate_disabled: bool,
     pub icon_url: Option<String>,
     /// `modrinth` or `curseforge` for content linked to a project; none for local files.
@@ -400,6 +402,7 @@ impl From<&ContentEntry> for ContentSummary {
             project_id: e.project_id.clone(),
             enabled: e.enabled,
             dependency: e.dependency,
+            requires: e.requires.clone(),
             duplicate_disabled: e.duplicate_disabled,
             icon_url: e.icon_url.clone().filter(|u| !u.is_empty()),
             source: e.project_id.as_deref().map(|id| Source::of(id).as_str()),

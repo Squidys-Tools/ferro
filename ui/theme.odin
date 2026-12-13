@@ -83,6 +83,8 @@ Slot :: enum {
 	Button_Hover,
 	Button_Primary,
 	Button_Primary_Hover,
+	Button_Danger,
+	Button_Danger_Hover,
 	Button_Ghost_Hover,
 	Input,
 	Input_Focus,
@@ -129,6 +131,8 @@ SLOT_NAMES := [Slot]string {
 	.Button_Hover            = "button:hover",
 	.Button_Primary          = "button.primary",
 	.Button_Primary_Hover    = "button.primary:hover",
+	.Button_Danger           = "button.danger",
+	.Button_Danger_Hover     = "button.danger:hover",
 	.Button_Ghost_Hover      = "button.ghost:hover",
 	.Input                   = "input",
 	.Input_Focus             = "input:focus",
@@ -295,6 +299,9 @@ default_slots :: proc(c: Theme_Colors, radius: f32) -> (s: [Slot]Style) {
 		return {fill = fill, border = border, border_width = bw, radius = radius, text = text}
 	}
 	none: Color
+	danger_text := WHITE if contrast(WHITE, c.danger) >= contrast(BLACK, c.danger) else BLACK
+	danger_hover := mix(c.danger, WHITE, 0.12)
+	danger_hover_text := WHITE if contrast(WHITE, danger_hover) >= contrast(BLACK, danger_hover) else BLACK
 	s[.Window] = box(c.canvas, none, 0, 0, c.text)
 	s[.Topbar] = box(none, none, 0, 0, c.text) // `border` draws a line under it
 	// Behind the home screen: a soft accent glow fading into the canvas.
@@ -322,6 +329,8 @@ default_slots :: proc(c: Theme_Colors, radius: f32) -> (s: [Slot]Style) {
 	s[.Button_Hover] = box(c.surface_hover, c.border, 1, radius, c.text)
 	s[.Button_Primary] = box(c.accent, none, 0, radius, c.accent_text)
 	s[.Button_Primary_Hover] = box(c.accent_hover, none, 0, radius, c.accent_text)
+	s[.Button_Danger] = box(c.danger, none, 0, radius, danger_text)
+	s[.Button_Danger_Hover] = box(danger_hover, none, 0, radius, danger_hover_text)
 	s[.Button_Ghost_Hover] = box(c.surface_hover, none, 0, radius, c.text)
 	s[.Input] = box(c.surface, c.border, 1, radius, c.text)
 	s[.Input_Focus] = box(c.surface, c.accent, 1.5, radius, c.text)

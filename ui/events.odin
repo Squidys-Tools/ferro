@@ -65,6 +65,7 @@ Account :: struct {
 Content_Entry :: struct {
 	file_name, kind, title, version, project_id, icon_url, source: string,
 	enabled, dependency, duplicate_disabled:         bool,
+	requires:                                        [dynamic]string,
 }
 
 Update_Info :: struct {
@@ -133,6 +134,7 @@ Dialog_Kind :: enum {
 	None,
 	Versions, // pick a version of `project_id` to install
 	Delete, // confirm deleting `instance`
+	Remove_Content, // confirm removing content `file_name` (a `file_kind`) from `instance`
 	Duplicate, // copy `instance`, optionally including worlds
 	New_Instance,
 	Delete_Save, // confirm moving world/screenshot `title` of `instance` to the Recycle Bin; `project_id` is the kind
@@ -153,6 +155,8 @@ Dialog :: struct {
 	project_id: string,
 	title:      string,
 	instance:   string, // target instance; empty for a modpack (which creates its own)
+	file_name:  string, // content file for Remove_Content
+	file_kind:  string, // content kind for Remove_Content
 	request:    u64,
 	server_index: int,
 	loading:    bool,
@@ -161,12 +165,14 @@ Dialog :: struct {
 	store:      Store,
 }
 
-open_dialog :: proc(kind: Dialog_Kind, title: string, instance := "", project_id := "") {
+open_dialog :: proc(kind: Dialog_Kind, title: string, instance := "", project_id := "", file_name := "", file_kind := "") {
 	a := store_reset(&app.dialog.store)
 	app.dialog.kind = kind
 	app.dialog.title = strings.clone(title, a)
 	app.dialog.instance = strings.clone(instance, a)
 	app.dialog.project_id = strings.clone(project_id, a)
+	app.dialog.file_name = strings.clone(file_name, a)
+	app.dialog.file_kind = strings.clone(file_kind, a)
 	app.dialog.server_index = -1
 	app.dialog.loading = kind == .Versions
 	clear(&app.dialog.rows)
@@ -549,6 +555,10 @@ handle_event :: proc(e: json.Object) {
 		clear(&app.content)
 		for v in jarr(e, "entries") {
 			o := v.(json.Object) or_continue
+			requires := make([dynamic]string, a)
+			for r in jarr(o, "requires") {
+				if s, ok := r.(json.String); ok {append(&requires, strings.clone(s, a))}
+			}
 			append(&app.content, Content_Entry {
 				file_name = strings.clone(jstr(o, "file_name"), a),
 				kind = strings.clone(jstr(o, "kind"), a),
@@ -560,6 +570,7 @@ handle_event :: proc(e: json.Object) {
 				dependency = jbool(o, "dependency"),
 				duplicate_disabled = jbool(o, "duplicate_disabled"),
 				source = strings.clone(jstr(o, "source"), a),
+				requires = requires,
 			})
 		}
 	case "local_content_installed":

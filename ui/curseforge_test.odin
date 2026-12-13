@@ -1,6 +1,5 @@
 package ferro_ui
 
-import "base:runtime"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -75,61 +74,6 @@ test_cancelled_blocked_wait_is_a_status_not_an_error :: proc(t: ^testing.T) {
 	handle_event(test_event(`{"type":"blocked_files","request":10,"files":[{"title":"B","file_name":"b.jar","size":1,"page_url":"x","found":false}],"folders":[]}`, t))
 	handle_event(test_event(`{"type":"error","request":10,"message":"disk full"}`, t))
 	testing.expect_value(t, app.error, "disk full")
-}
-
-// Records commands instead of sending them to ferro.dll, so tests can see what the UI asked the core to do.
-@(private = "file")
-fake_sent: [dynamic]string
-@(private = "file")
-fake_next: u64
-// Only the test that installed the fake records: tests without the dialog lock run on other threads meanwhile.
-@(private = "file")
-fake_thread: int
-
-@(private = "file")
-fake_send :: proc "c" (k: rawptr, command: cstring) -> u64 {
-	context = runtime.default_context()
-	if sync.current_thread_id() != fake_thread {return 0}
-	append(&fake_sent, strings.clone_from_cstring(command))
-	fake_next += 1
-	return 1000 + fake_next
-}
-
-@(private = "file")
-with_fake_core :: proc() -> (saved: Core) {
-	saved = app.core
-	for s in fake_sent {delete(s)}
-	clear(&fake_sent)
-	fake_thread = sync.current_thread_id()
-	app.core.handle = rawptr(uintptr(1))
-	app.core.api.send = fake_send
-	return
-}
-
-@(private = "file")
-restore_core :: proc(saved: Core) {
-	app.core = saved
-	// fake_send allocates from the heap (it runs without the test's context).
-	context.allocator = runtime.heap_allocator()
-	for s in fake_sent {delete(s)}
-	delete(fake_sent)
-	fake_sent = nil
-}
-
-// Commands with this op recorded so far. Tests that don't take the dialog lock may send unrelated commands meanwhile.
-@(private = "file")
-sent :: proc(op: string) -> (n: int, last: string) {
-	needle := strings.concatenate({`"op":"`, op, `"`}, context.temp_allocator)
-	for c in fake_sent {
-		if strings.contains(c, needle) {n += 1; last = c}
-	}
-	return
-}
-
-@(private = "file")
-sent_count :: proc(op: string) -> int {
-	n, _ := sent(op)
-	return n
 }
 
 @(private = "file")
