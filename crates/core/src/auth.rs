@@ -42,6 +42,7 @@ pub(crate) struct AuthEndpoints {
     pub mc_legacy_login: String,
     pub mc_entitlements: String,
     pub mc_profile: String,
+    pub device_poll_interval: Option<Duration>,
 }
 
 impl Default for AuthEndpoints {
@@ -56,6 +57,7 @@ impl Default for AuthEndpoints {
             mc_legacy_login: MC_LEGACY_LOGIN.into(),
             mc_entitlements: MC_ENTITLEMENTS.into(),
             mc_profile: MC_PROFILE.into(),
+            device_poll_interval: None,
         }
     }
 }
@@ -73,6 +75,7 @@ impl AuthEndpoints {
             mc_legacy_login: format!("{base}/authentication/login_with_xbox"),
             mc_entitlements: format!("{base}/entitlements/license"),
             mc_profile: format!("{base}/minecraft/profile"),
+            device_poll_interval: Some(Duration::from_millis(10)),
         }
     }
 }
@@ -151,10 +154,12 @@ impl Account {
 
     /// Whether this install has proof that this Microsoft account can play Minecraft.
     /// A missing verification timestamp on an account without an application id means it was written by the old
-    /// sign-in flow, which only completed after the Java profile existed.
+    /// sign-in flow, which only completed after the Java profile existed. Demo sign-ins are local fixtures and never count.
     pub fn verified_ownership(&self) -> bool {
         match &self.kind {
-            AccountKind::Microsoft { ownership_verified, client_id, .. } => ownership_verified.is_some() || client_id.is_none(),
+            AccountKind::Microsoft { ownership_verified, client_id, .. } => {
+                client_id.as_deref() != Some("demo") && (ownership_verified.is_some() || client_id.is_none())
+            }
             AccountKind::Offline => false,
         }
     }
@@ -195,7 +200,11 @@ pub(crate) async fn lock_account_store(paths: &Paths) -> Result<AccountStoreLock
 
 impl AccountStore {
     pub fn load(paths: &Paths) -> Result<Self> {
-        let Ok(bytes) = std::fs::read(paths.accounts()) else { return Ok(Self::default()) };
+        let bytes = match std::fs::read(paths.accounts()) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e).context("reading the account store"),
+        };
         let plain = crate::win::unprotect(&bytes)?;
         Ok(serde_json::from_slice(&plain)?)
     }
@@ -311,7 +320,6 @@ pub(crate) enum AuthErrorKind {
     Banned,
     NoEntitlement,
     NoProfile,
-    StateMismatch,
     SignInDeclined,
     SignInExpired,
     Browser,
@@ -333,7 +341,6 @@ impl AuthErrorKind {
             Self::Banned => "banned",
             Self::NoEntitlement => "no_entitlement",
             Self::NoProfile => "no_profile",
-            Self::StateMismatch => "state_mismatch",
             Self::SignInDeclined => "sign_in_declined",
             Self::SignInExpired => "sign_in_expired",
             Self::Browser => "browser",
@@ -397,6 +404,10 @@ impl AuthError {
         self.kind
     }
 
+    pub(crate) fn status(&self) -> Option<u16> {
+        self.details.status
+    }
+
     #[cfg(test)]
     pub(crate) fn retry_after(&self) -> Option<Duration> {
         self.details.retry_after
@@ -407,7 +418,8 @@ impl AuthError {
         self.details.redirect.as_deref()
     }
 
-    /// Raw service body (truncated) for diagnostics; user-facing text stays the concise Display.
+    /// Raw service body (truncated); tests inspect it here, but diagnostics only record status and classification.
+    #[cfg(test)]
     pub(crate) fn body(&self) -> Option<&str> {
         self.details.body.as_deref()
     }
@@ -753,10 +765,12 @@ async fn minecraft_login(http: &reqwest::Client, endpoints: &AuthEndpoints, xtok
 }
 
 pub(crate) async fn refresh_ms_token(http: &reqwest::Client, endpoints: &AuthEndpoints, client_id: &str, refresh_token: &str) -> Result<MsToken, AuthError> {
-    let resp = send_with_retry("Microsoft token refresh", || {
-        http.post(&endpoints.token).form(&[("grant_type", "refresh_token"), ("client_id", client_id), ("refresh_token", refresh_token), ("scope", SCOPE)])
-    })
-    .await?;
+    let resp = http
+        .post(&endpoints.token)
+        .form(&[("grant_type", "refresh_token"), ("client_id", client_id), ("refresh_token", refresh_token), ("scope", SCOPE)])
+        .send()
+        .await
+        .map_err(|e| AuthError::network("Microsoft token refresh", e))?;
     ms_token_from_response("Microsoft token refresh", resp).await
 }
 
@@ -776,19 +790,16 @@ fn base64url(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn random_urlsafe(bytes: usize) -> String {
-    let mut random = Vec::new();
-    while random.len() < bytes {
-        random.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
-    }
-    random.truncate(bytes);
-    base64url(&random)
+fn random_urlsafe(bytes: usize) -> Result<String, AuthError> {
+    let mut random = vec![0_u8; bytes];
+    getrandom::fill(&mut random).map_err(|e| AuthError::simple(AuthErrorKind::Browser, "browser sign-in", format!("no system randomness for sign-in: {e}")))?;
+    Ok(base64url(&random))
 }
 
-fn pkce_pair() -> (String, String) {
-    let verifier = random_urlsafe(32);
+fn pkce_pair() -> Result<(String, String), AuthError> {
+    let verifier = random_urlsafe(32)?;
     let challenge = base64url(&sha2::Sha256::digest(verifier.as_bytes()));
-    (verifier, challenge)
+    Ok((verifier, challenge))
 }
 
 fn authorize_url(endpoint: &str, client_id: &str, redirect_uri: &str, state: &str, challenge: &str) -> String {
@@ -803,11 +814,11 @@ fn authorize_url(endpoint: &str, client_id: &str, redirect_uri: &str, state: &st
     )
 }
 
-async fn read_loop_request(stream: &mut tokio::net::TcpStream) -> Result<String, AuthError> {
+async fn read_loop_request(stream: &mut tokio::net::TcpStream) -> std::io::Result<String> {
     let mut buf = Vec::new();
     let mut chunk = [0_u8; 1024];
     loop {
-        let n = stream.read(&mut chunk).await.map_err(|e| AuthError::simple(AuthErrorKind::Browser, "browser sign-in", format!("couldn't read the browser callback: {e}")))?;
+        let n = stream.read(&mut chunk).await?;
         if n == 0 {
             break;
         }
@@ -816,7 +827,7 @@ async fn read_loop_request(stream: &mut tokio::net::TcpStream) -> Result<String,
             break;
         }
     }
-    String::from_utf8(buf).map_err(|_| AuthError::simple(AuthErrorKind::Browser, "browser sign-in", "the browser callback wasn't valid HTTP"))
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn callback_params(target: &str) -> HashMap<String, String> {
@@ -858,8 +869,8 @@ async fn browser_ms_token(http: &reqwest::Client, endpoints: &AuthEndpoints, cli
         .map_err(|e| AuthError::simple(AuthErrorKind::Browser, "browser sign-in", format!("couldn't start the local sign-in listener: {e}")))?;
     let port = listener.local_addr().map_err(|e| AuthError::simple(AuthErrorKind::Browser, "browser sign-in", format!("couldn't inspect the local sign-in listener: {e}")))?.port();
     let redirect_uri = format!("http://localhost:{port}");
-    let state = random_urlsafe(24);
-    let (verifier, challenge) = pkce_pair();
+    let state = random_urlsafe(24)?;
+    let (verifier, challenge) = pkce_pair()?;
     let url = authorize_url(&endpoints.authorize, client_id, &redirect_uri, &state, &challenge);
     open_browser(&url).map_err(|e| AuthError::simple(AuthErrorKind::Browser, "browser sign-in", format!("couldn't open the browser: {e:#}")))?;
 
@@ -879,12 +890,12 @@ async fn browser_ms_token(http: &reqwest::Client, endpoints: &AuthEndpoints, cli
         };
         let request = match cancelable(tokio::time::timeout(Duration::from_secs(10), read_loop_request(&mut stream)), &cancel).await? {
             Ok(Ok(request)) => request,
-            Ok(Err(err)) => return Err(err),
+            Ok(Err(_)) => continue,
             Err(_) => continue,
         };
         let target = request.split_whitespace().nth(1).unwrap_or("/").to_string();
         let params = callback_params(&target);
-        if !params.contains_key("code") && !params.contains_key("error") {
+        if params.get("state").map(String::as_str) != Some(state.as_str()) {
             write_loop_response(&mut stream, "Waiting for sign-in", "This local page is only used while Microsoft sign-in finishes.").await;
             continue;
         }
@@ -893,15 +904,12 @@ async fn browser_ms_token(http: &reqwest::Client, endpoints: &AuthEndpoints, cli
             let detail = params.get("error_description").cloned();
             return Err(AuthError::simple(AuthErrorKind::SignInDeclined, "Microsoft sign-in", format!("Microsoft sign-in didn't finish: {error}")).with_detail(detail));
         }
-        if params.get("state").map(String::as_str) != Some(state.as_str()) {
-            write_loop_response(&mut stream, "Sign-in didn't finish", "The browser response didn't match this sign-in attempt.").await;
-            return Err(AuthError::simple(AuthErrorKind::StateMismatch, "Microsoft sign-in", "the browser sign-in response didn't match this sign-in attempt; try again"));
-        }
         let Some(code) = params.get("code").cloned() else {
             write_loop_response(&mut stream, "Sign-in didn't finish", "Microsoft didn't return a sign-in code.").await;
             return Err(AuthError::simple(AuthErrorKind::Malformed, "Microsoft sign-in", "Microsoft didn't return an authorization code"));
         };
         write_loop_response(&mut stream, "Sign-in finished", "Return to ferro.").await;
+        drop(listener);
         return cancelable(redeem_auth_code(http, endpoints, client_id, &redirect_uri, &code, &verifier), &cancel).await?;
     }
 }
@@ -927,13 +935,11 @@ async fn device_ms_token(http: &reqwest::Client, endpoints: &AuthEndpoints, clie
 
     let started = tokio::time::Instant::now();
     let limit = Duration::from_secs(code.expires_in);
-    let mut interval = code.interval.max(1);
-    if cfg!(test) && code.interval == 0 {
-        interval = 0;
-    }
+    let service_interval = Duration::from_secs(code.interval.max(1));
+    let mut interval = endpoints.device_poll_interval.unwrap_or(service_interval);
+    let slow_down_by = endpoints.device_poll_interval.unwrap_or(Duration::from_secs(5));
     loop {
-        let delay = if cfg!(test) && interval == 0 { Duration::from_millis(10) } else { Duration::from_secs(interval) };
-        cancelable(tokio::time::sleep(delay), &cancel).await?;
+        cancelable(tokio::time::sleep(interval), &cancel).await?;
         if started.elapsed() >= limit {
             return Err(AuthError::simple(AuthErrorKind::SignInExpired, "Microsoft sign-in", "the sign-in code expired"));
         }
@@ -955,7 +961,7 @@ async fn device_ms_token(http: &reqwest::Client, endpoints: &AuthEndpoints, clie
         let (error, _) = oauth_error(&body.text);
         match error.as_str() {
             "authorization_pending" => {}
-            "slow_down" => interval += if cfg!(test) { 0 } else { 5 },
+            "slow_down" => interval += slow_down_by,
             "authorization_declined" => return Err(poll_error("Microsoft sign-in", AuthErrorKind::SignInDeclined, "sign-in was declined", &body.text)),
             "expired_token" => return Err(poll_error("Microsoft sign-in", AuthErrorKind::SignInExpired, "the sign-in code expired", &body.text)),
             _ => return Err(http_error("Microsoft sign-in", body)),
@@ -1248,6 +1254,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refresh_token_grant_is_not_retried_on_5xx() {
+        let server = MockServer::start(|req| {
+            assert_eq!(req.path, "/token");
+            Response::text(503, "unavailable")
+        })
+        .await;
+        let endpoints = AuthEndpoints::loopback(server.base());
+        let err = refresh_ms_token(&reqwest::Client::new(), &endpoints, CLIENT_ID, "old-refresh").await.expect_err("5xx fails");
+        assert_eq!(err.kind(), AuthErrorKind::ServiceUnavailable);
+        assert_eq!(server.requests().iter().filter(|r| r.path == "/token").count(), 1);
+    }
+
+    #[tokio::test]
     async fn device_code_polling_handles_pending_slow_down_and_success() {
         let polls = Arc::new(Mutex::new(0_usize));
         let poll_state = polls.clone();
@@ -1318,7 +1337,7 @@ mod tests {
         .expect("browser opener called")
     }
 
-    async fn browser_test_response(wrong_state: bool, cancel: bool) -> (MockServer, Result<MsToken, AuthError>, String, Arc<Mutex<Vec<String>>>) {
+    async fn start_browser_test() -> (MockServer, tokio::task::JoinHandle<Result<MsToken, AuthError>>, String, Arc<Mutex<Vec<String>>>, watch::Sender<bool>) {
         let token_requests = Arc::new(Mutex::new(Vec::new()));
         let token_seen = token_requests.clone();
         let server = MockServer::start(move |req| {
@@ -1340,31 +1359,62 @@ mod tests {
         let browser_endpoints = endpoints.clone();
         let task = tokio::spawn(async move { browser_ms_token(&http, &browser_endpoints, CLIENT_ID, rx, opener).await });
         let url = wait_for_opened(&opened).await;
-        if cancel {
-            tx.send(true).expect("send cancel");
-        } else {
-            let parsed = reqwest::Url::parse(&url).expect("authorize url");
-            let params: HashMap<_, _> = parsed.query_pairs().into_owned().collect();
-            assert_eq!(params["client_id"], CLIENT_ID);
-            assert_eq!(params["scope"], SCOPE);
-            assert_eq!(params["code_challenge_method"], "S256");
-            assert!(params["code_challenge"].len() >= 43);
-            let state = if wrong_state { "wrong-state".to_string() } else { params["state"].clone() };
-            let redirect = params["redirect_uri"].clone();
-            reqwest::Client::new()
-                .get(format!("{redirect}/?code=auth-code&state={state}"))
-                .send()
-                .await
-                .expect("callback response");
+        (server, task, url, token_requests, tx)
+    }
+
+    fn authorize_parts(url: &str) -> (String, String) {
+        let parsed = reqwest::Url::parse(url).expect("authorize url");
+        let params: HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(params["client_id"], CLIENT_ID);
+        assert_eq!(params["scope"], SCOPE);
+        assert_eq!(params["code_challenge_method"], "S256");
+        assert!(params["code_challenge"].len() >= 43);
+        (params["redirect_uri"].clone(), params["state"].clone())
+    }
+
+    async fn send_callback(redirect: &str, query: &str) -> String {
+        reqwest::Client::new()
+            .get(format!("{redirect}/?{query}"))
+            .send()
+            .await
+            .expect("callback response")
+            .text()
+            .await
+            .expect("callback body")
+    }
+
+    fn loopback_port(redirect: &str) -> u16 {
+        reqwest::Url::parse(redirect).expect("redirect url").port().expect("loopback port")
+    }
+
+    async fn assert_loopback_closed(redirect: &str) {
+        let port = loopback_port(redirect);
+        for _ in 0..50 {
+            if tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let result = task.await.expect("browser task");
-        (server, result, url, token_requests)
+        panic!("loopback listener is still accepting connections");
+    }
+
+    async fn write_garbage(redirect: &str) {
+        let mut stream = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, loopback_port(redirect))).await.expect("connect garbage");
+        stream.write_all(b"\xff\xfe\x00not-a-valid-http-callback\r\n\r\n").await.expect("write garbage");
+        stream.shutdown().await.expect("finish garbage");
+    }
+
+    async fn finish_browser_success(task: tokio::task::JoinHandle<Result<MsToken, AuthError>>) -> MsToken {
+        task.await.expect("browser task").expect("browser sign-in succeeds")
     }
 
     #[tokio::test]
-    async fn pkce_loopback_success_redeems_code_with_verifier() {
-        let (server, result, _url, token_requests) = browser_test_response(false, false).await;
-        let token = result.expect("browser sign-in succeeds");
+    async fn pkce_loopback_success_redeems_code_with_verifier_and_closes_listener() {
+        let (server, task, url, token_requests, _tx) = start_browser_test().await;
+        let (redirect, state) = authorize_parts(&url);
+        let page = send_callback(&redirect, &format!("code=auth-code&state={state}")).await;
+        assert!(page.contains("Sign-in finished"), "{page}");
+        let token = finish_browser_success(task).await;
         assert_eq!(token.refresh_token, "browser-ms-refresh");
         let requests = token_requests.lock().expect("token requests");
         assert_eq!(requests.len(), 1);
@@ -1374,23 +1424,57 @@ mod tests {
         assert_eq!(form["code"], "auth-code");
         assert_eq!(form["code_verifier"].len(), 43);
         assert!(server.requests().iter().any(|r| r.path == "/token"));
+        drop(requests);
+        assert_loopback_closed(&redirect).await;
     }
 
     #[tokio::test]
-    async fn pkce_loopback_rejects_state_mismatch() {
-        let (server, result, _url, token_requests) = browser_test_response(true, false).await;
-        let err = result.expect_err("mismatch fails");
-        assert_eq!(err.kind(), AuthErrorKind::StateMismatch);
-        assert!(token_requests.lock().expect("token requests").is_empty());
-        assert!(server.requests().iter().all(|r| r.path != "/token"));
+    async fn pkce_loopback_wrong_state_recovers_for_the_real_callback() {
+        let (_server, task, url, token_requests, _tx) = start_browser_test().await;
+        let (redirect, state) = authorize_parts(&url);
+        let page = send_callback(&redirect, "code=wrong-code&state=wrong-state").await;
+        assert!(page.contains("Waiting for sign-in"), "{page}");
+        let page = send_callback(&redirect, &format!("code=auth-code&state={state}")).await;
+        assert!(page.contains("Sign-in finished"), "{page}");
+        let token = finish_browser_success(task).await;
+        assert_eq!(token.refresh_token, "browser-ms-refresh");
+        assert_eq!(token_requests.lock().expect("token requests").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pkce_loopback_error_before_matching_state_does_not_abort() {
+        let (_server, task, url, token_requests, _tx) = start_browser_test().await;
+        let (redirect, state) = authorize_parts(&url);
+        for query in ["error=access_denied&error_description=stray", "error=access_denied&state=wrong-state"] {
+            let page = send_callback(&redirect, query).await;
+            assert!(page.contains("Waiting for sign-in"), "{query}: {page}");
+        }
+        send_callback(&redirect, &format!("code=auth-code&state={state}")).await;
+        let token = finish_browser_success(task).await;
+        assert_eq!(token.refresh_token, "browser-ms-refresh");
+        assert_eq!(token_requests.lock().expect("token requests").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pkce_loopback_garbage_input_does_not_abort() {
+        let (_server, task, url, token_requests, _tx) = start_browser_test().await;
+        let (redirect, state) = authorize_parts(&url);
+        write_garbage(&redirect).await;
+        send_callback(&redirect, &format!("code=auth-code&state={state}")).await;
+        let token = finish_browser_success(task).await;
+        assert_eq!(token.refresh_token, "browser-ms-refresh");
+        assert_eq!(token_requests.lock().expect("token requests").len(), 1);
     }
 
     #[tokio::test]
     async fn pkce_loopback_cancellation_stops_listener() {
-        let (_server, result, _url, token_requests) = browser_test_response(false, true).await;
-        let err = result.expect_err("cancelled");
+        let (_server, task, url, token_requests, tx) = start_browser_test().await;
+        let (redirect, _state) = authorize_parts(&url);
+        tx.send(true).expect("send cancel");
+        let err = task.await.expect("browser task").expect_err("cancelled");
         assert_eq!(err.kind(), AuthErrorKind::Cancelled);
         assert!(token_requests.lock().expect("token requests").is_empty());
+        assert_loopback_closed(&redirect).await;
     }
 
     #[tokio::test]
@@ -1480,6 +1564,23 @@ mod tests {
     }
 
     #[test]
+    fn account_store_read_errors_do_not_look_like_an_empty_store() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = std::env::temp_dir().join(format!("ferro-account-read-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = crate::paths::Paths { root: root.clone() };
+        let mut store = AccountStore::default();
+        store.upsert(offline("Dev"));
+        store.save(&paths).unwrap();
+
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(paths.accounts()).unwrap();
+        assert!(AccountStore::load(&paths).is_err(), "a transient read failure must propagate rather than masquerade as no accounts");
+        drop(held);
+        assert_eq!(AccountStore::load(&paths).unwrap().accounts.len(), 1, "the original store was not overwritten");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn legacy_microsoft_account_shape_still_loads() {
         let account: Account = serde_json::from_str(
             r#"{"uuid":"legacy-uuid","name":"LegacyPlayer","kind":{"kind":"microsoft","refresh_token":"refresh","access_token":"access","expires_at":1}}"#,
@@ -1504,6 +1605,8 @@ mod tests {
         assert!(offline_accounts_allowed_with(&store, false, false));
         store.accounts[1] = microsoft_account(None, None);
         assert!(offline_accounts_allowed_with(&store, false, false), "legacy accounts only existed after profile verification");
+        store.accounts[1] = microsoft_account(Some(now()), Some("demo"));
+        assert!(!offline_accounts_allowed_with(&store, false, false), "a demo sign-in is not proof outside demo mode");
         assert!(offline_accounts_allowed_with(&AccountStore::default(), true, false), "demo mode is unchanged");
         assert!(offline_accounts_allowed_with(&AccountStore::default(), false, true), "compile-time development override");
     }

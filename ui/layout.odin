@@ -916,7 +916,7 @@ dialog_reauth :: proc(inner: Rect) {
 
 	by := inner.y + inner.h - 42 * s
 	if button(g, fonts, t, "Sign in again", {inner.x + inner.w - 154 * s, by, 154 * s, 42 * s}, .Primary, "", nil, true, "button:reauth-signin") {
-		account := strings.clone(app.dialog.project_id, context.temp_allocator)
+		account := strings.clone(app.dialog.account, context.temp_allocator)
 		start_microsoft_signin(account)
 	}
 	if button(g, fonts, t, "Later", {inner.x + inner.w - 252 * s, by, 86 * s, 42 * s}, .Ghost, "", nil, true, "button:reauth-later") {

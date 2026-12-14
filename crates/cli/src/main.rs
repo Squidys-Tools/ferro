@@ -700,7 +700,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Account { command } => match command {
             AccountCmd::Login => {
-                let login = core.login_microsoft(|code| {
+                let login = core.login_microsoft(0, |code| {
                     eprintln!("A browser sign-in page opens automatically. If it doesn't work, open {} and enter code {}", code.verification_uri, code.user_code);
                 });
                 tokio::pin!(login);
@@ -709,10 +709,9 @@ async fn main() -> Result<()> {
                     signal = tokio::signal::ctrl_c() => {
                         signal.context("listening for Ctrl+C")?;
                         eprintln!("\ncancelling sign-in...");
-                        core.cancel_login_wait().await;
+                        core.cancel_login_wait(0).await;
                         // Wait until both sign-in methods have actually stopped before exiting.
-                        let _ = login.await;
-                        anyhow::bail!("sign-in cancelled");
+                        login.await?
                     }
                 };
                 println!("signed in as {}", account.name);

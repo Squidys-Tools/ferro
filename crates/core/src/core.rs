@@ -229,19 +229,19 @@ fn persist_account(store: &mut AccountStore, paths: &Paths, account: &Account) -
     store.save(paths)
 }
 
-/// Adds a successful interactive sign-in and removes the re-authentication target it replaces. The target is only
-/// touched after success, so cancelling never loses the old account.
+/// Adds a successful interactive sign-in. A re-authentication target is only replaced when it is the same
+/// Minecraft account; signing in as a different account must not delete the original one.
 fn upsert_signed_in_account(store: &mut AccountStore, replace: Option<&str>, account: &Account) {
     let target = replace.and_then(|target| store.accounts.iter().find(|a| a.uuid == target || a.name.eq_ignore_ascii_case(target)).map(|a| a.uuid.clone()));
-    let signed_uuid = account.uuid.clone();
-    store.upsert(account.clone());
-    if let Some(target) = target.filter(|target| *target != signed_uuid) {
-        let was_default = store.default.as_deref() == Some(target.as_str());
-        store.accounts.retain(|a| a.uuid != target);
-        if was_default {
-            store.default = Some(signed_uuid);
-        }
+    if let Some(target) = target.filter(|target| *target != account.uuid)
+        && let Some(existing) = store.accounts.iter_mut().find(|a| a.uuid == target)
+        && let Some(mut ms) = existing.microsoft()
+    {
+        ms.needs_reauth = true;
+        ms.reauth_reason.get_or_insert_with(|| "Microsoft sign-in must be renewed".into());
+        existing.set_microsoft(ms);
     }
+    store.upsert(account.clone());
 }
 
 /// Everything the CLI and the UI can do. Owns the HTTP client so connections are reused across operations.
@@ -256,8 +256,8 @@ pub struct Core {
     auth_endpoints: auth::AuthEndpoints,
     /// Opens the browser sign-in page; tests replace it so no real browser appears.
     browser_opener: auth::BrowserOpener,
-    /// Sender for the one interactive sign-in allowed at a time.
-    login_cancel: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    /// Sender for the one interactive sign-in allowed at a time, tagged by the caller's sign-in request id.
+    login_cancel: std::sync::Mutex<Option<(u64, tokio::sync::watch::Sender<bool>)>>,
     /// Serialises edits to instance content manifests.
     content_lock: tokio::sync::Mutex<()>,
     /// Serialises edits to `servers.dat` files.
@@ -296,7 +296,7 @@ impl Core {
             Ok(text) => toml::from_str(&text).context("parsing config.toml")?,
             Err(_) => Config::default(),
         };
-        let demo = if config.demo { Some(Catalog::load(&paths)?) } else { None };
+        let demo = if config.demo && paths.root.join(demo::MARKER).exists() { Some(Catalog::load(&paths)?) } else { None };
         mrpack::recover_updates(&paths)?;
         // Blocked CurseForge files staged by an operation that never finished (skipped while one is waiting).
         blocked::clean_stale(&paths);
@@ -499,20 +499,20 @@ impl Core {
         Ok(out)
     }
 
-    pub async fn login_microsoft(&self, on_code: impl FnOnce(&DeviceCode) + Send) -> Result<Account> {
-        self.login_microsoft_replacing(None, on_code).await
+    pub async fn login_microsoft(&self, cancel_tag: u64, on_code: impl FnOnce(&DeviceCode) + Send) -> Result<Account> {
+        self.login_microsoft_replacing(cancel_tag, None, on_code).await
     }
 
-    /// Interactive sign-in for a re-authentication prompt. Only after the new sign-in succeeds does the target go away;
+    /// Interactive sign-in for a re-authentication prompt. Only after the new sign-in succeeds does the target change;
     /// when it is the same Minecraft account this is simply a credential replacement.
-    pub async fn login_microsoft_replacing(&self, replace: Option<&str>, on_code: impl FnOnce(&DeviceCode) + Send) -> Result<Account> {
+    pub async fn login_microsoft_replacing(&self, cancel_tag: u64, replace: Option<&str>, on_code: impl FnOnce(&DeviceCode) + Send) -> Result<Account> {
         let rx = {
             let mut active = self.login_cancel.lock().expect("login cancel lock");
             if active.is_some() {
                 anyhow::bail!("a Microsoft sign-in is already in progress");
             }
             let (tx, rx) = tokio::sync::watch::channel(false);
-            *active = Some(tx);
+            *active = Some((cancel_tag, tx));
             rx
         };
         // If this future is dropped, the guard still frees the slot for a later sign-in.
@@ -533,16 +533,16 @@ impl Core {
         Ok(account)
     }
 
-    /// Cancels the interactive sign-in currently racing browser and device-code completion.
-    pub fn cancel_login(&self) -> bool {
-        self.login_cancel.lock().expect("login cancel lock").as_ref().is_some_and(|tx| tx.send(true).is_ok())
+    /// Cancels the interactive sign-in with this tag. A cancel for an older request must never hit a later sign-in.
+    pub fn cancel_login(&self, cancel_tag: u64) -> bool {
+        self.login_cancel.lock().expect("login cancel lock").as_ref().is_some_and(|(tag, tx)| *tag == cancel_tag && tx.send(true).is_ok())
     }
 
     /// UI commands are concurrent, so a fast Cancel can reach the core just before its sign-in command registers.
     /// Wait briefly for that sign-in rather than losing the cancellation; a stale click simply times out harmlessly.
-    pub async fn cancel_login_wait(&self) -> bool {
+    pub async fn cancel_login_wait(&self, cancel_tag: u64) -> bool {
         for _ in 0..100 {
-            if self.cancel_login() {
+            if self.cancel_login(cancel_tag) {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -611,16 +611,21 @@ impl Core {
                         account.set_microsoft(ms.clone());
                         // The old refresh token is dead now. Save the rotation before any later step can lose it.
                         persist_account(&mut store, &self.paths, &account)?;
-                        let session = auth::minecraft_session(self.http(), &self.auth_endpoints, &token.access_token).await?;
-                        account.uuid = session.uuid;
-                        account.name = session.name;
-                        ms.access_token = session.access_token;
-                        ms.expires_at = session.expires_at;
-                        ms.ownership_verified = Some(session.ownership_verified);
-                        ms.needs_reauth = false;
-                        ms.reauth_reason = None;
-                        account.set_microsoft(ms.clone());
-                        persist_account(&mut store, &self.paths, &account)?;
+                        match auth::minecraft_session(self.http(), &self.auth_endpoints, &token.access_token).await {
+                            Ok(session) => {
+                                account.uuid = session.uuid;
+                                account.name = session.name;
+                                ms.access_token = session.access_token;
+                                ms.expires_at = session.expires_at;
+                                ms.ownership_verified = Some(session.ownership_verified);
+                                ms.needs_reauth = false;
+                                ms.reauth_reason = None;
+                                account.set_microsoft(ms.clone());
+                                persist_account(&mut store, &self.paths, &account)?;
+                            }
+                            Err(_) if ms.expires_at > auth::now() + 30 => {}
+                            Err(err) => return Err(err.into()),
+                        }
                     }
                     Err(err) if err.kind() == auth::AuthErrorKind::InvalidGrant => {
                         ms.needs_reauth = true;
@@ -2079,14 +2084,14 @@ mod tests {
             }
         })
         .await;
-        let account = auth_test_account("old-refresh", "old-access", auth::now(), "client-test");
+        let account = auth_test_account("old-refresh", "old-access", auth::now() + 120, "client-test");
         let root = seed_auth_root("refresh-rotation", account, "client-test");
         let endpoints = auth::AuthEndpoints::loopback(server.base());
         let core = Core::new_with_auth_endpoints(Some(root.clone()), endpoints).unwrap();
 
-        let err = core.prepare_auth(None).await.expect_err("the chain failure stops this launch");
-        let auth_err = err.downcast_ref::<auth::AuthError>().expect("structured auth error");
-        assert_eq!(auth_err.kind(), auth::AuthErrorKind::ServiceUnavailable);
+        let prepared = core.prepare_auth(None).await.expect("the still-valid Minecraft token can launch when the chain fails");
+        assert_eq!(prepared.auth.access_token, "old-access");
+        assert!(prepared.reauth.is_none());
         let stored = stored_microsoft(&root);
         assert_eq!(stored.refresh_token, "rotated-refresh", "the rotated token survives the later chain failure");
         assert_eq!(stored.access_token, "old-access", "the old Minecraft token is not overwritten by a failed chain");
@@ -2144,11 +2149,21 @@ mod tests {
         store.upsert(other.clone());
         assert_eq!(store.default.as_deref(), Some("target-uuid"));
         upsert_signed_in_account(&mut store, Some("target-uuid"), &signed);
-        assert_eq!(store.accounts.len(), 2);
+        assert_eq!(store.accounts.len(), 3);
         assert!(store.accounts.iter().any(|a| a.uuid == "signed-uuid"));
         assert!(store.accounts.iter().any(|a| a.uuid == "other-uuid"));
-        assert!(store.accounts.iter().all(|a| a.uuid != "target-uuid"));
-        assert_eq!(store.default.as_deref(), Some("signed-uuid"));
+        let kept = store.accounts.iter().find(|a| a.uuid == "target-uuid").expect("a different sign-in keeps the original account");
+        assert!(kept.microsoft().expect("microsoft account").needs_reauth, "the original account still needs re-authentication");
+        assert_eq!(store.default.as_deref(), Some("target-uuid"), "the existing default is not silently changed to a different account");
+
+        let mut same = signed.clone();
+        same.uuid = "target-uuid".into();
+        upsert_signed_in_account(&mut store, Some("target-uuid"), &same);
+        assert_eq!(store.accounts.len(), 3);
+        let replaced = store.accounts.iter().find(|a| a.uuid == "target-uuid").expect("same-account replacement");
+        let ms = replaced.microsoft().expect("microsoft account");
+        assert_eq!(ms.refresh_token, "new-refresh");
+        assert!(!ms.needs_reauth);
 
         let mut store = AccountStore::default();
         store.upsert(other.clone());
@@ -2177,14 +2192,98 @@ mod tests {
         let core = Arc::new(core);
 
         let waiter_core = core.clone();
-        let waiter = tokio::spawn(async move { waiter_core.cancel_login_wait().await });
+        let waiter = tokio::spawn(async move { waiter_core.cancel_login_wait(77).await });
         tokio::time::sleep(Duration::from_millis(20)).await;
         let login_core = core.clone();
-        let login = tokio::spawn(async move { login_core.login_microsoft(|_| {}).await });
+        let login = tokio::spawn(async move { login_core.login_microsoft(77, |_| {}).await });
 
         assert!(waiter.await.expect("waiter task"), "the cancellation reaches the slightly later sign-in");
         let err = tokio::time::timeout(Duration::from_secs(2), login).await.expect("sign-in stops promptly").expect("login task").expect_err("cancelled");
         assert_eq!(err.downcast_ref::<auth::AuthError>().map(|e| e.kind()), Some(auth::AuthErrorKind::Cancelled));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_login_cancel_does_not_cancel_the_next_sign_in() {
+        use crate::testutil::{MockServer, Response};
+        let server = MockServer::start(|req| {
+            if req.path == "/devicecode" {
+                Response::json(200, r#"{"device_code":"device","user_code":"CODE-1234","verification_uri":"https://example.test/link","expires_in":900,"interval":1,"message":"sign in"}"#)
+            } else {
+                Response::json(400, r#"{"error":"authorization_pending"}"#)
+            }
+        })
+        .await;
+        let root = std::env::temp_dir().join(format!("ferro-login-stale-cancel-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("config.toml"), "msa_client_id = \"client-test\"\n").unwrap();
+        let endpoints = auth::AuthEndpoints::loopback(server.base());
+        let mut core = Core::new_with_auth_endpoints(Some(root.clone()), endpoints).unwrap();
+        core.browser_opener = Arc::new(|_| Ok(()));
+        let core = Arc::new(core);
+
+        async fn wait_for_device_codes(server: &MockServer, count: usize) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while server.requests().iter().filter(|r| r.path == "/devicecode").count() < count {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("device code requested");
+        }
+
+        let first_core = core.clone();
+        let first = tokio::spawn(async move { first_core.login_microsoft(77, |_| {}).await });
+        wait_for_device_codes(&server, 1).await;
+        assert!(core.cancel_login(77));
+        tokio::time::timeout(Duration::from_secs(2), first).await.expect("first sign-in stops").expect("first login task").expect_err("first sign-in cancelled");
+
+        let second_core = core.clone();
+        let second = tokio::spawn(async move { second_core.login_microsoft(78, |_| {}).await });
+        wait_for_device_codes(&server, 2).await;
+        assert!(!core.cancel_login(77), "the first sign-in's cancel is stale and must not hit the second");
+        assert!(core.cancel_login(78), "the matching cancel still reaches the second sign-in");
+        tokio::time::timeout(Duration::from_secs(2), second).await.expect("second sign-in stops").expect("second login task").expect_err("second sign-in cancelled");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn demo_flag_without_the_generated_marker_does_not_enable_demo_mode() {
+        let root = std::env::temp_dir().join(format!("ferro-demo-spoof-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("config.toml"), "demo = true\n").unwrap();
+        let core = Core::new(Some(root.clone())).unwrap();
+        assert!(!core.is_demo(), "a bare config flag must not turn a non-generated root into demo mode");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn demo_written_microsoft_account_does_not_open_the_offline_gate_outside_demo() {
+        let root = std::env::temp_dir().join(format!("ferro-demo-account-gate-{}", uuid::Uuid::new_v4().simple()));
+        demo::generate(&root, false).unwrap();
+        let paths = Paths { root: root.clone() };
+        let demo_account = auth::account_from_parts(
+            "demo",
+            "demo-refresh-token".into(),
+            auth::MinecraftSession {
+                access_token: "demo-access-token".into(),
+                expires_at: auth::now() + 3600,
+                uuid: "00000000000000000000000000000001".into(),
+                name: "DemoMicrosoft".into(),
+                ownership_verified: auth::now(),
+            },
+        );
+        let mut store = AccountStore::load(&paths).unwrap();
+        store.upsert(demo_account);
+        store.save(&paths).unwrap();
+
+        std::fs::write(root.join("config.toml"), "demo = false\n").unwrap();
+        let core = Core::new(Some(root.clone())).unwrap();
+        assert!(!core.is_demo());
+        let stored = AccountStore::load(&paths).unwrap();
+        let account = stored.accounts.iter().find(|a| a.name == "DemoMicrosoft").expect("demo-written account");
+        assert!(!account.verified_ownership());
+        assert!(!auth::offline_accounts_allowed_with(&stored, false, false), "turning demo off closes the offline-account gate");
         std::fs::remove_dir_all(root).unwrap();
     }
 

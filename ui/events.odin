@@ -158,6 +158,7 @@ Dialog :: struct {
 	project_id: string,
 	title:      string,
 	instance:   string, // target instance; empty for a modpack (which creates its own)
+	account:    string,
 	file_name:  string, // content file for Remove_Content
 	file_kind:  string, // content kind for Remove_Content
 	request:    u64,
@@ -176,6 +177,7 @@ open_dialog :: proc(kind: Dialog_Kind, title: string, instance := "", project_id
 	app.dialog.title = strings.clone(title, a)
 	app.dialog.instance = strings.clone(instance, a)
 	app.dialog.project_id = strings.clone(project_id, a)
+	app.dialog.account = ""
 	app.dialog.file_name = strings.clone(file_name, a)
 	app.dialog.file_kind = strings.clone(file_kind, a)
 	app.dialog.server_index = -1
@@ -413,7 +415,7 @@ start_microsoft_signin :: proc(account := "") {
 
 cancel_microsoft_signin :: proc() {
 	if app.msa_request != 0 && app.msa_cancel == 0 {
-		app.msa_cancel = send(struct {op: string} {"cancel_login"})
+		app.msa_cancel = send(struct {op: string, target: u64} {"cancel_login", app.msa_request})
 	}
 }
 
@@ -813,9 +815,10 @@ handle_event :: proc(e: json.Object) {
 		}
 		app.version_index = 0
 	case "device_code":
+		if request != app.msa_request {return}
 		replace(&app.device_code, jstr(e, "user_code"))
 		replace(&app.device_uri, jstr(e, "verification_uri"))
-		if app.dialog.kind != .Sign_In && app.msa_request != 0 {open_dialog(.Sign_In, "Sign in with Microsoft")}
+		if app.dialog.kind != .Sign_In {open_dialog(.Sign_In, "Sign in with Microsoft")}
 	case "progress":
 		stage := jstr(e, "stage")
 		done, total := u64(jnum(e, "done")), u64(jnum(e, "total"))
@@ -855,9 +858,14 @@ handle_event :: proc(e: json.Object) {
 		}
 	case "auth_required":
 		if !jbool(e, "launched") && request == app.launch.request {app.launch.request = 0}
+		if app.dialog.kind == .Sign_In && app.msa_request != 0 {
+			set_status(concat({jstr(e, "name"), " needs Microsoft sign-in again"}), warning = true)
+			return
+		}
 		if app.dialog.kind != .None {close_dialog()}
-		open_dialog(.Reauth, jstr(e, "name"), "", jstr(e, "account"))
+		open_dialog(.Reauth, jstr(e, "name"))
 		a := store_allocator(&app.dialog.store)
+		app.dialog.account = strings.clone(jstr(e, "account"), a)
 		app.dialog.detail = strings.clone(jstr(e, "reason"), a)
 		app.dialog.auth_launched = jbool(e, "launched")
 	case "launched":

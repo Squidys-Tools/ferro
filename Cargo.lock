@@ -430,6 +430,7 @@ dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
  "futures-util",
+ "getrandom",
  "hex",
  "httpdate",
  "image",

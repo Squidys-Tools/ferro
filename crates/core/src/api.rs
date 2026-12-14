@@ -63,7 +63,10 @@ pub enum Command {
         #[serde(default)]
         account: Option<String>,
     },
-    CancelLogin,
+    CancelLogin {
+        #[serde(default)]
+        target: u64,
+    },
     AddOfflineAccount {
         name: String,
     },
@@ -724,8 +727,9 @@ impl Host {
             if let Err(e) = run(&core, &sink, &watches, request, command).await {
                 let message = format!("{e:#}");
                 let auth_error = e.downcast_ref::<crate::auth::AuthError>();
-                let diagnostic = if let Some(body) = auth_error.and_then(|err| err.body()) {
-                    format!("{message}\nauth response body: {body}")
+                let diagnostic = if let Some(err) = auth_error {
+                    let status = err.status().map(|status| format!(", status={status}")).unwrap_or_default();
+                    format!("{message}\nauth error: kind={}{status}", err.kind().as_str())
                 } else {
                     message.clone()
                 };
@@ -788,7 +792,7 @@ async fn run(core: &Arc<Core>, sink: &Sink, watches: &Watches, request: u64, com
         Command::LoginMicrosoft { account: replace_account } => {
             let code_sink = sink.clone();
             let account = core
-                .login_microsoft_replacing(replace_account.as_deref(), move |code| {
+                .login_microsoft_replacing(request, replace_account.as_deref(), move |code| {
                     code_sink.emit(Event::DeviceCode {
                         request,
                         user_code: code.user_code.clone(),
@@ -799,8 +803,8 @@ async fn run(core: &Arc<Core>, sink: &Sink, watches: &Watches, request: u64, com
                 .await?;
             sink.emit(Event::AccountAdded { request, account: (&account).into() });
         }
-        Command::CancelLogin => {
-            core.cancel_login_wait().await;
+        Command::CancelLogin { target } => {
+            core.cancel_login_wait(target).await;
             sink.emit(Event::Ok { request });
         }
         Command::AddOfflineAccount { name } => {

@@ -194,9 +194,62 @@ test_auth_required_opens_sign_in_again_prompt :: proc(t: ^testing.T) {
 	testing.expect_value(t, app.launch.request, u64(0))
 	testing.expect_value(t, app.dialog.kind, Dialog_Kind.Reauth)
 	testing.expect_value(t, app.dialog.title, "PlayerOne")
-	testing.expect_value(t, app.dialog.project_id, "ms-uuid")
+	testing.expect_value(t, app.dialog.account, "ms-uuid")
+	testing.expect_value(t, app.dialog.project_id, "")
 	testing.expect_value(t, app.dialog.detail, "refresh token was revoked")
 	testing.expect_value(t, app.dialog.auth_launched, false)
+}
+
+@(test)
+test_device_code_ignores_stale_request :: proc(t: ^testing.T) {
+	sync.mutex_lock(&keyboard_test_lock)
+	defer sync.mutex_unlock(&keyboard_test_lock)
+	sync.mutex_lock(&microsoft_test_lock)
+	defer sync.mutex_unlock(&microsoft_test_lock)
+	reset_microsoft_test_state()
+	app.msa_request = 42
+	defer {
+		close_dialog()
+		reset_microsoft_test_state()
+		delete(ui.scroll)
+		ui.scroll = nil
+	}
+
+	handle_event(test_event("{\"type\":\"device_code\",\"request\":77,\"user_code\":\"STALE-CODE\",\"verification_uri\":\"https://example.test/stale\",\"message\":\"stale\"}", t))
+	testing.expect_value(t, app.device_code, "")
+	testing.expect_value(t, app.device_uri, "")
+	testing.expect_value(t, app.dialog.kind, Dialog_Kind.None)
+
+	handle_event(test_event("{\"type\":\"device_code\",\"request\":42,\"user_code\":\"ABCD-EFGH\",\"verification_uri\":\"https://www.microsoft.com/link\",\"message\":\"current\"}", t))
+	testing.expect_value(t, app.device_code, "ABCD-EFGH")
+	testing.expect_value(t, app.device_uri, "https://www.microsoft.com/link")
+	testing.expect_value(t, app.dialog.kind, Dialog_Kind.Sign_In)
+}
+
+@(test)
+test_auth_required_does_not_close_active_sign_in :: proc(t: ^testing.T) {
+	sync.mutex_lock(&keyboard_test_lock)
+	defer sync.mutex_unlock(&keyboard_test_lock)
+	sync.mutex_lock(&microsoft_test_lock)
+	defer sync.mutex_unlock(&microsoft_test_lock)
+	reset_microsoft_test_state()
+	app.msa_request = 42
+	open_dialog(.Sign_In, "Sign in with Microsoft")
+	defer {
+		close_dialog()
+		reset_microsoft_test_state()
+		delete(app.status)
+		app.status = ""
+		delete(ui.scroll)
+		ui.scroll = nil
+	}
+
+	handle_event(test_event("{\"type\":\"auth_required\",\"request\":91,\"account\":\"ms-uuid\",\"name\":\"PlayerOne\",\"reason\":\"refresh token was revoked\",\"launched\":false}", t))
+
+	testing.expect_value(t, app.dialog.kind, Dialog_Kind.Sign_In)
+	testing.expect_value(t, app.msa_request, u64(42))
+	testing.expect_value(t, app.dialog.account, "")
+	testing.expect_value(t, app.status, "PlayerOne needs Microsoft sign-in again")
 }
 
 @(test)
@@ -267,6 +320,8 @@ test_microsoft_cancel_sends_cancel_login_command :: proc(t: ^testing.T) {
 
 	cancel_microsoft_signin()
 
-	testing.expect_value(t, sent_count("cancel_login"), 1)
+	n, last := sent("cancel_login")
+	testing.expect_value(t, n, 1)
+	testing.expect(t, strings.contains(last, `"target":42`), "cancel is tagged with the sign-in request it belongs to")
 	testing.expect(t, app.msa_cancel != 0, "the UI tracks the cancellation request")
 }
