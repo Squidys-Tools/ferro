@@ -21,10 +21,7 @@ Download either release artifact from [GitCafe releases](https://git.cafe/squidl
 - `ferro-<version>-setup.exe`: the per-user installer. It does not need an administrator prompt and adds Start menu shortcuts and a per-user uninstall entry.
 - `ferro-<version>-windows-x64.zip`: the portable zip. Extract every file into the same folder and run `ferro-ui.exe`; keep `ferro.dll` next to it.
 
-The updater has Stable and Nightly channels. Stable follows ordinary releases, while Nightly follows both ordinary releases and prerelease builds; a build starts on the channel matching its own version kind.
-You can change the channel or disable automatic checks in Settings > General > Updates.
-When enabled, ferro checks for updates and downloads them in the background, then installs one only when you choose to restart.
-The SHA256SUMS signature is checked before download, and the release zip's hash is checked before installation.
+ferro updates itself from signed releases (Stable or Nightly channel, Settings > General > Updates) and installs an update only when you choose to restart.
 
 ## Status
 
@@ -51,7 +48,7 @@ The release binaries are written to `target\release`. See [AGENTS.md](AGENTS.md)
 
 ferro is licensed under GPL-3.0-only. See [LICENSE](LICENSE).
 
-The GPL does not grant permission to use ferro's Microsoft/Azure application (client) ID, CurseForge API key or update-signing key. Forks and rebranded builds must register and use their own credentials and signing keys.
+The GPL does not grant permission to use the Microsoft/Azure application (client) ID, CurseForge API key or update-signing key that official ferro builds use. Forks and rebranded builds must register and use their own credentials and signing keys.
 
 NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
 
