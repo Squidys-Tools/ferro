@@ -74,6 +74,19 @@ pub fn recycle(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Opens `url` in the user's default browser. ShellExecute returns a legacy HINSTANCE error code (values <= 32).
+pub fn open_url(url: &str) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let wide: Vec<u16> = std::ffi::OsStr::new(url).encode_wide().chain(std::iter::once(0)).collect();
+    let operation: Vec<u16> = std::ffi::OsStr::new("open").encode_wide().chain(std::iter::once(0)).collect();
+    let result = unsafe { ShellExecuteW(std::ptr::null_mut(), operation.as_ptr(), wide.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
+    if result as usize <= 32 {
+        bail!("Windows couldn't open the browser (ShellExecute error {})", result as usize);
+    }
+    Ok(())
+}
+
 /// Physical memory installed, in MiB; `None` when Windows cannot report it.
 pub fn physical_memory_mb() -> Option<u32> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};

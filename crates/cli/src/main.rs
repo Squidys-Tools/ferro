@@ -538,7 +538,7 @@ fn print_content(m: &ContentManifest) {
 
 #[derive(Subcommand)]
 enum AccountCmd {
-    /// Sign in with a Microsoft account (device code).
+    /// Sign in with a Microsoft account (browser or device code).
     Login,
     /// Add an offline account for local development (singleplayer only).
     Offline { name: String },
@@ -700,11 +700,21 @@ async fn main() -> Result<()> {
         }
         Cmd::Account { command } => match command {
             AccountCmd::Login => {
-                let account = core
-                    .login_microsoft(|code| {
-                        eprintln!("Open {} and enter code {}", code.verification_uri, code.user_code);
-                    })
-                    .await?;
+                let login = core.login_microsoft(|code| {
+                    eprintln!("A browser sign-in page opens automatically. If it doesn't work, open {} and enter code {}", code.verification_uri, code.user_code);
+                });
+                tokio::pin!(login);
+                let account = tokio::select! {
+                    result = &mut login => result?,
+                    signal = tokio::signal::ctrl_c() => {
+                        signal.context("listening for Ctrl+C")?;
+                        eprintln!("\ncancelling sign-in...");
+                        core.cancel_login_wait().await;
+                        // Wait until both sign-in methods have actually stopped before exiting.
+                        let _ = login.await;
+                        anyhow::bail!("sign-in cancelled");
+                    }
+                };
                 println!("signed in as {}", account.name);
             }
             AccountCmd::Offline { name } => {

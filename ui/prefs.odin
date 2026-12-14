@@ -33,12 +33,6 @@ SECTION_ICONS := [Section]Icon {
 }
 
 ON_LAUNCH_LABELS := [?]string{"Keep open", "Hide", "Exit"}
-device_code_control_widths :: proc(scale, code_w, copy_label_w: f32) -> (control_w, copy_w: f32) {
-	copy_w = max(90 * scale, copy_label_w + 28 * scale)
-	control_w = code_w + copy_w + 14 * scale
-	return
-}
-
 page_settings :: proc(r: Rect) {
 	g, t, fonts, s := &app.gfx, &app.theme, &app.fonts, ui.scale
 	c := &t.colors
@@ -180,13 +174,23 @@ page_settings :: proc(r: Rect) {
 			avatar({row.x + 16 * s, row.y + (row.h - 40 * s) / 2, 40 * s, 40 * s}, a.name)
 			draw_text(g, &fonts.strong, a.name, row.x + 70 * s, row.y + row.h / 2 - fonts.strong.height - 1 * s, c.text)
 			kind := "Offline account" if a.kind == "offline" else "Microsoft account"
-			muted(concat({kind, "  ·  in use" if is_default else ""}), row.x + 70 * s, row.y + row.h / 2 + 3 * s)
+			state := kind
+			if a.kind == "microsoft" && a.needs_reauth {
+				state = concat({state, "  ·  sign in again"})
+			} else if a.kind == "microsoft" && !a.ownership_verified {
+				state = concat({state, "  ·  ownership not verified"})
+			}
+			if is_default {state = concat({state, "  ·  in use"})}
+			muted(state, row.x + 70 * s, row.y + row.h / 2 + 3 * s)
 			bx := row.x + row.w - 16 * s - 100 * s
 			if button(g, fonts, t, "Remove", {bx, row.y + (row.h - 36 * s) / 2, 100 * s, 36 * s}, .Ghost, a.uuid) {
 				send(struct {op, account: string} {"remove_account", a.uuid})
 			}
 			if !is_default && button(g, fonts, t, "Use", {bx - 90 * s, row.y + (row.h - 36 * s) / 2, 80 * s, 36 * s}, .Secondary, a.uuid) {
 				send(struct {op, account: string} {"set_default_account", a.uuid})
+			}
+			if a.kind == "microsoft" && a.needs_reauth && button(g, fonts, t, "Sign in", {bx - 190 * s, row.y + (row.h - 36 * s) / 2, 90 * s, 36 * s}, .Secondary, a.uuid) {
+				start_microsoft_signin(a.uuid)
 			}
 			next(&ry, row_h)
 		}
@@ -198,38 +202,30 @@ page_settings :: proc(r: Rect) {
 		section_label("ADD AN ACCOUNT", body.x + 2 * s, ry)
 		ry += fonts.strong.height + 10 * s
 		msa_info := "Needed for online servers, Realms and skins."
-		if app.device_code != "" {msa_info = "Open the page and enter the code below."}
-		else if app.msa_request != 0 {msa_info = "Talking to Microsoft..."}
+		if !app.msa {msa_info = "Microsoft sign-in isn't available in this build."}
+		else if app.msa_request != 0 {msa_info = "Finish sign-in in the dialog."}
 		ctl := setting_row({body.x, ry, w, row_h}, "Microsoft account", msa_info, 180 * s, Icon.Person)
-		label := "Open page" if app.device_code != "" else ("Waiting..." if app.msa_request != 0 else "Sign in")
-		if button(g, fonts, t, label, ctl, .Primary, "microsoft") {
-			if app.device_code != "" {
-				open_path(app.device_uri)
-			} else if app.msa_request == 0 {
-				replace(&app.error, "")
-				app.msa_request = send(struct {op: string} {"login_microsoft"})
+		if !app.msa {
+			label := "Unavailable"
+			draw_text(g, &fonts.body, label, ctl.x + (ctl.w - text_width(&fonts.body, label)) / 2, ctl.y + (ctl.h - fonts.body.height) / 2, c.text_muted)
+		} else {
+			label := "Signing in..." if app.msa_request != 0 else "Sign in"
+			if button(g, fonts, t, label, ctl, .Primary, "microsoft", nil, true, "button:microsoft-signin") && app.msa_request == 0 {
+				start_microsoft_signin()
 			}
 		}
 		next(&ry, row_h)
-		if app.device_code != "" {
-			copy_label := "Copy"
-			control_w, copy_w := device_code_control_widths(s, text_width(&fonts.mono, app.device_code), text_width(&fonts.body, copy_label))
-			ctl = setting_row({body.x, ry, w, row_h}, "Sign-in code", "", control_w)
-			draw_text(g, &fonts.mono, app.device_code, ctl.x, ctl.y + (ctl.h - fonts.mono.height) / 2, c.text)
-			if button(g, fonts, t, copy_label, {ctl.x + ctl.w - copy_w, ctl.y, copy_w, ctl.h}, .Secondary, "msa-copy") {
-				if copy_to_clipboard(app.device_code) {
-					set_status("Copied sign-in code")
-				} else {
-					replace(&app.error, "Couldn't copy the sign-in code")
-				}
+		if app.offline_allowed {
+			ctl = setting_row({body.x, ry, w, row_h}, "Offline account", "For development and singleplayer only.", 330 * s, Icon.Person)
+			submitted := text_field(g, fonts, t, &app.offline_name, "Player name", {ctl.x, ctl.y, ctl.w - 90 * s, ctl.h})
+			name := strings.trim_space(strings.to_string(app.offline_name.text))
+			if (button(g, fonts, t, "Add", {ctl.x + ctl.w - 80 * s, ctl.y, 80 * s, ctl.h}) || submitted) && len(name) > 0 {
+				send(struct {op, name: string} {"add_offline_account", name})
 			}
-			next(&ry, row_h)
-		}
-		ctl = setting_row({body.x, ry, w, row_h}, "Offline account", "For development and singleplayer only.", 330 * s, Icon.Person)
-		submitted := text_field(g, fonts, t, &app.offline_name, "Player name", {ctl.x, ctl.y, ctl.w - 90 * s, ctl.h})
-		name := strings.trim_space(strings.to_string(app.offline_name.text))
-		if (button(g, fonts, t, "Add", {ctl.x + ctl.w - 80 * s, ctl.y, 80 * s, ctl.h}) || submitted) && len(name) > 0 {
-			send(struct {op, name: string} {"add_offline_account", name})
+		} else {
+			ctl = setting_row({body.x, ry, w, row_h}, "Offline account", "Available after a Microsoft account that owns Minecraft signs in on this install.", 180 * s, Icon.Person)
+			label := "Sign in required"
+			draw_text(g, &fonts.body, label, ctl.x + (ctl.w - text_width(&fonts.body, label)) / 2, ctl.y + (ctl.h - fonts.body.height) / 2, c.warning)
 		}
 		next(&ry, row_h)
 	case .Skins:

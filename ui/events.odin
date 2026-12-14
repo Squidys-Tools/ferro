@@ -60,6 +60,7 @@ Instance :: struct {
 
 Account :: struct {
 	uuid, name, kind: string,
+	needs_reauth, ownership_verified: bool,
 }
 
 Content_Entry :: struct {
@@ -148,6 +149,8 @@ Dialog_Kind :: enum {
 	Report_Problem, // redacted diagnostics preview, zip export, and GitCafe issue link
 	Launch_Check, // pre-launch problems for `instance`; details live in `problems`
 	Blocked, // CurseForge files to download by hand for the running operation; details live in `app.blocked`
+	Sign_In, // browser/device Microsoft sign-in in progress (`msa_request` owns the state)
+	Reauth, // an existing Microsoft account needs interactive sign-in again
 }
 
 Dialog :: struct {
@@ -162,6 +165,8 @@ Dialog :: struct {
 	loading:    bool,
 	rows:       [dynamic]Version_Row,
 	problems:   [dynamic]Launch_Check_Problem,
+	detail:     string, // extra explanation for account re-authentication
+	auth_launched: bool, // the game still started with its current token
 	store:      Store,
 }
 
@@ -177,6 +182,8 @@ open_dialog :: proc(kind: Dialog_Kind, title: string, instance := "", project_id
 	app.dialog.loading = kind == .Versions
 	clear(&app.dialog.rows)
 	clear(&app.dialog.problems)
+	app.dialog.detail = ""
+	app.dialog.auth_launched = false
 	if kind == .Duplicate {app.duplicate_worlds = true}
 	ui.focus = 0
 	scroll_reset("versions")
@@ -383,6 +390,39 @@ search :: proc(instance: string, kind: string, offset: int) {
 	replace(&app.search_key, browse_search_key(instance, kind))
 	app.search_loading = true
 	if offset == 0 {scroll_reset("results")}
+}
+
+// Starts browser/device Microsoft sign-in, optionally replacing the account that needs it.
+start_microsoft_signin :: proc(account := "") {
+	if !app.msa {
+		replace(&app.error, "Microsoft sign-in isn't available in this build.")
+		return
+	}
+	if app.msa_request != 0 {
+		open_dialog(.Sign_In, "Sign in with Microsoft")
+		return
+	}
+	replace(&app.error, "")
+	app.msa_cancel = 0
+	app.msa_request = send(struct {
+		op:      string,
+		account: Maybe(string),
+	} {"login_microsoft", account if account != "" else nil})
+	open_dialog(.Sign_In, "Sign in with Microsoft")
+}
+
+cancel_microsoft_signin :: proc() {
+	if app.msa_request != 0 && app.msa_cancel == 0 {
+		app.msa_cancel = send(struct {op: string} {"cancel_login"})
+	}
+}
+
+finish_microsoft_signin :: proc() {
+	app.msa_request = 0
+	app.msa_cancel = 0
+	replace(&app.device_code, "")
+	replace(&app.device_uri, "")
+	if app.dialog.kind == .Sign_In {close_dialog()}
 }
 
 handle_event :: proc(e: json.Object) {
@@ -724,6 +764,7 @@ handle_event :: proc(e: json.Object) {
 		replace(&app.root_dir, jstr(e, "root"))
 		app.demo = jbool(e, "demo")
 		app.curseforge = jbool(e, "curseforge")
+		app.msa = jbool(e, "msa")
 		app.check_updates = jbool(e, "check_updates")
 		replace(&app.update.channel, jstr(e, "update_channel"))
 		app.animation_ms = int(jnum(e, "animation_ms"))
@@ -740,19 +781,23 @@ handle_event :: proc(e: json.Object) {
 		clear(&app.accounts)
 		for v in jarr(e, "accounts") {
 			o := v.(json.Object) or_continue
-			append(&app.accounts, Account{strings.clone(jstr(o, "uuid"), a), strings.clone(jstr(o, "name"), a), strings.clone(jstr(o, "kind"), a)})
+			append(&app.accounts, Account {
+				uuid = strings.clone(jstr(o, "uuid"), a),
+				name = strings.clone(jstr(o, "name"), a),
+				kind = strings.clone(jstr(o, "kind"), a),
+				needs_reauth = jbool(o, "needs_reauth"),
+				ownership_verified = jbool(o, "ownership_verified"),
+			})
 		}
 		replace(&app.default_account, jstr(e, "default"))
+		app.offline_allowed = jbool(e, "offline_allowed")
 	case "account_added":
-		if request == app.msa_request {
-			app.msa_request = 0
-			replace(&app.device_code, "")
-			replace(&app.device_uri, "")
-		}
+		if request == app.msa_request {finish_microsoft_signin()}
 		strings.builder_reset(&app.offline_name.text)
 		if o := e["account"].(json.Object) or_else nil; o != nil {set_status(concat({"Added account ", jstr(o, "name")}))}
 		send(struct {op: string} {"list_accounts"})
 	case "ok":
+		if request == app.msa_cancel {app.msa_cancel = 0}
 		if request == app.op.request {
 			app.op.request = 0
 			set_status("Modpack exported")
@@ -770,6 +815,7 @@ handle_event :: proc(e: json.Object) {
 	case "device_code":
 		replace(&app.device_code, jstr(e, "user_code"))
 		replace(&app.device_uri, jstr(e, "verification_uri"))
+		if app.dialog.kind != .Sign_In && app.msa_request != 0 {open_dialog(.Sign_In, "Sign in with Microsoft")}
 	case "progress":
 		stage := jstr(e, "stage")
 		done, total := u64(jnum(e, "done")), u64(jnum(e, "total"))
@@ -807,6 +853,13 @@ handle_event :: proc(e: json.Object) {
 				project = strings.clone(jstr(action, "name"), a),
 			})
 		}
+	case "auth_required":
+		if !jbool(e, "launched") && request == app.launch.request {app.launch.request = 0}
+		if app.dialog.kind != .None {close_dialog()}
+		open_dialog(.Reauth, jstr(e, "name"), "", jstr(e, "account"))
+		a := store_allocator(&app.dialog.store)
+		app.dialog.detail = strings.clone(jstr(e, "reason"), a)
+		app.dialog.auth_launched = jbool(e, "launched")
 	case "launched":
 		t := e["timings"].(json.Object) or_else nil
 		inst, _ := instance_by_id(app.launch.instance)
@@ -847,7 +900,13 @@ handle_event :: proc(e: json.Object) {
 	case "blocked_files":
 		set_blocked_files(request, e)
 	case "error":
-		if request != 0 && request == app.blocked.request && strings.contains(jstr(e, "message"), "cancelled while waiting") {
+		message := jstr(e, "message")
+		if request == app.msa_request && jstr(e, "kind") == "cancelled" {
+			finish_microsoft_signin()
+			set_status("Microsoft sign-in cancelled")
+			return
+		}
+		if request != 0 && request == app.blocked.request && strings.contains(message, "cancelled while waiting") {
 			// The user cancelled on purpose: not an error, and nothing was installed.
 			set_status("Cancelled. Nothing was installed.")
 			if request == app.op.request {app.op.request = 0}
@@ -857,7 +916,7 @@ handle_event :: proc(e: json.Object) {
 			if app.dialog.kind == .Blocked {close_dialog()}
 			return
 		}
-		replace(&app.error, jstr(e, "message"))
+		replace(&app.error, message)
 		replace(&app.error_log, "")
 		if request == app.logs.request {app.logs.request = 0; app.logs.loaded = true}
 		if request == app.saves.request {app.saves.request = 0; app.saves.loaded = true}
@@ -877,11 +936,7 @@ handle_event :: proc(e: json.Object) {
 		if request == app.diag.url_request {app.diag.url_request = 0; app.diag.opening = false}
 		if request == app.form.request {app.form.saving = false}
 		update_restart_failed(request)
-		if request == app.msa_request {
-			app.msa_request = 0
-			replace(&app.device_code, "")
-			replace(&app.device_uri, "")
-		}
+		if request == app.msa_request {finish_microsoft_signin()}
 		if app.game_mode {leave_game_mode()}
 	}
 }

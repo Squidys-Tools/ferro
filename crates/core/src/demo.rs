@@ -914,7 +914,7 @@ pub async fn launch(cat: &Catalog, instance: &Instance, server: Option<&ServerAd
         .spawn()
         .context("starting the demo game process")?;
     let prepare_ms = (spawn - start).as_millis() as u64;
-    Ok(Launched { child, timings: Timings { fast_path: false, prepare_ms, spawn_ms: spawn.elapsed().as_millis() as u64 }, check: None })
+    Ok(Launched { child, timings: Timings { fast_path: false, prepare_ms, spawn_ms: spawn.elapsed().as_millis() as u64 }, check: None, auth_required: None })
 }
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -66,6 +66,7 @@ pub struct Launched {
     pub child: Child,
     pub timings: Timings,
     pub check: Option<crate::preflight::LaunchCheck>,
+    pub auth_required: Option<crate::auth::ReauthRequired>,
 }
 
 pub(crate) fn plan_key(instance: &Instance) -> String {
@@ -100,16 +101,7 @@ pub async fn launch(
     let prepare_ms = start.elapsed().as_millis() as u64;
 
     let spawn_start = Instant::now();
-    let vars: HashMap<&str, String> = [
-        ("auth_player_name", auth.name.clone()),
-        ("auth_uuid", auth.uuid.clone()),
-        ("auth_access_token", auth.access_token.clone()),
-        ("auth_session", auth.access_token.clone()),
-        ("user_type", auth.user_type.to_string()),
-        ("auth_xuid", "0".to_string()),
-        ("clientid", String::new()),
-    ]
-    .into();
+    let vars = auth_vars(auth);
     let server_args = server.map(|s| multiplayer_args(plan.quick_play_multiplayer, s)).unwrap_or_default();
     let args = plan
         .jvm_args
@@ -137,7 +129,21 @@ pub async fn launch(
         .spawn()
         .with_context(|| format!("starting {}", plan.java.display()))?;
 
-    Ok(Launched { child, timings: Timings { fast_path, prepare_ms, spawn_ms: spawn_start.elapsed().as_millis() as u64 }, check: None })
+    Ok(Launched { child, timings: Timings { fast_path, prepare_ms, spawn_ms: spawn_start.elapsed().as_millis() as u64 }, check: None, auth_required: None })
+}
+
+fn auth_vars(auth: &LaunchAuth) -> HashMap<&'static str, String> {
+    [
+        ("auth_player_name", auth.name.clone()),
+        ("auth_uuid", auth.uuid.clone()),
+        ("auth_access_token", auth.access_token.clone()),
+        // Very old versions expect the legacy session form, not the bare token.
+        ("auth_session", format!("token:{}:{}", auth.access_token, auth.uuid)),
+        ("user_type", auth.user_type.to_string()),
+        ("auth_xuid", "0".to_string()),
+        ("clientid", String::new()),
+    ]
+    .into()
 }
 
 fn is_present(f: &FileCheck) -> bool {
@@ -472,6 +478,14 @@ mod tests {
         let vars: HashMap<&str, String> = [("version_name", "26.3".to_string())].into();
         assert_eq!(substitute("--version=${version_name}", &vars), "--version=26.3");
         assert_eq!(substitute("${auth_access_token}", &vars), "${auth_access_token}");
+    }
+
+    #[test]
+    fn msa_auth_session_uses_legacy_token_form() {
+        let auth = LaunchAuth { name: "Player".into(), uuid: "uuid-1".into(), access_token: "access-1".into(), user_type: "msa" };
+        let vars = auth_vars(&auth);
+        assert_eq!(vars["auth_session"], "token:access-1:uuid-1");
+        assert_eq!(vars["user_type"], "msa");
     }
 
     #[test]
