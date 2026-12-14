@@ -43,6 +43,7 @@ $stage = Join-Path $dist ".stage-$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Force (Join-Path $stage "licenses") | Out-Null
 try {
   Copy-Item "target\release\ferro-ui.exe", "target\release\ferro.exe", "target\release\ferro.dll" $stage
+  Copy-Item "LICENSE" $stage
   Copy-Item "ui\assets\HUGEICONS-LICENSE.txt" (Join-Path $stage "licenses")
   Invoke-LicenseGenerator (Join-Path $stage "licenses")
 
@@ -51,9 +52,9 @@ ferro $version - portable Windows x64 build
 
 This zip is the portable build: extract every file into the same folder and run ferro-ui.exe. ferro.dll must stay next to ferro-ui.exe. If you prefer Start menu and Windows Apps integration, use ferro-$version-setup.exe from the same release instead; it installs per-user without an administrator prompt.
 
-ferro stores its data in %APPDATA%\ferro. Set FERRO_HOME to another folder to use a different data root. ferro.exe is the command-line interface to the same data root. Uninstalling removes program files and shortcuts but keeps this data unless you explicitly choose to delete it.
+ferro stores its data in %APPDATA%\ferro. Set FERRO_HOME to another folder to use a different data root. ferro.exe is the command-line interface to the same data root. Deleting this folder's files does not remove that data; delete the data root yourself if you want it gone.
 
-Licenses for bundled components and Rust crates are in the licenses folder.
+ferro itself is licensed under GPL-3.0-only; see LICENSE. Licenses for bundled components and Rust crates are in the licenses folder.
 Source code: https://git.cafe/squidllee/ferro
 "@
   Write-Utf8NoBom (Join-Path $stage "README.txt") ($readme.Replace("`n", "`r`n") + "`r`n")
