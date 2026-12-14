@@ -59,7 +59,14 @@ pub enum Command {
         loader_version: Option<String>,
     },
     ListAccounts,
-    LoginMicrosoft,
+    LoginMicrosoft {
+        #[serde(default)]
+        account: Option<String>,
+    },
+    CancelLogin {
+        #[serde(default)]
+        target: u64,
+    },
     AddOfflineAccount {
         name: String,
     },
@@ -468,15 +475,17 @@ pub struct AccountSummary {
     pub uuid: String,
     pub name: String,
     pub kind: &'static str,
+    pub needs_reauth: bool,
+    pub ownership_verified: bool,
 }
 
 impl From<&Account> for AccountSummary {
     fn from(a: &Account) -> Self {
-        let kind = match a.kind {
-            AccountKind::Microsoft { .. } => "microsoft",
-            AccountKind::Offline => "offline",
+        let (kind, needs_reauth) = match &a.kind {
+            AccountKind::Microsoft { needs_reauth, .. } => ("microsoft", *needs_reauth),
+            AccountKind::Offline => ("offline", false),
         };
-        Self { uuid: a.uuid.clone(), name: a.name.clone(), kind }
+        Self { uuid: a.uuid.clone(), name: a.name.clone(), kind, needs_reauth, ownership_verified: a.verified_ownership() }
     }
 }
 
@@ -505,9 +514,11 @@ pub enum Event {
     ImportCandidates { request: u64, instances: Vec<ImportCandidate> },
     InstancesImported { request: u64, instances: Vec<ImportedSummary>, errors: Vec<ImportIssue> },
     ModpackUpdate { request: u64, instance: String, update: Option<ModpackUpdate> },
-    Accounts { request: u64, accounts: Vec<AccountSummary>, default: Option<String> },
+    Accounts { request: u64, accounts: Vec<AccountSummary>, default: Option<String>, offline_allowed: bool },
     DeviceCode { request: u64, user_code: String, verification_uri: String, message: String },
     AccountAdded { request: u64, account: AccountSummary },
+    /// This account must be signed in interactively again. `launched` says whether the game still started with its current valid token.
+    AuthRequired { request: u64, account: String, name: String, reason: String, launched: bool },
     /// `selected` maps account uuid to skin id. `message` is a short user-visible result for library edits.
     Skins { request: u64, skins: Vec<SkinSummary>, selected: std::collections::HashMap<String, String>, #[serde(skip_serializing_if = "Option::is_none")] message: Option<String> },
     /// `rgba` is base64 of `width` x `height` RGBA8 pixels; empty when the skin couldn't be read.
@@ -519,7 +530,7 @@ pub enum Event {
     GameExited { request: u64, code: Option<i32> },
     /// `themes_dir` is where user theme files live (created if missing).
     /// `curseforge` is false in a build without a CurseForge API key (and no key configured).
-    Config { request: u64, theme: Option<String>, on_launch: OnLaunch, animation_ms: u32, instances_sort: InstancesSort, check_updates: bool, update_channel: Channel, themes_dir: PathBuf, root: PathBuf, demo: bool, curseforge: bool },
+    Config { request: u64, theme: Option<String>, on_launch: OnLaunch, animation_ms: u32, instances_sort: InstancesSort, check_updates: bool, update_channel: Channel, themes_dir: PathBuf, root: PathBuf, demo: bool, curseforge: bool, msa: bool },
     /// Launcher self-update state; `request` is 0 for background checks.
     LauncherUpdate {
         request: u64,
@@ -592,7 +603,8 @@ pub enum Event {
     /// Files request `request` waits for: CurseForge won't let launchers download them, so the user downloads each
     /// from its `page_url` into one of `folders`. Sent again whenever one is found (`found`).
     BlockedFiles { request: u64, files: Vec<BlockedFile>, folders: Vec<PathBuf> },
-    Error { request: u64, message: String },
+    /// `kind` is a stable machine-readable auth error code when the failure came from Microsoft sign-in/refresh.
+    Error { request: u64, message: String, #[serde(skip_serializing_if = "Option::is_none")] kind: Option<String> },
 }
 
 impl Command {
@@ -601,6 +613,7 @@ impl Command {
         matches!(
             self,
             Command::CreateInstance { .. }
+                | Command::LoginMicrosoft { .. }
                 | Command::Launch { .. }
                 | Command::InstallContent { .. }
                 | Command::RemoveContent { .. }
@@ -701,7 +714,7 @@ impl Host {
         let command = match serde_json::from_str::<Command>(json) {
             Ok(c) => c,
             Err(e) => {
-                sink.emit(Event::Error { request, message: format!("bad command: {e}") });
+                sink.emit(Event::Error { request, message: format!("bad command: {e}"), kind: None });
                 return request;
             }
         };
@@ -713,8 +726,16 @@ impl Host {
             let _operation = operation;
             if let Err(e) = run(&core, &sink, &watches, request, command).await {
                 let message = format!("{e:#}");
-                core.record_error("command", &message);
-                sink.emit(Event::Error { request, message });
+                let auth_error = e.downcast_ref::<crate::auth::AuthError>();
+                let diagnostic = if let Some(err) = auth_error {
+                    let status = err.status().map(|status| format!(", status={status}")).unwrap_or_default();
+                    format!("{message}\nauth error: kind={}{status}", err.kind().as_str())
+                } else {
+                    message.clone()
+                };
+                core.record_error("command", diagnostic);
+                let kind = auth_error.map(|err| err.kind().as_str().to_string());
+                sink.emit(Event::Error { request, message, kind });
             }
         });
         request
@@ -764,13 +785,15 @@ async fn run(core: &Arc<Core>, sink: &Sink, watches: &Watches, request: u64, com
         }
         Command::ListAccounts => {
             let store = core.accounts()?;
+            let offline_allowed = crate::auth::offline_accounts_allowed(&store, core.is_demo());
             let accounts = store.accounts.iter().map(AccountSummary::from).collect();
-            sink.emit(Event::Accounts { request, accounts, default: store.default });
+            sink.emit(Event::Accounts { request, accounts, default: store.default, offline_allowed });
         }
-        Command::LoginMicrosoft => {
+        Command::LoginMicrosoft { account: replace_account } => {
+            let code_sink = sink.clone();
             let account = core
-                .login_microsoft(|code| {
-                    sink.emit(Event::DeviceCode {
+                .login_microsoft_replacing(request, replace_account.as_deref(), move |code| {
+                    code_sink.emit(Event::DeviceCode {
                         request,
                         user_code: code.user_code.clone(),
                         verification_uri: code.verification_uri.clone(),
@@ -779,6 +802,10 @@ async fn run(core: &Arc<Core>, sink: &Sink, watches: &Watches, request: u64, com
                 })
                 .await?;
             sink.emit(Event::AccountAdded { request, account: (&account).into() });
+        }
+        Command::CancelLogin { target } => {
+            core.cancel_login_wait(target).await;
+            sink.emit(Event::Ok { request });
         }
         Command::AddOfflineAccount { name } => {
             let account = core.add_offline(&name).await?;
@@ -840,14 +867,34 @@ async fn run(core: &Arc<Core>, sink: &Sink, watches: &Watches, request: u64, com
                         sink.emit(Event::LaunchCheck { request, instance: check.instance_id.clone(), problems: check.check.problems.clone() });
                         return Ok(());
                     }
+                    if let Some(required) = err.downcast_ref::<crate::auth::ReauthRequired>() {
+                        sink.emit(Event::AuthRequired {
+                            request,
+                            account: required.account.clone(),
+                            name: required.name.clone(),
+                            reason: required.reason.clone(),
+                            launched: false,
+                        });
+                        return Ok(());
+                    }
                     return Err(err);
                 }
             };
             let mut launched = launched;
+            let auth_required = launched.auth_required.clone();
             core.note_game_started();
             // Stats are a nicety: failing to write them never fails the launch.
             let _ = core.record_play(&instance, None);
             sink.emit(Event::Launched { request, pid: launched.child.id(), timings: launched.timings });
+            if let Some(required) = auth_required {
+                sink.emit(Event::AuthRequired {
+                    request,
+                    account: required.account,
+                    name: required.name,
+                    reason: required.reason,
+                    launched: true,
+                });
+            }
             let (sink, core) = (sink.clone(), core.clone());
             tokio::task::spawn_blocking(move || {
                 let started = Instant::now();
@@ -1169,7 +1216,7 @@ fn emit_config(sink: &Sink, core: &Core, request: u64, config: crate::core::Conf
     let themes_dir = core.paths.root.join("themes");
     let _ = std::fs::create_dir_all(&themes_dir);
     let root = std::path::absolute(&core.paths.root).unwrap_or_else(|_| core.paths.root.clone());
-    sink.emit(Event::Config { request, theme: config.theme, on_launch: config.on_launch, animation_ms: config.animation_ms, instances_sort: config.instances_sort, check_updates: config.check_updates, update_channel: core.update_channel(), themes_dir, root, demo: core.is_demo(), curseforge: core.curseforge_available() });
+    sink.emit(Event::Config { request, theme: config.theme, on_launch: config.on_launch, animation_ms: config.animation_ms, instances_sort: config.instances_sort, check_updates: config.check_updates, update_channel: core.update_channel(), themes_dir, root, demo: core.is_demo(), curseforge: core.curseforge_available(), msa: core.msa_available() });
 }
 
 /// Startup tidy-up, then the automatic check: at start and whenever the channel's interval has passed (hourly on
@@ -1208,7 +1255,7 @@ async fn run_update_check(core: &Arc<Core>, sink: &Sink, request: u64) {
             status.message = Some(AlreadyChecking.to_string());
             sink.emit(Event::LauncherUpdate { request, status });
         }
-        Err(e) => sink.emit(Event::Error { request, message: format!("{e:#}") }),
+        Err(e) => sink.emit(Event::Error { request, message: format!("{e:#}"), kind: None }),
     }
 }
 

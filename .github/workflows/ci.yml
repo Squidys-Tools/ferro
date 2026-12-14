@@ -65,6 +65,8 @@ jobs:
           # Compiled into ferro.dll and ferro.exe. Empty for forks and PRs without the secret: the build then simply
           # has no CurseForge.
           CURSEFORGE_API_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
+          # Compiled in as the Microsoft public-client application id. Empty means sign-in is unavailable in that build.
+          FERRO_MSA_CLIENT_ID: ${{ secrets.MSA_CLIENT_ID }}
 
       - name: Odin UI tests
         run: odin test ui -out:target/odin-tests.exe

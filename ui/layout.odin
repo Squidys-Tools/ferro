@@ -624,6 +624,8 @@ draw_dialog :: proc(W, H: f32) {
 	case .Report_Problem: w, h = min(W - 80 * s, 820 * s), min(H - 80 * s, 660 * s)
 	case .Launch_Check: w, h = min(W - 80 * s, 760 * s), min(H - 80 * s, 560 * s)
 	case .Blocked: w, h = min(W - 80 * s, 760 * s), min(H - 80 * s, 244 * s + 4 * fonts.body.height + 68 * s * f32(max(1, len(app.blocked.files))))
+	case .Sign_In: w, h = min(W - 80 * s, 620 * s), min(H - 80 * s, 330 * s)
+	case .Reauth: w, h = min(W - 80 * s, 640 * s), min(H - 80 * s, 330 * s)
 	}
 	panel := Rect{(W - w) / 2, (H - h) / 2, w, h}
 	if app.dialog.kind == .Blocked {
@@ -631,6 +633,12 @@ draw_dialog :: proc(W, H: f32) {
 		// back) and a stray click outside does nothing.
 		if ui.escape {
 			hide_blocked()
+			return
+		}
+	} else if app.dialog.kind == .Sign_In {
+		// Closing the dialog is cancelling the operation; a click outside alone never hides an active sign-in.
+		if ui.escape {
+			cancel_microsoft_signin()
 			return
 		}
 	} else if ui.escape || (ui.mouse_pressed && !contains(panel, ui.mouse)) {
@@ -650,6 +658,10 @@ draw_dialog :: proc(W, H: f32) {
 		dialog_launch_check(inner)
 	case .Blocked:
 		dialog_blocked(inner)
+	case .Sign_In:
+		dialog_sign_in(inner)
+	case .Reauth:
+		dialog_reauth(inner)
 	case .Rename_Skin:
 		dialog_rename_skin(inner)
 	case .Delete_Skin:
@@ -831,6 +843,86 @@ draw_dialog :: proc(W, H: f32) {
 
 // ---------------------------------------------------------------------------------------------------------------
 // Shared pieces
+
+// Microsoft sign-in in progress. The browser/PKCE flow may finish by itself; the device code remains visible as
+// the manual path, and Cancel stops both in the core.
+dialog_sign_in :: proc(inner: Rect) {
+	g, t, fonts, s := &app.gfx, &app.theme, &app.fonts, ui.scale
+	c := &t.colors
+	page_title("Sign in with Microsoft", inner)
+	y := inner.y + fonts.title.height + 18 * s
+	intro := "A browser window may open for Microsoft sign-in. You can also open the device page and enter this code; whichever sign-in finishes first is used."
+	for line in wrap_text(&fonts.body, intro, inner.w, 3) {
+		muted(line, inner.x, y)
+		y += fonts.body.height + 2 * s
+	}
+	y += 16 * s
+	if app.device_code != "" {
+		code_w := text_width(&fonts.mono, app.device_code)
+		draw_slot(g, .Input, {inner.x, y, inner.w, 54 * s})
+		draw_text(g, &fonts.mono, app.device_code, inner.x + (inner.w - code_w) / 2, y + (54 * s - fonts.mono.height) / 2, c.text)
+		y += 54 * s + 12 * s
+		muted("The code expires if sign-in is left unfinished.", inner.x, y)
+	} else {
+		muted("Talking to Microsoft...", inner.x, y + 10 * s)
+	}
+
+	by := inner.y + inner.h - 42 * s
+	bx := inner.x + inner.w
+	bw := f32(120 * s)
+	bx -= bw
+	if button(g, fonts, t, "Cancelling..." if app.msa_cancel != 0 else "Cancel", {bx, by, bw, 42 * s}, .Ghost, "", nil, true, "button:signin-cancel") {
+		cancel_microsoft_signin()
+	}
+	if app.device_code != "" {
+		bw = 104 * s
+		bx -= bw + 8 * s
+		if button(g, fonts, t, "Copy", {bx, by, bw, 42 * s}, .Secondary, "", nil, true, "button:signin-copy") {
+			if copy_to_clipboard(app.device_code) {
+				set_status("Copied sign-in code")
+			} else {
+				replace(&app.error, "Couldn't copy the sign-in code")
+			}
+		}
+		bw = 128 * s
+		bx -= bw + 8 * s
+		if button(g, fonts, t, "Open page", {bx, by, bw, 42 * s}, .Primary, "", Icon.External, true, "button:signin-open") {
+			open_path(app.device_uri)
+		}
+	}
+}
+
+// Prompt for an account whose refresh token is revoked or belongs to another application. `auth_launched`
+// distinguishes a stopped launch from a game that is already running on its still-valid Minecraft token.
+dialog_reauth :: proc(inner: Rect) {
+	g, t, fonts, s := &app.gfx, &app.theme, &app.fonts, ui.scale
+	c := &t.colors
+	page_title("Sign in again", inner)
+	y := inner.y + fonts.title.height + 18 * s
+	draw_text(g, &fonts.strong, fit_text(&fonts.strong, concat({app.dialog.title, " needs Microsoft sign-in again"}), inner.w), inner.x, y, c.text)
+	y += fonts.strong.height + 10 * s
+	if app.dialog.detail != "" {
+		for line in wrap_text(&fonts.body, app.dialog.detail, inner.w, 3) {
+			muted(line, inner.x, y)
+			y += fonts.body.height + 2 * s
+		}
+	}
+	y += 8 * s
+	state := "Minecraft is running with its current token. Sign in again before the next launch." if app.dialog.auth_launched else "This launch was stopped. Sign in again, then launch it again."
+	for line in wrap_text(&fonts.body, state, inner.w, 2) {
+		muted(line, inner.x, y)
+		y += fonts.body.height + 2 * s
+	}
+
+	by := inner.y + inner.h - 42 * s
+	if button(g, fonts, t, "Sign in again", {inner.x + inner.w - 154 * s, by, 154 * s, 42 * s}, .Primary, "", nil, true, "button:reauth-signin") {
+		account := strings.clone(app.dialog.account, context.temp_allocator)
+		start_microsoft_signin(account)
+	}
+	if button(g, fonts, t, "Later", {inner.x + inner.w - 252 * s, by, 86 * s, 42 * s}, .Ghost, "", nil, true, "button:reauth-later") {
+		close_dialog()
+	}
+}
 
 // CurseForge files that need a manual download. Ferro never downloads them itself: it opens each file's page, and
 // the core picks a file up from the watched folder once its name, size and fingerprint match.

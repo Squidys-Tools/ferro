@@ -84,6 +84,9 @@ App :: struct {
 	device_code:     string,
 	device_uri:      string,
 	msa_request:     u64,
+	msa_cancel:      u64,
+	msa:             bool, // this build/config has a Microsoft application id (demo data uses a fake one)
+	offline_allowed: bool, // a currently stored Microsoft account has verified Minecraft ownership
 	on_launch:       On_Launch,
 	config_loaded:   bool,
 	// content and Modrinth

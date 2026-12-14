@@ -36,6 +36,8 @@ pub mod skins;
 pub mod source;
 pub mod update_key;
 pub mod updater;
+#[cfg(test)]
+mod testutil;
 mod win;
 
 pub use crate::core::Core;
