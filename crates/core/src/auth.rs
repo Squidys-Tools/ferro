@@ -154,11 +154,12 @@ impl Account {
 
     /// Whether this install has proof that this Microsoft account can play Minecraft.
     /// A missing verification timestamp on an account without an application id means it was written by the old
-    /// sign-in flow, which only completed after the Java profile existed. Demo sign-ins are local fixtures and never count.
+    /// sign-in flow, which only completed after the Java profile existed. Demo sign-ins are local fixtures and never count,
+    /// and neither does an account that must sign in again (revoked token or a different application id).
     pub fn verified_ownership(&self) -> bool {
         match &self.kind {
-            AccountKind::Microsoft { ownership_verified, client_id, .. } => {
-                client_id.as_deref() != Some("demo") && (ownership_verified.is_some() || client_id.is_none())
+            AccountKind::Microsoft { ownership_verified, client_id, needs_reauth, .. } => {
+                !needs_reauth && client_id.as_deref() != Some("demo") && (ownership_verified.is_some() || client_id.is_none())
             }
             AccountKind::Offline => false,
         }
@@ -347,6 +348,16 @@ impl AuthErrorKind {
             Self::Malformed => "malformed",
             Self::Http => "http",
         }
+    }
+
+    /// Outages that say nothing about the account, so a still-valid Minecraft token may keep launching.
+    pub(crate) fn is_transient(self) -> bool {
+        matches!(self, Self::Network | Self::ServiceUnavailable | Self::RateLimited)
+    }
+
+    /// Answers that prove the account can no longer play, so its ownership verification is withdrawn.
+    pub(crate) fn revokes_ownership(self) -> bool {
+        matches!(self, Self::NoEntitlement | Self::Banned)
     }
 }
 
@@ -849,16 +860,19 @@ async fn write_loop_response(stream: &mut tokio::net::TcpStream, title: &str, me
 }
 
 async fn redeem_auth_code(http: &reqwest::Client, endpoints: &AuthEndpoints, client_id: &str, redirect_uri: &str, code: &str, verifier: &str) -> Result<MsToken, AuthError> {
-    let resp = send_with_retry("Microsoft sign-in", || {
-        http.post(&endpoints.token).form(&[
+    // Authorization codes are single-use, so a retry after a 5xx would only turn the outage into invalid_grant.
+    let resp = http
+        .post(&endpoints.token)
+        .form(&[
             ("grant_type", "authorization_code"),
             ("client_id", client_id),
             ("redirect_uri", redirect_uri),
             ("code", code),
             ("code_verifier", verifier),
         ])
-    })
-    .await?;
+        .send()
+        .await
+        .map_err(|e| AuthError::network("Microsoft sign-in", e))?;
     ms_token_from_response("Microsoft sign-in", resp).await
 }
 
@@ -1174,6 +1188,36 @@ mod tests {
         let shown = err.to_string();
         assert!(shown.contains("not been approved by Mojang"), "{shown}");
         assert!(shown.contains("Invalid app registration"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn authorization_code_redemption_is_not_retried_on_5xx() {
+        let server = MockServer::start(|_| Response::text(503, "busy")).await;
+        let endpoints = AuthEndpoints::loopback(server.base());
+        let err = redeem_auth_code(&reqwest::Client::new(), &endpoints, CLIENT_ID, "http://localhost:1", "code", "verifier")
+            .await
+            .expect_err("the outage is reported");
+        assert_eq!(err.kind(), AuthErrorKind::ServiceUnavailable);
+        assert_eq!(server.requests().len(), 1, "a single-use code is sent once");
+    }
+
+    #[test]
+    fn accounts_needing_reauth_do_not_open_the_offline_gate() {
+        let mut store = AccountStore::default();
+        store.upsert(Account {
+            uuid: "0123456789abcdef0123456789abcdef".into(),
+            name: "PlayerOne".into(),
+            kind: AccountKind::Microsoft {
+                refresh_token: "r".into(),
+                access_token: "a".into(),
+                expires_at: now() + 3600,
+                client_id: Some(CLIENT_ID.into()),
+                ownership_verified: Some(now()),
+                needs_reauth: true,
+                reauth_reason: Some("revoked".into()),
+            },
+        });
+        assert!(!offline_accounts_allowed_with(&store, false, false));
     }
 
     #[tokio::test]

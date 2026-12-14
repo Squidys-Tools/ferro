@@ -623,8 +623,15 @@ impl Core {
                                 account.set_microsoft(ms.clone());
                                 persist_account(&mut store, &self.paths, &account)?;
                             }
-                            Err(_) if ms.expires_at > auth::now() + 30 => {}
-                            Err(err) => return Err(err.into()),
+                            Err(err) if err.kind().is_transient() && ms.expires_at > auth::now() + 30 => {}
+                            Err(err) => {
+                                if err.kind().revokes_ownership() {
+                                    ms.ownership_verified = None;
+                                    account.set_microsoft(ms.clone());
+                                    persist_account(&mut store, &self.paths, &account)?;
+                                }
+                                return Err(err.into());
+                            }
                         }
                     }
                     Err(err) if err.kind() == auth::AuthErrorKind::InvalidGrant => {
@@ -2096,6 +2103,31 @@ mod tests {
         assert_eq!(stored.refresh_token, "rotated-refresh", "the rotated token survives the later chain failure");
         assert_eq!(stored.access_token, "old-access", "the old Minecraft token is not overwritten by a failed chain");
         assert_eq!(server.requests().iter().filter(|r| r.path == "/token").count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn lost_ownership_fails_the_launch_and_withdraws_verification() {
+        use crate::testutil::{MockServer, Response};
+        let xbox = r#"{"Token":"t","DisplayClaims":{"xui":[{"uhs":"uhs-1"}]}}"#;
+        let server = MockServer::start(move |req| match req.path.as_str() {
+            "/token" => Response::json(200, r#"{"access_token":"ms-new","refresh_token":"rotated-refresh"}"#),
+            "/xbl" | "/xsts" => Response::json(200, xbox),
+            "/launcher/login" => Response::json(200, r#"{"access_token":"mc-access","expires_in":3600}"#),
+            path if path.starts_with("/entitlements/license") => Response::json(200, r#"{"items":[]}"#),
+            _ => Response::text(404, "not found"),
+        })
+        .await;
+        let account = auth_test_account("old-refresh", "old-access", auth::now() + 120, "client-test");
+        let root = seed_auth_root("lost-ownership", account, "client-test");
+        let endpoints = auth::AuthEndpoints::loopback(server.base());
+        let core = Core::new_with_auth_endpoints(Some(root.clone()), endpoints).unwrap();
+
+        assert!(core.prepare_auth(None).await.is_err(), "a still-valid token must not hide a lost entitlement");
+        let stored = stored_microsoft(&root);
+        assert!(stored.ownership_verified.is_none());
+        let store = AccountStore::load(&Paths { root: root.clone() }).unwrap();
+        assert!(!auth::offline_accounts_allowed_with(&store, false, false), "the offline gate closes once ownership is gone");
         std::fs::remove_dir_all(root).unwrap();
     }
 
