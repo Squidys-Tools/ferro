@@ -4,7 +4,10 @@ package ferro_ui
 // it unique per instance, like the Windows named pipe; TMPDIR is per-user and cleaned by the system).
 // One client at a time, requests answered in order — same shape as control_windows.odin.
 // control_call (shared) hands lines over; control_notify rings the main loop's doorbell.
+// Every accepted connection is peer-verified per the control contract (crates/cli/tests/ui_harness):
+// LOCAL_PEERCRED's uid must match ours, and a non-matching peer is closed before a byte is read.
 
+import "core:c"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -69,9 +72,28 @@ control_serve :: proc() {
 		if client == posix.FD(-1) {
 			continue
 		}
+		if !peer_uid_matches(client) {
+			posix.close(client)
+			continue
+		}
 		control_session(client)
 		posix.close(client)
 	}
+}
+
+// LOCAL_PEERCRED fills an xucred: cr_version (u32) then cr_uid at offset 4. SOL_LOCAL is 0 and
+// LOCAL_PEERCRED is 1 on darwin — not in the posix bindings' Sock_Option enum, hence the raw casts.
+// A failed query refuses the connection: better a broken test harness than an unverified peer.
+peer_uid_matches :: proc(client: posix.FD) -> bool {
+	LOCAL_PEERCRED :: posix.Sock_Option(0x001)
+	SOL_LOCAL :: c.int(0)
+	cred: [64]u8
+	len := posix.socklen_t(len(cred))
+	if posix.getsockopt(client, SOL_LOCAL, LOCAL_PEERCRED, &cred[0], &len) != .OK {
+		return false
+	}
+	uid := u32(cred[4]) | u32(cred[5]) << 8 | u32(cred[6]) << 16 | u32(cred[7]) << 24
+	return uid == u32(posix.getuid())
 }
 
 control_session :: proc(client: posix.FD) {
