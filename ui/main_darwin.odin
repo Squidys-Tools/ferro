@@ -380,20 +380,6 @@ window_class :: proc() -> ObjC.Class {
 	return cls
 }
 
-// A minimal application menu so Cmd+Q (and a proper app menu in the menu bar) exists.
-install_menu_bar :: proc() {
-	// One top-level item whose submenu is the application menu; the empty key equivalent on
-	// the top item keeps it inert while the submenu's Cmd+Q does the work.
-	menu_bar := NS.Menu.alloc()->initWithTitle(NS.AT("ferro"))
-	item := menu_bar->addItemWithTitle(NS.AT("ferro"), nil, NS.AT(""))
-	app_menu := NS.Menu.alloc()->initWithTitle(NS.AT("ferro"))
-	app_menu->addItemWithTitle(NS.AT("Quit ferro"), intrinsics.objc_find_selector("terminate:"), NS.AT("q"))
-	item->setSubmenu(app_menu)
-	app_menu->release()
-	NS.Application.sharedApplication()->setMainMenu(menu_bar)
-	menu_bar->release()
-}
-
 main :: proc() {
 	update_probe()
 	perf_init()
@@ -405,8 +391,18 @@ main :: proc() {
 
 	delegate := NS.application_delegate_register_and_alloc(
 		{
+			applicationShouldTerminate = proc(sender: ^NS.Application) -> NS.ApplicationTerminateReply {
+				// External quit requests (Dock menu, AppleScript quit, Cmd+Q forwarded by the system)
+				// take the same clean exit path as the menu's Quit and the window close button: the
+				// runloop epilogue closes the core and unlinks the control socket. Cancel + drive the
+				// loop exit rather than terminate:'s synchronous exit(), which would strand the socket.
+				request_quit()
+				return .Cancel
+			},
 			applicationWillTerminate = proc(notification: ^NS.Notification) {
+				// Belt and braces: a hard terminate: that ignores the Cancel still cleans up first.
 				core_close(&app.core)
+				control_stop()
 			},
 			applicationShouldHandleReopenHasVisibleWindows = proc(sender: ^NS.Application, has_visible: bool) -> bool {
 				// Dock click with the window hidden (game mode): restore the launcher.
@@ -426,7 +422,6 @@ main :: proc() {
 	if delegate != nil {
 		nsapp->setDelegate(cast(^NS.ApplicationDelegate)delegate)
 	}
-	install_menu_bar()
 
 	style := NS.WindowStyleMask{.Titled, .Closable, .Miniaturizable, .Resizable, .FullSizeContentView}
 	wobj := ObjC.class_createInstance(window_class(), 0)
@@ -468,6 +463,9 @@ main :: proc() {
 	types := NS.Array.arrayWithObject(cast(ObjC.id)NS.AT("NSFilenamesPboardType"))
 	view->registerForDraggedTypes(types)
 
+	// The menu bar needs the window to exist: the Window menu's items target it directly.
+	menu_install()
+
 	control_start()
 
 	if !gfx_init(&app.gfx, gfx_target()) {
@@ -504,8 +502,10 @@ main :: proc() {
 	wdelegate := NS.window_delegate_register_and_alloc(
 		{
 			windowWillClose = proc(notification: ^NS.Notification) {
-				should_quit = true
-				ring_doorbell()
+				// Closing ferro's only window quits the launcher — the Windows close semantics:
+				// no confirmation even while a game runs (the game is its own process and keeps
+				// running; the Settings page's "When the game starts" help says as much).
+				request_quit()
 			},
 			windowDidResize = proc(notification: ^NS.Notification) {
 				// The WM_SIZE equivalent: render inline. Notifications arrive on the main thread
@@ -576,12 +576,26 @@ main :: proc() {
 			if event == nil {
 				break
 			}
-			if event->type() == .ApplicationDefined {
-				sync.atomic_store(&wake_pending, 0)
-			} else {
+			if event->type() != .ApplicationDefined {
 				nsapp->sendEvent(event)
 			}
 		}
+
+		// Reset the doorbell latch after the drain, never before it. The latch only suppresses
+		// duplicate posts while one is still queued, and every wake source also sets its own
+		// atomic condition flag (control_wake, theme_changed_wake), checked below regardless of
+		// how the iteration was entered — so losing the doorbell event itself costs nothing as
+		// long as the latch is consistent. Two failure shapes are covered by this placement:
+		//   * a doorbell consumed by a nested event loop (window drag, modal file panel) never
+		//     reaches this drain: the latch must not stay set, or every later ring is suppressed
+		//     and control requests stall until real input happens to wake the loop;
+		//   * clearing the latch BEFORE the drain (the tempting fix for the above) inverts the
+		//     race: a ring landing mid-drain posts an event the drain consumes, after which the
+		//     latch is still set — so a second ring after the drain is suppressed while no
+		//     doorbell remains queued, a lost wakeup. After the drain there is no such window:
+		//     either a doorbell is still queued (it wakes the blocking wait below) or the latch
+		//     is clear and the next ring posts one.
+		sync.atomic_store(&wake_pending, 0)
 
 		for event in core_poll(&app.core) {
 			handle_event(event)
@@ -618,18 +632,29 @@ main :: proc() {
 		} else {
 			until = NS.Date.distantFuture()
 		}
+		// Never block when quitting: the doorbell posted for the quit may already have been
+		// consumed inside this iteration's drain (it is posted from within sendEvent when the
+		// quit arrives as a key equivalent), and distantFuture would then sleep until some
+		// unrelated event happens along — the 6-second quit delay. should_quit is only
+		// re-evaluated at the loop top, so the wait must be skipped explicitly.
+		if should_quit {
+			inner_pool->drain()
+			continue
+		}
 		event := nsapp->nextEventMatchingMask(NS.EventMaskAny, until, NS.DefaultRunLoopMode, true)
 		if event != nil {
-			if event->type() == .ApplicationDefined {
-				sync.atomic_store(&wake_pending, 0)
-			} else {
+			if event->type() != .ApplicationDefined {
 				nsapp->sendEvent(event)
 			}
 		}
 		inner_pool->drain()
 	}
 
-	core_close(&app.core)
+	// The control endpoint is the UI's: it dies with the loop, so unlink it before the core's
+	// shutdown. Host::drop waits up to 10 s (tokio shutdown_timeout) for unabortable blocking
+	// tasks — with a game running, its exit watcher waits in waitpid until the timeout — and
+	// leaving the socket file for those seconds would resurrect the stale-endpoint bug.
 	control_stop()
+	core_close(&app.core)
 	pool->drain()
 }

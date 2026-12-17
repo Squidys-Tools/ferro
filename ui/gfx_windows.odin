@@ -348,3 +348,8 @@ OCCLUDED_TIMER :: 3
 gfx_capture_request :: proc(path: string) -> bool {
 	return false
 }
+
+// Never observed on Windows: the op fails in gfx_capture_request, so no capture is ever pending.
+gfx_capture_status :: proc() -> Capture_Status {
+	return .Done
+}

@@ -15,6 +15,14 @@ Quad :: struct {
 
 NO_CLIP :: [4]f32{-1e9, -1e9, 1e9, 1e9}
 
+// The state of a framebuffer capture queued through gfx_capture_request, for the control socket's
+// capture reply. Pending: queued or not yet consumable (no drawable); Done/Failed: the write completed.
+Capture_Status :: enum {
+	Pending,
+	Done,
+	Failed,
+}
+
 // Every quad goes through here so it picks up the current clip rectangle.
 push_quad :: proc(g: ^Gfx, q: Quad) {
 	q := q
