@@ -7,6 +7,14 @@
 #
 # Set the repository variable PAUSE_NIGHTLY=true to pause scheduled nightlies. A manual run with
 # force=true builds even when nothing changed or the gap has not passed.
+#
+# Job graph: resolve decides the version/tag, then build-windows and build-macos build in parallel
+# (each stamps the same nightly version into Cargo.toml — deterministic from the resolve outputs),
+# then one sign job hashes every platform artifact into a single SHA256SUMS and signs it, and
+# publish attaches everything to the draft-then-published prerelease. The sign job runs on Windows
+# because ferro-core (and with it ferro-sign) only compiles on Windows and macOS — the sys facade
+# has no Linux implementation — and Windows keeps the checksum byte format identical to the steps
+# this workflow has always run.
 name: Nightly
 
 on:
@@ -33,6 +41,11 @@ env:
   # build time after its tick, so the tick 6 hours later must still count as due.
   MIN_GAP_MINUTES: "330"
   KEEP_NIGHTLIES: "30"
+  # crates/installer (Win32 installer) and crates/shaderc (D3DCompiler shim) are
+  # Windows-only; there is no per-platform default-members in cargo, so list what
+  # macOS builds explicitly. ferro-sign is pure Rust and portable.
+  MACOS_PACKAGES: -p ferro-core -p ferro-ffi -p ferro-cli -p ferro-sign
+  MACOS_TARGET: aarch64-apple-darwin
 
 jobs:
   resolve:
@@ -91,20 +104,12 @@ jobs:
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           echo "Nightly due: $due ($version at $sha)" >> "$GITHUB_STEP_SUMMARY"
 
-  build:
+  build-windows:
     needs: resolve
     if: needs.resolve.outputs.due == 'true'
     runs-on: windows-2025
     timeout-minutes: 90
     steps:
-      # Installed launchers only install releases whose SHA256SUMS is signed; never publish one that isn't.
-      - name: Require the update signing key
-        shell: pwsh
-        env:
-          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-        run: |
-          if (-not $env:UPDATE_SIGNING_KEY) { throw "The UPDATE_SIGNING_KEY secret is not set; refusing to build an unsigned nightly" }
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve.outputs.sha }}
@@ -166,9 +171,136 @@ jobs:
       - name: Odin UI tests
         run: odin test ui -out:target/odin-tests.exe
 
-      - name: Checksums
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-windows
+          path: |
+            dist/*.zip
+            dist/*-setup.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  build-macos:
+    needs: resolve
+    if: needs.resolve.outputs.due == 'true'
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Rust toolchain (aarch64-apple-darwin)
+        run: |
+          rustup toolchain install stable-aarch64-apple-darwin --profile minimal --component clippy
+          rustup default stable-aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: nightly
+
+      - name: Odin
+        run: |
+          mkdir -p "$RUNNER_TEMP/odin"
+          gh release download "$ODIN_RELEASE" --repo odin-lang/Odin --pattern "odin-macos-arm64-*.tar.gz" --output "$RUNNER_TEMP/odin.tar.gz"
+          tar -xzf "$RUNNER_TEMP/odin.tar.gz" -C "$RUNNER_TEMP/odin"
+          odin_bin="$(find "$RUNNER_TEMP/odin" -type f -name odin | head -n 1)"
+          if [ -z "$odin_bin" ]; then echo "odin binary not found in $ODIN_RELEASE" >&2; exit 1; fi
+          chmod +x "$odin_bin"
+          dirname "$odin_bin" >> "$GITHUB_PATH"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Stamp nightly version
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          # The same substitution the Windows job's PowerShell step performs; the sed range mirrors
+          # the version lookup in scripts/release-macos.sh exactly.
+          sed -i '' -e '/^\[workspace\.package\]/,/^\[/ s/^version = "[^"]*"/version = "'"$VERSION"'"/' Cargo.toml
+          stamped="$(sed -n '/\[workspace\.package\]/,/^\[/ s/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "$stamped" != "$VERSION" ]; then echo "workspace version not stamped in Cargo.toml (got: $stamped)" >&2; exit 1; fi
+
+      - name: Clippy
+        run: cargo clippy $MACOS_PACKAGES --target "$MACOS_TARGET" -- -D warnings
+
+      - name: Tests
+        run: cargo test $MACOS_PACKAGES --target "$MACOS_TARGET"
+
+      - name: Release build (ferro.app zip)
+        run: scripts/release-macos.sh
+        env:
+          # Compiled into libferro.dylib and ferro. Empty for forks and PRs without the secret: the build then simply
+          # has no CurseForge.
+          CURSEFORGE_API_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
+          # Compiled in as the Microsoft public-client application id. Empty means sign-in is unavailable in that build.
+          FERRO_MSA_CLIENT_ID: ${{ secrets.MSA_CLIENT_ID }}
+
+      # Runs after the release build because compiling the ui package needs the
+      # offline-compiled shader blobs in ui/.generated (same dependency as on Windows).
+      - name: Odin UI tests
+        run: odin test ui -out:target/odin-tests.exe
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-macos
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    needs: [resolve, build-windows, build-macos]
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      # Installed launchers only install releases whose SHA256SUMS is signed; never publish one that isn't.
+      - name: Require the update signing key
+        shell: pwsh
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if (-not $env:UPDATE_SIGNING_KEY) { throw "The UPDATE_SIGNING_KEY secret is not set; refusing to sign an unsigned nightly" }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Rust toolchain (x86_64-pc-windows-gnu)
         shell: pwsh
         run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          rustup default stable-x86_64-pc-windows-gnu
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            if (Test-Path C:\mingw64\bin\gcc.exe) { "C:\mingw64\bin" | Out-File -Append $env:GITHUB_PATH }
+            elseif (Test-Path C:\msys64\mingw64\bin\gcc.exe) { "C:\msys64\mingw64\bin" | Out-File -Append $env:GITHUB_PATH }
+            else { throw "no MinGW gcc found on the runner" }
+          }
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Own key: the sign job compiles ferro-sign (debug) while build-windows compiles release artifacts,
+          # and both check out the same Cargo.lock — sharing the build jobs' key would thrash both caches.
+          shared-key: nightly-sign
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nightly-windows
+          path: dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nightly-macos
+          path: dist
+
+      - name: Checksums
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          # The sign job has to cover every platform file, so fail here with a clear message when a platform artifact is missing.
+          foreach ($expected in "ferro-${env:VERSION}-windows-x64.zip", "ferro-${env:VERSION}-macos-arm64.zip", "ferro-${env:VERSION}-setup.exe") {
+            if (-not (Test-Path (Join-Path dist $expected))) { throw "missing expected release file: $expected" }
+          }
           $files = Get-ChildItem dist -File | Where-Object { $_.Name -like "*.zip" -or $_.Name -like "*-setup.exe" }
           if (-not $files) { throw "no release files in dist" }
           $lines = $files | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name }
@@ -195,7 +327,7 @@ jobs:
           retention-days: 1
 
   publish:
-    needs: [resolve, build]
+    needs: [resolve, sign]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
