@@ -17,6 +17,7 @@ package ferro_ui
 import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
+import posix "core:sys/posix"
 import "core:strings"
 import "core:sync"
 import "core:thread"
@@ -395,6 +396,13 @@ install_menu_bar :: proc() {
 }
 
 main :: proc() {
+	// SIGPIPE must never terminate the process: the control socket is a session protocol, and a
+	// client that disconnects before reading a reply would otherwise kill the whole launcher on
+	// the server's next write (unix sockets raise SIGPIPE; Windows named pipes just fail the write,
+	// which the shared code already handles). The Rust runtime ignores SIGPIPE for the same reason
+	// in every Rust program, but ferro-ui is an Odin executable loading the core as a library, so
+	// nothing else covers it. Ignoring it turns the write into a plain EPIPE error instead.
+	posix.sigignore(.SIGPIPE)
 	update_probe()
 	perf_init()
 	perf_event("main")
