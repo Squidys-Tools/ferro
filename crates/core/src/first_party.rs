@@ -1057,5 +1057,78 @@ mod tests {
         };
         assert_eq!(err.kind(), AuthErrorKind::InvalidGrant);
     }
+
+    /// NOT a unit test — a live probe against the real Microsoft endpoints, run manually with:
+    ///   FERRO_LIVE_AUTH_PROBE=1 cargo test -p ferro-core live_first_party_probe -- --ignored --nocapture
+    /// Steps 1-2 of the first-party chain (device authenticate, sisu authenticate) need no user account,
+    /// so they can validate the signature scheme against production before any human signs in. A 401/403
+    /// with a signature complaint means the wire layout is wrong; success proves device key generation,
+    /// signing, server-clock threading and the sisu request shape end to end.
+    #[tokio::test]
+    #[ignore]
+    async fn live_first_party_probe() {
+        if std::env::var("FERRO_LIVE_AUTH_PROBE").ok().as_deref() != Some("1") {
+            return;
+        }
+        let http = reqwest::Client::new();
+        let endpoints = AuthEndpoints::default();
+        let (root, paths) = temp_paths("live-probe");
+        let (key, mut store) = device_key(&paths).expect("device key");
+        let mut clock = ServerClock::new();
+
+        let device = match device_token(&http, &endpoints, &key, &mut store, &mut clock, &paths).await {
+            Ok(token) => {
+                eprintln!("[probe] device/authenticate: OK (token len {})", token.len());
+                token
+            }
+            Err(err) => panic!("[probe] device/authenticate FAILED: {err}"),
+        };
+
+        let state = auth::random_urlsafe(24).expect("state");
+        let (_verifier, challenge) = auth::pkce_pair().expect("pkce");
+        let body = json!({
+            "AppId": FIRST_PARTY_CLIENT_ID,
+            "DeviceToken": device,
+            "Offers": [FIRST_PARTY_SCOPE],
+            "Query": {
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "state": state,
+                "prompt": "select_account",
+            },
+            "RedirectUri": FIRST_PARTY_REDIRECT,
+            "Sandbox": "RETAIL",
+            "TokenType": "code",
+            "TitleId": "1794566092",
+        });
+        match send_signed(&http, &key.signing, &mut clock, &endpoints.xbox_sisu_authenticate, body, true, "probe sisu").await {
+            Ok(resp) => {
+                let session = resp.headers().get("X-SessionId").and_then(|v| v.to_str().ok().map(str::to_string));
+                let status = resp.status().as_u16();
+                let text = resp.text().await.unwrap_or_default();
+                eprintln!("[probe] sisu/authenticate: HTTP {status}, session id present: {}", session.is_some());
+                assert!((200..300).contains(&status), "sisu/authenticate HTTP {status}: {text}");
+                assert!(session.is_some(), "no X-SessionId header: {text}");
+                let value: serde_json::Value = serde_json::from_str(&text).expect("sisu json");
+                let redirect = value
+                    .get("MsaOAuthRedirect")
+                    .or_else(|| value.get("MsaOauthRedirect"))
+                    .and_then(|v| v.as_str())
+                    .expect("no MsaOAuthRedirect in sisu response")
+                    .to_string();
+                eprintln!("[probe] MsaOAuthRedirect: {redirect}");
+                assert!(redirect.contains("login.live.com"), "unexpected redirect host: {redirect}");
+
+                // The redirect must be a real, loadable sign-in page (a 4xx here means the flow dies in the browser).
+                let page = http.get(&redirect).send().await.expect("redirect page fetch");
+                eprintln!("[probe] redirect page: HTTP {}", page.status().as_u16());
+                assert!(page.status().is_success() || page.status().is_redirection(), "sign-in page failed to load: HTTP {}", page.status().as_u16());
+                eprintln!("[probe] ALL LIVE CHECKS PASSED — signature scheme is accepted by production Xbox services");
+            }
+            Err(err) => panic!("[probe] sisu/authenticate FAILED: {err}"),
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
+
 
