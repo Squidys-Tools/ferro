@@ -1635,7 +1635,7 @@ mod tests {
         store.upsert(offline("Dev"));
         store.save(&paths).unwrap();
 
-        std::fs::set_permissions(paths.accounts(), std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(paths.accounts(), std::fs::Permissions::from_mode(0o000)).unwrap();
         assert!(AccountStore::load(&paths).is_err(), "a transient read failure must propagate rather than masquerade as no accounts");
         std::fs::set_permissions(paths.accounts(), std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(AccountStore::load(&paths).unwrap().accounts.len(), 1, "the original store was not overwritten");

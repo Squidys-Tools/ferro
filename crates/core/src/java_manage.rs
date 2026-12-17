@@ -24,6 +24,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
+// ---------------------------------------------------------------------------------------------------------------
+// The platform Java layout (executable names, runtime bundle shape, CDS location) lives in `crate::java` —
+// the canonical layout API this module consumes.
+
+
 use crate::gc::CleanReport;
 use crate::instance::{self, Instance};
 use crate::java;
@@ -80,8 +85,13 @@ pub struct DetectionInput {
     /// `(home, vendor)` pairs read from the registry (or the demo stand-ins for registry entries).
     /// Windows-only in practice; the label is built from the vendor name.
     pub registry_homes: Vec<(PathBuf, String)>,
-    /// `(home, label)` pairs from other platform sources — macOS `/usr/libexec/java_home -V` and the
-    /// JavaVirtualMachines directories. The label is the source exactly as shown.
+    /// macOS-shaped scan roots: directories whose children are JDK bundles with a `Contents/Home`, like
+    /// `/Library/Java/JavaVirtualMachines` or Homebrew's `libexec`. The label is the display source.
+    /// Injecting the roots (rather than scanning inside `detect`) keeps detection testable and lets the
+    /// demo root exercise the real scan paths without touching the host machine.
+    pub jvm_roots: Vec<(PathBuf, String)>,
+    /// `(home, label)` pairs already resolved to homes by a platform source — macOS `/usr/libexec/java_home -V`.
+    /// The label is the source exactly as shown.
     pub sourced_homes: Vec<(PathBuf, String)>,
     pub common_roots: Vec<PathBuf>,
     /// Explicit executable paths, e.g. an instance's custom Java. The string is the source label.
@@ -128,19 +138,21 @@ fn release_info(home: &Path) -> ReleaseInfo {
 }
 
 /// Accepts an install home, a `bin` directory, or a java executable path, and returns the home. `.jdk` bundles
-/// on macOS (`<name>.jdk` or their `Contents`) resolve to the home inside them.
+/// (`<name>.jdk` or their `Contents`) resolve to the home inside them — that shape is a property of the data,
+/// so it resolves the same on every host and the scanner can be exercised in tests anywhere.
 fn java_home(path: &Path) -> PathBuf {
     let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     if java::is_java_exe_name(&name) {
         return path.parent().and_then(Path::parent).unwrap_or(path).to_path_buf();
     }
+    let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     if name == "bin" {
         return path.parent().unwrap_or(path).to_path_buf();
     }
     if name == "contents" {
         return path.join("Home");
     }
-    if cfg!(target_os = "macos") && path.extension().is_some_and(|e| e == "jdk") {
+    if path.extension().is_some_and(|e| e == "jdk") {
         return path.join("Contents").join("Home");
     }
     path.to_path_buf()
@@ -221,6 +233,27 @@ fn scan_common_root(root: &Path, out: &mut Vec<JavaInstall>, seen: &mut HashSet<
     }
 }
 
+/// Scans a directory of JDK bundles (`<child>.jdk/Contents/Home` — or `*.bundle` for Mojang-style runtimes).
+/// The child's suffix doesn't matter: having `Contents/Home` is what makes it a bundle. Symlinked children
+/// (Homebrew's `openjdk` aliases) resolve naturally. Directories nested one level deep cover Homebrew's
+/// `libexec` layout (`<cellar>/libexec/openjdk.jdk`).
+fn scan_jvm_root(root: &Path, source: &str, out: &mut Vec<JavaInstall>, seen: &mut HashSet<String>) {
+    add_install(out, seen, root, source);
+    let Ok(entries) = std::fs::read_dir(root) else { return };
+    for child in entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+        if child.join("Contents").join("Home").is_dir() {
+            add_install(out, seen, &child, source);
+            continue;
+        }
+        // Homebrew puts its bundle in `libexec/` (or one folder down in a versioned cellar layout).
+        if let Ok(grandchildren) = std::fs::read_dir(&child) {
+            for grandchild in grandchildren.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p.join("Contents").join("Home").is_dir()) {
+                add_install(out, seen, &grandchild, source);
+            }
+        }
+    }
+}
+
 pub fn detect(input: DetectionInput) -> Vec<JavaInstall> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -232,6 +265,9 @@ pub fn detect(input: DetectionInput) -> Vec<JavaInstall> {
     }
     for (home, vendor) in input.registry_homes {
         add_install(&mut out, &mut seen, &home, &format!("Registry · {vendor}"));
+    }
+    for (root, source) in input.jvm_roots {
+        scan_jvm_root(&root, &source, &mut out, &mut seen);
     }
     for (home, label) in input.sourced_homes {
         add_install(&mut out, &mut seen, &home, &label);
@@ -258,6 +294,13 @@ pub fn system_detection_input() -> DetectionInput {
     let path_entries = std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).collect())
         .unwrap_or_default();
+    DetectionInput { java_home, path_entries, ..DetectionInput::default() }
+}
+
+/// Environment, registry and Program Files candidates on this machine.
+#[cfg(windows)]
+pub fn system_detection_input() -> DetectionInput {
+    let mut input = environment_input();
     let mut common_roots = Vec::new();
     for var in ["ProgramFiles", "ProgramFiles(x86)"] {
         if let Some(base) = std::env::var_os(var).map(PathBuf::from) {
@@ -271,7 +314,7 @@ pub fn system_detection_input() -> DetectionInput {
             common_roots.push(PathBuf::from(r"C:\Program Files").join(vendor));
         }
     }
-    DetectionInput { java_home, path_entries, registry_homes: registry_java_homes(), sourced_homes: vec![], common_roots, explicit: vec![] }
+    DetectionInput { java_home, path_entries, registry_homes: registry_java_homes(), jvm_roots: vec![], sourced_homes: vec![], common_roots, explicit: vec![] }
 }
 
 /// JAVA_HOME, PATH, Apple's `java_home` picker, the JavaVirtualMachines directories and Homebrew kegs.
@@ -300,34 +343,26 @@ pub fn system_detection_input() -> DetectionInput {
             }
         }
     }
-    // The JavaVirtualMachines directories are where installer JDKs and brew casks register; entries are
-    // .jdk bundles and frequently symlinks (dedup keys are canonicalized, so aliases collapse later).
-    let mut jvms_dirs = vec![PathBuf::from("/Library/Java/JavaVirtualMachines")];
-    if let Some(home) = std::env::var_os("HOME") {
-        jvms_dirs.push(Path::new(&home).join("Library/Java/JavaVirtualMachines"));
+    // Scan roots: the machine and user JavaVirtualMachines folders (installer JDKs and brew casks register
+    // there as .jdk bundles, often symlinks — dedup keys are canonicalized, so aliases collapse later), and
+    // Homebrew's version-stable opt/ symlinks, whose libexec/openjdk.jdk the scan's grandchild pass finds.
+    // /usr/local is x86_64 brew — worth listing because an x64 Java is exactly what a future Rosetta
+    // fast-follow will want to find.
+    let mut jvm_roots = vec![(PathBuf::from("/Library/Java/JavaVirtualMachines"), "JavaVirtualMachines".to_string())];
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        jvm_roots.push((PathBuf::from(home).join("Library/Java/JavaVirtualMachines"), "JavaVirtualMachines".to_string()));
     }
-    for dir in jvms_dirs {
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten().map(|e| e.path()) {
-                // java_home() knows the .jdk/Contents/Home shape; non-bundle dirs pass through as homes.
-                sourced.push((entry, "JavaVirtualMachines".to_string()));
-            }
-        }
-    }
-    // Homebrew keg-only JDKs (brew formula, the common case) link neither into JavaVirtualMachines nor PATH.
-    // The opt/ entries are version-stable symlinks into Cellar. /usr/local is x86_64 brew — worth listing
-    // because an x64 Java is exactly what a future Rosetta fast-follow will want to find.
     for opt in [Path::new("/opt/homebrew/opt"), Path::new("/usr/local/opt")] {
         if let Ok(entries) = std::fs::read_dir(opt) {
             for entry in entries.flatten().map(|e| e.path()) {
                 let name = entry.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
                 if name.starts_with("openjdk") || name.starts_with("jdk") || name.starts_with("java") {
-                    sourced.push((entry.join("libexec").join("openjdk.jdk").join("Contents").join("Home"), "Homebrew".to_string()));
+                    jvm_roots.push((entry, "Homebrew".to_string()));
                 }
             }
         }
     }
-    DetectionInput { java_home, path_entries, registry_homes: vec![], sourced_homes: sourced, common_roots: vec![], explicit: vec![] }
+    DetectionInput { java_home, path_entries, registry_homes: vec![], jvm_roots, sourced_homes: sourced, common_roots: vec![], explicit: vec![] }
 }
 
 /// One line of `java_home -V` output: `<version> (<arch>) "<implementor>" - "<title>" <home path>`.
@@ -349,7 +384,7 @@ pub fn system_detection_input() -> DetectionInput {
     let path_entries = std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).collect())
         .unwrap_or_default();
-    DetectionInput { java_home, path_entries, registry_homes: vec![], sourced_homes: vec![], common_roots: vec![], explicit: vec![] }
+    DetectionInput { java_home, path_entries, registry_homes: vec![], jvm_roots: vec![], sourced_homes: vec![], common_roots: vec![], explicit: vec![] }
 }
 
 /// Validates a user-chosen java executable for an instance's custom Java setting, returning the executable
@@ -714,6 +749,7 @@ OS_NAME="Windows"
             java_home: Some(adoptium.clone()),
             path_entries: vec![zulu.join("bin")],
             registry_homes: vec![(adoptium.clone(), "Eclipse Adoptium".into())],
+            jvm_roots: vec![],
             common_roots: vec![root.join("program-files").join("Microsoft")],
             explicit: vec![(zulu.join("bin").join(java::JAVA_EXE_NAMES[0]), "Instance setting".into())],
             ..Default::default()
@@ -854,6 +890,43 @@ OS_NAME="Windows"
         // A binary that runs but fails is still rejected.
         std::fs::write(&java, "#!/bin/sh\nexit 1\n").unwrap();
         assert!(validate_custom_java(&java).is_err(), "a crashing java is not valid");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The macOS JDK shape: `*.jdk/Contents/Home` bundles under a scan root, plus Homebrew's `libexec` nesting.
+    /// On Windows nothing produces `jvm_roots`, but the scan itself is platform-neutral.
+    #[test]
+    fn jvm_roots_scan_bundles_and_deduplicate() {
+        let root = std::env::temp_dir().join(format!("ferro-java-jvms-{}", uuid::Uuid::new_v4().simple()));
+        let jvms = root.join("jvms");
+        let temurin = jvms.join("temurin-17.jdk").join("Contents").join("Home");
+        write_install(&temurin, "17.0.13", "Eclipse Adoptium", "aarch64");
+        let zulu = jvms.join("zulu-8.jdk").join("Contents").join("Home");
+        write_install(&zulu, "1.8.0_482", "Azul Systems, Inc.", "aarch64");
+        let cellar = root.join("cellar").join("libexec");
+        let brewed = cellar.join("openjdk.jdk").join("Contents").join("Home");
+        write_install(&brewed, "23.0.2", "Homebrew", "aarch64");
+        // Not a bundle: no Contents/Home, must be skipped (and the plain folder must not swallow the scan).
+        std::fs::create_dir_all(jvms.join("not-a-jdk")).unwrap();
+
+        let input = DetectionInput {
+            jvm_roots: vec![(jvms.clone(), "JavaVirtualMachines".into()), (cellar, "Homebrew".into())],
+            // The bundle root itself counts as a home reference too.
+            explicit: vec![(jvms.join("temurin-17.jdk"), "Instance setting".into())],
+            ..DetectionInput::default()
+        };
+        let installs = detect(input);
+        assert_eq!(installs.len(), 3, "{installs:?}");
+        assert!(installs.iter().all(|i| i.home.ends_with("Home")), "{installs:?}");
+        let temurin = installs.iter().find(|i| i.vendor == "Eclipse Adoptium").unwrap();
+        assert_eq!(temurin.source, "JavaVirtualMachines", "the scan root wins over the later explicit duplicate");
+        if cfg!(windows) {
+            assert!(temurin.path.ends_with("javaw.exe"));
+        } else {
+            assert!(temurin.path.ends_with("bin/java"));
+        }
+        assert!(installs.iter().any(|i| i.major == 8 && i.source == "JavaVirtualMachines"));
+        assert!(installs.iter().any(|i| i.major == 23 && i.source == "Homebrew"));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

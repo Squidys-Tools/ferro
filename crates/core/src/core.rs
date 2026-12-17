@@ -1744,11 +1744,7 @@ mod tests {
         let core = Core::new(Some(root.clone())).unwrap();
 
         let check = core.launch_check("java").await.unwrap();
-        let missing = check
-            .problems
-            .iter()
-            .find(|p| p.id == preflight::CheckId::JavaMissing)
-            .expect("the sibling executable must not satisfy the configured one");
+        let missing = check.problems.iter().find(|p| p.id == preflight::CheckId::JavaMissing).expect("another file must not satisfy the exact configured executable");
         assert_eq!(missing.severity, preflight::Severity::Blocking);
 
         std::fs::write(home.join("bin").join(crate::java::JAVA_EXE_NAMES[0]), b"java").unwrap();
