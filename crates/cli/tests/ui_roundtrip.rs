@@ -145,3 +145,37 @@ fn discovery_errors_are_helpful() {
     drop((_one, _two));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Crashed windows leave their socket files behind. Discovery must ignore them: one live window plus any
+/// number of stale sockets still means exactly one window is running — otherwise every `kill -9` of a test
+/// window would poison `ferro ui` for the rest of the login session.
+#[test]
+fn stale_sockets_are_not_windows() {
+    let dir = test_dir("stale");
+    // Two stale sockets: bound, then the listener dropped — the file stays, nothing accepts.
+    for pid in [5551u32, 5552] {
+        let sock = std::os::unix::net::UnixListener::bind(dir.join(format!("ferro-ui-{pid}.sock"))).unwrap();
+        drop(sock);
+    }
+    let out = ferro(&["ui", "state"], &dir);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no ferro-ui window is running"), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // With one real server among the stale sockets there is no ambiguity.
+    let server = harness::Harness::serve(&dir, 5553, false).unwrap();
+    let out = ferro(&["ui", "state"], &dir);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("\"page\": \"instance\""));
+    drop(server);
+
+    // Two live servers are still ambiguous, and the message lists only live pids.
+    let one = harness::Harness::serve(&dir, 5554, false).unwrap();
+    let two = harness::Harness::serve(&dir, 5555, false).unwrap();
+    let out = ferro(&["ui", "state"], &dir);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("5554") && stderr.contains("5555"), "{stderr}");
+    assert!(!stderr.contains("5551"), "stale pids must not appear: {stderr}");
+    drop((one, two));
+    let _ = std::fs::remove_dir_all(&dir);
+}

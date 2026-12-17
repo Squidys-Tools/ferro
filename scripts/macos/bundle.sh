@@ -101,6 +101,12 @@ cp "$UI" "$STAGE/Contents/MacOS/ferro-ui"
 cp "$CLI" "$STAGE/Contents/MacOS/ferro"
 cp "$DYLIB" "$STAGE/Contents/MacOS/libferro.dylib"
 chmod 755 "$STAGE/Contents/MacOS/ferro-ui" "$STAGE/Contents/MacOS/ferro" "$STAGE/Contents/MacOS/libferro.dylib"
+
+# rustc names the cdylib after its build-tree path ($PWD/target/.../deps/libferro.dylib), which leaks the
+# build machine's layout into the shipped bundle (otool -D) and would mislead anything that ever links
+# against it. Nothing resolves the dylib through its install name — ferro-ui dlopens it by leaf name next to
+# itself — so rewriting the id is safe; the re-sign below reseals the modified Mach-O.
+install_name_tool -id "@rpath/libferro.dylib" "$STAGE/Contents/MacOS/libferro.dylib" || die "install_name_tool failed on libferro.dylib"
 write_plist "$STAGE/Contents/Info.plist"
 if [ -n "$ICNS" ]; then
   cp "$ICNS" "$STAGE/Contents/Resources/ferro.icns"

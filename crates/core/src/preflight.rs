@@ -1,7 +1,7 @@
 //! Pre-launch checks: problems a launcher can know about before the game crashes or runs badly.
 //!
 //! `evaluate` is deliberately pure: the gatherer in `Core::launch_check` reads instance files, Java `release`
-//! files and Windows counters once, and every decision is tested here without touching the filesystem.
+//! files and OS counters once, and every decision is tested here without touching the filesystem.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -136,12 +136,12 @@ pub struct LaunchFacts {
     pub java: JavaFacts,
     pub memory_min_mb: u32,
     pub memory_max_mb: u32,
-    /// Physical RAM reported by Windows; `None` means memory comparisons are unknown and skipped.
+    /// Physical RAM reported by the OS; `None` means memory comparisons are unknown and skipped.
     pub total_memory_mb: Option<u32>,
     pub instance_loader: Loader,
     pub minecraft: String,
     pub mods: Vec<ModFacts>,
-    /// Free bytes available to this user on the data-root volume; `None` when Windows couldn't tell us.
+    /// Free bytes available to this user on the data-root volume; `None` when the OS couldn't tell us.
     pub free_disk_bytes: Option<u64>,
     /// Display names known offline for project ids (installed entries and the demo catalog).
     pub project_names: BTreeMap<String, String>,
@@ -317,7 +317,7 @@ pub fn evaluate(facts: &LaunchFacts) -> LaunchCheck {
                 severity: Severity::Warning,
                 title: "The game can use most of this PC's memory".into(),
                 detail: format!(
-                    "Maximum memory is {} MB, over three quarters of the {} MB installed. Windows and other apps may become slow.",
+                    "Maximum memory is {} MB, over three quarters of the {} MB installed. The rest of the system may become slow.",
                     facts.memory_max_mb, total_memory_mb
                 ),
                 action: Some(PreflightAction::OpenSettings),

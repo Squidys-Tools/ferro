@@ -125,7 +125,10 @@ scripts/macos/bundle.sh --emit-plist "$PLIST" --version "$VERSION"
 echo "==> odin build ui"
 ODIN_FLAGS=(build ui "-out:$TARGET_DIR/ferro-ui" "-minimum-os-version:$MIN_MACOS" "-extra-linker-flags:-sectcreate __TEXT __info_plist $PLIST")
 if [ "$PROFILE" = "release" ]; then
-  ODIN_FLAGS+=("-o:speed")
+  # -source-code-locations:filename keeps panic/assert locations meaningful (file name + line) while dropping
+  # the absolute build-machine paths the default `normal` mode embeds — a release zip must not leak those.
+  # Debug builds keep full paths for clickable error output.
+  ODIN_FLAGS+=("-o:speed" "-source-code-locations:filename")
 fi
 "$ODIN" "${ODIN_FLAGS[@]}"
 UI_BIN="$TARGET_DIR/ferro-ui"

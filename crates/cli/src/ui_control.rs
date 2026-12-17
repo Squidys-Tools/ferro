@@ -76,8 +76,8 @@ fn socket_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
-/// Pids of every control socket in `dir`, sorted. Stale sockets (process exited without unlinking) are not
-/// filtered here: connecting to one fails fast with ECONNREFUSED, which the caller surfaces as "no window".
+/// Pids of every control socket in `dir`, sorted. Stale sockets (process exited without unlinking) are
+/// included; callers that need to decide *which window exists* filter them through [`socket_live`].
 #[cfg(unix)]
 fn scan_socket_pids(dir: &Path) -> Vec<u32> {
     let mut pids: Vec<u32> = std::fs::read_dir(dir)
@@ -91,6 +91,15 @@ fn scan_socket_pids(dir: &Path) -> Vec<u32> {
         .collect();
     pids.sort_unstable();
     pids
+}
+
+/// A socket is live when a server accepts connections on it. Dead servers leave the file behind (a crash
+/// never runs the unlink), and connecting to those fails fast with ECONNREFUSED — exactly what distinguishes
+/// them here. The probe connects and closes without writing; the server's contract (accept concurrent
+/// connections, reply per request line) makes an empty connection a no-op.
+#[cfg(unix)]
+fn socket_live(path: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(path).is_ok()
 }
 
 /// The control socket of the only running ferro-ui, or of `pid`.
@@ -111,13 +120,16 @@ fn find_pipe(pid: Option<u32>) -> Result<PathBuf> {
     }
 }
 
-/// The control socket of the only running ferro-ui, or of `pid`.
+/// The control socket of the only running ferro-ui, or of `pid`. Stale sockets (their window crashed or was
+/// killed without unlinking) don't count as windows: filtering them here keeps discovery honest on machines
+/// where `kill -9` is a normal way to close a test window, instead of reporting phantom windows forever.
 #[cfg(unix)]
 fn find_pipe(pid: Option<u32>) -> Result<PathBuf> {
     if let Some(pid) = pid {
         return Ok(pipe_path(pid));
     }
-    let pids = scan_socket_pids(&socket_dir());
+    let dir = socket_dir();
+    let pids: Vec<u32> = scan_socket_pids(&dir).into_iter().filter(|pid| socket_live(&pipe_path(*pid))).collect();
     match pids.as_slice() {
         [] => bail!("no ferro-ui window is running"),
         [pid] => Ok(pipe_path(*pid)),

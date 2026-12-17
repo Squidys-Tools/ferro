@@ -18,7 +18,7 @@ mod ui_control;
 #[derive(Parser)]
 #[command(name = "ferro", version, about = "A fast, light Minecraft launcher")]
 struct Cli {
-    /// Data directory (defaults to %APPDATA%\ferro, or FERRO_HOME).
+    /// Data directory (defaults to %APPDATA%\ferro on Windows, ~/Library/Application Support/ferro elsewhere, or FERRO_HOME).
     #[arg(long, global = true)]
     root: Option<PathBuf>,
     #[command(subcommand)]
@@ -649,7 +649,8 @@ async fn main() -> Result<()> {
         }
         Cmd::Create { name, mc, loader, loader_version } => {
             let i = core.create_instance(&name, &mc, loader.kind(), loader_version).await?;
-            println!("created `{}` ({} {:?}) at {}", i.id, i.config.minecraft, i.config.loader, i.dir.display());
+            let loader = i.config.loader.kind_and_version().map_or("vanilla".to_string(), |(k, v)| format!("{} {v}", k.as_str()));
+            println!("created `{}` ({} {loader}) at {}", i.id, i.config.minecraft, i.dir.display());
         }
         Cmd::Update { command } => {
             let core = Arc::new(core);

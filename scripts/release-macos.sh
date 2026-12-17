@@ -26,6 +26,11 @@ die() { echo "release-macos.sh: error: $*" >&2; exit 1; }
 # Only binaries built here may update themselves in place once self-update ships on
 # macOS (self_update::RELEASE_BUILD); dev builds never do. Same contract as Windows.
 export FERRO_RELEASE_BUILD=1
+# Panic-location strings are compiled into rodata even with `strip = true`, and registry crates carry the
+# builder's absolute $HOME/.cargo path (workspace crates are already workspace-relative). A release zip must
+# not leak the build machine's user directory, so remap it away here — release-only, since the remap costs a
+# full dependency rebuild whenever it flips.
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME/.cargo/registry=/cargo/registry"
 ./build-macos.sh --release
 
 TARGET_DIR="target/aarch64-apple-darwin/release"
@@ -88,16 +93,25 @@ PYEOF
 cat > "$STAGE/README.txt" <<EOF
 ferro $VERSION - macOS arm64 (unsigned)
 
-Install: unzip, move ferro.app anywhere (Applications is fine) and open it.
+Install: unzip, copy ferro.app anywhere (Applications is fine) and open it.
 ferro is distributed unsigned, so the first launch needs one extra step. Do it
-BEFORE double-clicking the app (once macOS has blocked a copy at a given path,
-removing the quarantine attribute no longer works for that copy — you would
-have to re-extract or move it):
+BEFORE opening the app for the first time:
 
     xattr -dr com.apple.quarantine /path/to/ferro.app
 
 Alternatively right-click the app and choose Open, then confirm. You only need
 either step once per download. ferro never asks for an administrator password.
+
+Why the ordering matters: as long as the quarantine attribute is present,
+macOS treats the app as an internet download under assessment. If you open it
+from the folder the zip extracted to, macOS runs it translocated — copied to a
+random read-only path — instead of where you put it, which breaks in-place
+updates and anything that expects the app to stay put; it can keep happening
+on every launch. And once macOS has assessed a copy (after the first open),
+the attribute becomes sticky: xattr then fails with "Operation not permitted"
+on every file in that copy, even after moving it. The reliable escape is to
+copy ferro.app to a new folder (a copy is fresh files, not the sticky copy),
+delete the original, run the xattr command on the copy, and only then open it.
 
 The CLI lives inside the bundle at ferro.app/Contents/MacOS/ferro and operates
 on the same data root; symlink or alias it if you want it on your PATH.
