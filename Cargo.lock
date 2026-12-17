@@ -457,6 +457,7 @@ version = "0.1.0"
 dependencies = [
  "ferro-core",
  "libc",
+ "serde_json",
  "windows-sys 0.61.2",
 ]
 
