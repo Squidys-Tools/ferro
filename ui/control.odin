@@ -10,11 +10,15 @@ package ferro_ui
 //   {"op":"focus","name":"field:Search instances"}
 //   {"op":"type","text":"hello"}             text for the focused field, like WM_CHAR
 //   {"op":"key","key":"tab","ctrl":false,"shift":false}
+//   {"op":"wheel","text":"-3"}               wheel notches (positive = up) with the pointer over the widget
+//                                            in "name", or the window centre when omitted
+//   {"op":"hover","name":"inst:a"}           move the pointer over a widget (centre) without clicking
 // Clicks and keys go through the same `interact` and keyboard paths as real input, so a widget covered by a dialog
 // is exactly as unreachable as it is for a person, and no pixel coordinates are involved.
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 
@@ -220,8 +224,39 @@ control_end_frame :: proc() {
 		}
 		control.stage = .Settle
 		app.dirty = true
+	case "hover":
+		// Moves the pointer over a widget without pressing: the platform layer's mouse-move input,
+		// so hover-only affordances (screenshot actions, card tints) can be driven by name.
+		item, found := control_find(req.name)
+		if !found {
+			control_fail(fmt.tprintf("no widget named %q on screen (see `ferro ui widgets`)", req.name))
+			return
+		}
+		ui.mouse = {item.r.x + item.r.w / 2, item.r.y + item.r.h / 2}
+		control.stage = .Settle
+		app.dirty = true
+	case "wheel":
+		// Turns the wheel over a widget (or wherever the pointer already is when no name is given):
+		// the same per-frame input state the platform layer fills, so scroll areas react exactly as
+		// they do to a real wheel. On Windows scripts/ui-shot.ps1 -Wheel covers this with real input.
+		if req.name != "" {
+			item, found := control_find(req.name)
+			if !found {
+				control_fail(fmt.tprintf("no widget named %q on screen (see `ferro ui widgets`)", req.name))
+				return
+			}
+			ui.mouse = {item.r.x + item.r.w / 2, item.r.y + item.r.h / 2}
+		}
+		notches, scan_ok := strconv.parse_f64(strings.trim_space(req.text))
+		if !scan_ok {
+			control_fail(`wheel needs a "text" field with the number of notches (positive = up)`)
+			return
+		}
+		ui.wheel += f32(notches)
+		control.stage = .Settle
+		app.dirty = true
 	case:
-		control_fail(fmt.tprintf("unknown op %q (widgets, state, click, focus, type, key, capture)", req.op))
+		control_fail(fmt.tprintf("unknown op %q (widgets, state, click, focus, type, key, capture, hover, wheel)", req.op))
 	}
 }
 
@@ -275,6 +310,20 @@ control_widgets :: proc() -> string {
 control_state :: proc() -> string {
 	selected_id, selected_name: string
 	if inst, ok := selected_instance(); ok {selected_id, selected_name = inst.id, inst.name}
+	// Scroll offsets keyed by scroll area, so a verification run can assert that a wheel actually
+	// moved a list instead of inferring it from widget positions.
+	scrolls := make(map[string]f32, context.temp_allocator)
+	for k, v in ui.scroll {
+		// The keys are fnv hashes of the label strings; keep the stable, well-known ones readable.
+		name := fmt.tprintf("%x", k)
+		for known in KNOWN_SCROLL_KEYS {
+			if id(known) == k {
+				name = strings.clone(known, context.temp_allocator)
+				break
+			}
+		}
+		scrolls[name] = v
+	}
 	data, _ := json.marshal(
 		struct {
 			ok:                  bool,
@@ -288,6 +337,8 @@ control_state :: proc() -> string {
 			running:             bool,
 			instances:           int,
 			demo:                bool,
+			mouse_x, mouse_y:    f32,
+			scrolls:             map[string]f32,
 		} {
 			true,
 			fmt.tprint(app.page),
@@ -304,8 +355,13 @@ control_state :: proc() -> string {
 			app.launch.running,
 			len(app.instances),
 			app.demo,
+			ui.mouse.x, ui.mouse.y,
+			scrolls,
 		},
 		allocator = context.temp_allocator,
 	)
 	return strings.clone(string(data))
 }
+
+// Scroll-area labels verification cares about; scroll keys in `state` use these names when they match.
+KNOWN_SCROLL_KEYS :: []string{"instances", "results", "overview", "content", "log", "instance-settings", "import-sources", "versions", "launch-check", "diag-preview", "diag-desc"}
