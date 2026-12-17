@@ -294,13 +294,6 @@ pub fn system_detection_input() -> DetectionInput {
     let path_entries = std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).collect())
         .unwrap_or_default();
-    DetectionInput { java_home, path_entries, ..DetectionInput::default() }
-}
-
-/// Environment, registry and Program Files candidates on this machine.
-#[cfg(windows)]
-pub fn system_detection_input() -> DetectionInput {
-    let mut input = environment_input();
     let mut common_roots = Vec::new();
     for var in ["ProgramFiles", "ProgramFiles(x86)"] {
         if let Some(base) = std::env::var_os(var).map(PathBuf::from) {
