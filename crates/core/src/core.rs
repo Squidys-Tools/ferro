@@ -1479,7 +1479,18 @@ impl Core {
         let mut config = instance.config.clone();
         if let Some(minecraft) = &changes.minecraft {
             version_component("Minecraft", minecraft)?;
-            config.minecraft = self.manifest().await?.find(minecraft)?.id.clone();
+            let manifest = self.manifest().await?;
+            let entry = manifest.find(minecraft)?.clone();
+            // Same best-effort version gate as instance creation: fail open when metadata can't be fetched,
+            // never on hosts where every version is playable. The authoritative refusal is at launch.
+            if self.demo.is_none()
+                && crate::version_support::gate_active()
+                && let Ok(vanilla) = self.meta().vanilla(&entry).await
+            {
+                let env = crate::rules::Env::current();
+                crate::version_support::check_launchable(&vanilla, &env)?;
+            }
+            config.minecraft = entry.id;
         }
         if let Some(version) = changes.loader.as_ref().and_then(|c| c.version.as_deref()) {
             version_component("loader", version)?;

@@ -189,10 +189,12 @@ pub(crate) fn select_libraries(version: &meta::VersionJson, env: &Env, libraries
     let mut classpath = Vec::new();
     let mut natives = Vec::new();
     for lib in version.libraries.iter().filter(|l| rules::allowed(&l.rules, env)) {
-        // `${arch}` substitution is Mojang's bitness spelling ("32"/"64"), which no macOS legacy key ever
-        // uses; kept generic because Linux keys do.
+        // `${arch}` substitution is Mojang's JVM-bitness spelling ("32"/"64"), which no macOS legacy key
+        // ever uses; kept generic because Linux/Windows keys do. It follows the *env* arch (the JVM the
+        // plan targets), not the host's compile-time width — those differ under translation.
         if let Some(classifier) = lib.natives.as_ref().and_then(|n| n.get(env.os_name)) {
-            let classifier = classifier.replace("${arch}", if cfg!(target_pointer_width = "64") { "64" } else { "32" });
+            let bitness = if env.arch == "x86" { "32" } else { "64" };
+            let classifier = classifier.replace("${arch}", bitness);
             if let Some(art) = lib.downloads.as_ref().and_then(|d| d.classifiers.as_ref()).and_then(|c| c.get(&classifier)) {
                 let rel = match &art.path {
                     Some(p) => {
@@ -902,7 +904,7 @@ mod tests {
         assert!(entries.iter().all(|e| Path::new(e).is_file()), "every classpath entry exists on disk");
         assert!(entries.iter().any(|e| e.ends_with("lwjgl-glfw-3.3.3-natives-macos-arm64.jar")), "arm64 glfw natives on the classpath: {}", cp);
         assert!(!entries.iter().any(|e| e.contains("natives-windows") || e.contains("natives-linux")));
-        assert!(entries.iter().any(|e| e.ends_with(&format!("versions/1.21.11/1.21.11.jar"))), "the client jar is the last entry");
+        assert!(entries.iter().any(|e| e.ends_with("versions/1.21.11/1.21.11.jar")), "the client jar is on the classpath");
         assert_eq!(plan.main_class, "net.minecraft.client.main.Main");
 
         let argv: Vec<String> = std::fs::read_to_string(&out_file).unwrap().lines().map(str::to_string).collect();
