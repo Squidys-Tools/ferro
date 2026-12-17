@@ -44,7 +44,7 @@ CHANNEL_LABELS := [2]string{"Stable", "Nightly"}
 update_probe :: proc() {
 	if len(os.args) != 3 || os.args[1] != "--update-probe" {return}
 	c: Core
-	if _, loaded := dynlib.initialize_symbols(&c.api, "ferro.dll", "ferro_"); !loaded {os.exit(2)}
+	if _, loaded := dynlib.initialize_symbols(&c.api, CORE_LIBRARY, "ferro_"); !loaded {os.exit(2)}
 	os.exit(0 if string(c.api.version()) == os.args[2] else 3)
 }
 

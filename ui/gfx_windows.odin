@@ -342,3 +342,9 @@ gfx_frame :: proc(g: ^Gfx, clear_color: Color, sync_interval: u32) {
 
 DXGI_STATUS_OCCLUDED :: dxgi.HRESULT(0x087A0001)
 OCCLUDED_TIMER :: 3
+
+// macOS reads its own framebuffer for headless verification; Windows verification uses PrintWindow
+// (scripts/ui-shot.ps1), so the capture op is unavailable here.
+gfx_capture_request :: proc(path: string) -> bool {
+	return false
+}

@@ -62,7 +62,7 @@ page_settings :: proc(r: Rect) {
 	group("ACCOUNT", {.Accounts, .Skins}, r.x, &y, list_w - 24 * s)
 	info_y := r.y + r.h - 2 * (fonts.body.height + 4 * s)
 	muted(concat({"ferro ", app.version if app.version != "" else "unknown"}), r.x + 12 * s, info_y)
-	muted("Windows", r.x + 12 * s, info_y + fonts.body.height + 4 * s)
+	muted(PLATFORM_LABEL, r.x + 12 * s, info_y + fonts.body.height + 4 * s)
 
 	body := Rect{r.x + list_w + 24 * s, r.y, r.w - list_w - 24 * s, r.h}
 	page_title(SECTION_NAMES[app.section], body)

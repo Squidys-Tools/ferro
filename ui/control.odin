@@ -207,8 +207,21 @@ control_end_frame :: proc() {
 		}
 		control.stage = .Settle
 		app.dirty = true
+	case "capture":
+		// Writes the frame being presented right now as a PNG (macOS only; see gfx_capture_request).
+		// The file exists by the time the reply arrives because the write happens inside gfx_frame.
+		if req.text == "" {
+			control_fail(`capture needs a "text" field with the output path`)
+			return
+		}
+		if !gfx_capture_request(req.text) {
+			control_fail("frame capture is not available on this platform (Windows uses scripts/ui-shot.ps1)")
+			return
+		}
+		control.stage = .Settle
+		app.dirty = true
 	case:
-		control_fail(fmt.tprintf("unknown op %q (widgets, state, click, focus, type, key)", req.op))
+		control_fail(fmt.tprintf("unknown op %q (widgets, state, click, focus, type, key, capture)", req.op))
 	}
 }
 

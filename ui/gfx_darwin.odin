@@ -5,8 +5,11 @@ package ferro_ui
 // same texture-slot layout. `target` for gfx_init is the view's CAMetalLayer (as rawptr).
 
 import "base:intrinsics"
-import "core:mem"
 import "core:fmt"
+import "core:hash"
+import "core:mem"
+import "core:os"
+import "core:strings"
 import CF "core:sys/darwin/CoreFoundation"
 import CG "core:sys/darwin/CoreGraphics"
 import NS "core:sys/darwin/Foundation"
@@ -39,6 +42,10 @@ Gfx :: struct {
 	height:        u32,
 	quads:         [dynamic]Quad,
 	clip:          [4]f32,
+	// Debug/verification seam: when set, the next frame that gets a drawable is also blit-copied
+	// out and written to this path as a PNG (freed after writing). Set by the control socket's
+	// "capture" op — macOS has no permissionless screen capture, but the UI can always read itself.
+	capture_path:  string,
 }
 
 // Loads the embedded .metallib. dispatch_data_create with a nil destructor copies the bytes, so the
@@ -350,7 +357,115 @@ gfx_frame :: proc(g: ^Gfx, clear_color: Color, sync_interval: u32 = 1) {
 		enc->drawPrimitives(.TriangleStrip, 0, 4, NS.UInteger(count))
 	}
 	enc->endEncoding()
+
+	if g.capture_path != "" {
+		// The spike validated that framebufferOnly drawables still blit-copy fine. Synchronous
+		// (waitUntilCompleted) because the reply the control client waits on goes out right
+		// after this frame, and verification wants the file when it returns.
+		w, h := int(g.width), int(g.height)
+		bpr := NS.UInteger(w * 4)
+		buf := g.device->newBufferWithLength(bpr * NS.UInteger(h), {})
+		if buf != nil {
+			blit := cb->blitCommandEncoder()
+			blit->copyFromTexture(
+				drawable->texture(), 0, 0, MTL.Origin{0, 0, 0}, MTL.Size{NS.UInteger(w), NS.UInteger(h), 1},
+				buf, 0, bpr, bpr * NS.UInteger(h),
+			)
+			blit->endEncoding()
+			cb->presentDrawable(cast(^MTL.Drawable)drawable)
+			cb->commit()
+			cb->waitUntilCompleted()
+			pixels := buf->contentsAsSlice([]u8)
+			rgba := make([]u8, w * h * 4, context.temp_allocator)
+			for i in 0 ..< w * h {
+				b, gg, r, a := pixels[i * 4 + 0], pixels[i * 4 + 1], pixels[i * 4 + 2], pixels[i * 4 + 3]
+				rgba[i * 4 + 0] = r
+				rgba[i * 4 + 1] = gg
+				rgba[i * 4 + 2] = b
+				rgba[i * 4 + 3] = a
+			}
+			if !png_write(g.capture_path, w, h, rgba) {
+				fmt.eprintfln("capture: could not write %s", g.capture_path)
+			}
+			buf->release()
+			delete(g.capture_path)
+			g.capture_path = ""
+			clear_dynamic_array(&g.quads)
+			return
+		}
+		delete(g.capture_path)
+		g.capture_path = ""
+	}
+
 	cb->presentDrawable(cast(^MTL.Drawable)drawable)
 	cb->commit()
 	clear_dynamic_array(&g.quads)
+}
+
+// Asks the next presented frame to write itself out as a PNG. The path is cloned; gfx_frame owns the clone.
+gfx_capture_request :: proc(path: string) -> bool {
+	if app.gfx.device == nil || app.gfx.width == 0 {
+		return false
+	}
+	delete(app.gfx.capture_path)
+	app.gfx.capture_path = strings.clone(path)
+	return true
+}
+
+// --- minimal PNG writer: zlib "stored" blocks, validated byte-identical output in spike/macos/integrated ---
+
+png_chunk :: proc(buf: ^[dynamic]u8, type: [4]u8, data: []u8) {
+	be32 :: proc(v: u32) -> [4]u8 {
+		return {u8(v >> 24), u8(v >> 16), u8(v >> 8), u8(v)}
+	}
+	append(buf, be32(u32(len(data)))[0], be32(u32(len(data)))[1], be32(u32(len(data)))[2], be32(u32(len(data)))[3])
+	start := len(buf^)
+	for b in type {append(buf, b)}
+	for b in data {append(buf, b)}
+	crc := hash.crc32(buf[start:])
+	c := be32(crc)
+	append(buf, c[0], c[1], c[2], c[3])
+}
+
+// Writes RGBA8 pixels as a PNG.
+png_write :: proc(path: string, width, height: int, rgba: []u8) -> bool {
+	row := width * 4
+	raw := make([]u8, (row + 1) * height, context.temp_allocator)
+	for y in 0 ..< height {
+		copy(raw[y * (row + 1) + 1:], rgba[y * row:][:row])
+	}
+
+	zbuf := make([dynamic]u8, context.temp_allocator)
+	append(&zbuf, 0x78, 0x01)
+	pos := 0
+	for pos < len(raw) {
+		n := min(len(raw) - pos, 65535)
+		final := u8(1) if pos + n == len(raw) else u8(0)
+		append(&zbuf, final)
+		append(&zbuf, u8(n & 0xff), u8(n >> 8), u8(~n & 0xff), u8((~n >> 8) & 0xff))
+		for b in raw[pos:pos + n] {append(&zbuf, b)}
+		pos += n
+	}
+	s1, s2: u32 = 1, 0
+	for b in raw {
+		s1 = (s1 + u32(b)) % 65521
+		s2 = (s2 + s1) % 65521
+	}
+	adler := s2 << 16 | s1
+	append(&zbuf, u8(adler >> 24), u8(adler >> 16), u8(adler >> 8), u8(adler))
+
+	out := make([dynamic]u8, context.temp_allocator)
+	for b in ([]u8{137, 80, 78, 71, 13, 10, 26, 10}) {append(&out, b)}
+	ihdr := make([dynamic]u8, context.temp_allocator)
+	be32 :: proc(v: u32) -> [4]u8 {
+		return {u8(v >> 24), u8(v >> 16), u8(v >> 8), u8(v)}
+	}
+	w, h := be32(u32(width)), be32(u32(height))
+	for b in w {append(&ihdr, b)}
+	for b in h {append(&ihdr, b)}
+	append(&ihdr, 8, 6, 0, 0, 0)
+	png_chunk(&out, "IHDR", ihdr[:])
+	png_chunk(&out, "IDAT", zbuf[:])
+	png_chunk(&out, "IEND", nil)
+	return os.write_entire_file(path, out[:]) == nil
 }

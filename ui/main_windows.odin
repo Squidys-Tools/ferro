@@ -13,6 +13,9 @@ DROP_TEST_MESSAGE :: win.WM_APP + 2
 CONTROL_MESSAGE :: win.WM_APP + 3
 WVR_VALIDRECTS :: 0x0400
 
+// Shown under the version in Settings; the label is part of the platform because the port targets one OS each.
+PLATFORM_LABEL :: "Windows"
+
 app_hwnd :: proc() -> win.HWND {
 	return win.HWND(app.hwnd)
 }
