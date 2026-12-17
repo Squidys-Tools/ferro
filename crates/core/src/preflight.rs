@@ -37,6 +37,8 @@ pub enum CheckId {
     MissingModDependency,
     ModLoaderMismatch,
     LowDiskSpace,
+    /// The version itself cannot start on this host (macOS arm64: pre-arm64-natives Minecraft).
+    UnsupportedVersion,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -143,6 +145,9 @@ pub struct LaunchFacts {
     pub free_disk_bytes: Option<u64>,
     /// Display names known offline for project ids (installed entries and the demo catalog).
     pub project_names: BTreeMap<String, String>,
+    /// `Some` when cached metadata proves the version cannot start on this host at all — unknown metadata
+    /// means `None`, which skips the check like every other unknown fact (launch itself still refuses).
+    pub version_refusal: Option<crate::version_support::VersionRefusal>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -235,6 +240,17 @@ fn loader_name(instance_loader: &Loader) -> &'static str {
 /// Evaluates every check once. Blocking means the game is very unlikely to start; warnings never block.
 pub fn evaluate(facts: &LaunchFacts) -> LaunchCheck {
     let mut problems = Vec::new();
+
+    // Host incompatibility comes first: every other check is pointless when the game can never start.
+    if let Some(refusal) = &facts.version_refusal {
+        problems.push(Problem {
+            id: CheckId::UnsupportedVersion,
+            severity: Severity::Blocking,
+            title: refusal.title.clone(),
+            detail: refusal.detail.clone(),
+            action: None,
+        });
+    }
 
     match &facts.java.source {
         JavaSource::Custom { path, present } => {
@@ -401,6 +417,7 @@ mod tests {
             mods: vec![],
             free_disk_bytes: Some(8 * 1024 * 1024 * 1024),
             project_names: BTreeMap::new(),
+            version_refusal: None,
         }
     }
 
@@ -654,6 +671,20 @@ mod tests {
         assert_eq!(problem(&f, CheckId::LowDiskSpace).unwrap().severity, Severity::Warning);
         f.free_disk_bytes = None;
         assert!(problem(&f, CheckId::LowDiskSpace).is_none());
+    }
+
+    #[test]
+    fn a_version_the_host_cannot_run_is_blocking() {
+        let mut f = facts();
+        assert!(evaluate(&f).problems.iter().all(|p| p.id != CheckId::UnsupportedVersion), "no refusal means no problem");
+        f.version_refusal = Some(crate::version_support::VersionRefusal {
+            minecraft: "1.18.2".into(),
+            title: "Minecraft 1.18.2 can't run natively on this Mac".into(),
+            detail: "detail".into(),
+        });
+        let p = problem(&f, CheckId::UnsupportedVersion).unwrap();
+        assert_eq!(p.severity, Severity::Blocking);
+        assert!(p.action.is_none(), "there is no in-launcher fix for host incompatibility");
     }
 
     #[test]
