@@ -87,9 +87,10 @@ pub fn clean_game_files(paths: &Paths) -> Result<CleanReport> {
                     keep.extend(index.objects.values().map(|o| key(&objects.join(&o.hash[..2]).join(&o.hash))));
                 }
         }
-        // `<runtimes>/<component>/bin/javaw.exe`
-        if let Some(component) = plan.java.parent().and_then(Path::parent) {
-            runtimes.insert(key(component));
+        // The runtime install dir behind `<runtimes>/<component>` — three levels deeper on macOS because of
+        // the jre.bundle layout, so this goes through the layout helper rather than counting parents.
+        if let Some(component) = crate::java::runtime_root_of_exe(&plan.java) {
+            runtimes.insert(key(&component));
         }
     }
 

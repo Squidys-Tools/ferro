@@ -68,8 +68,8 @@ const TRASH: &str = ".trash";
 
 
 fn is_java_executable(path: &std::path::Path) -> bool {
-    let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-    name == "java.exe" || name == "javaw.exe"
+    let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    crate::java::is_java_exe_name(&name)
 }
 
 fn valid_launch_plan(instance: &Instance) -> Option<launch::LaunchPlan> {
@@ -87,7 +87,7 @@ fn cached_java_requirement(paths: &Paths, demo: bool, minecraft: &str) -> Option
 }
 
 fn runtime_component(paths: &Paths, java: &std::path::Path) -> Option<String> {
-    let runtime = java.parent()?.parent()?;
+    let runtime = crate::java::runtime_root_of_exe(java)?;
     (runtime.parent() == Some(paths.runtimes().as_path()))
         .then(|| runtime.file_name().map(|n| n.to_string_lossy().into_owned()))
         .flatten()
@@ -786,7 +786,7 @@ impl Core {
                 let exe = plan
                     .as_ref()
                     .map(|p| p.java.clone())
-                    .or_else(|| cached_requirement.as_ref().map(|r| self.paths.runtimes().join(&r.component).join("bin").join("javaw.exe")));
+                    .or_else(|| cached_requirement.as_ref().map(|r| crate::java::runtime_exe(&self.paths.runtimes().join(&r.component))));
                 let (installed, major) = match exe.as_ref() {
                     Some(exe) => {
                         let install = java_manage::inspect_java(exe, "Mojang runtime");
@@ -1594,12 +1594,22 @@ mod tests {
         instance
     }
 
-    fn write_fake_java(home: &std::path::Path, version: &str, javaw: bool) {
+    /// Writes a fake Java home in the shape this platform's real installations have. `with_preferred_exe`
+    /// controls whether the *preferred* executable (`javaw.exe` on Windows, `java` elsewhere) exists;
+    /// Windows always gets the console `java.exe` sibling too, so tests can distinguish the two.
+    fn write_fake_java(home: &std::path::Path, version: &str, with_preferred_exe: bool) {
         let bin = home.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("java.exe"), b"java").unwrap();
-        if javaw {
-            std::fs::write(bin.join("javaw.exe"), b"javaw").unwrap();
+        #[cfg(windows)]
+        {
+            std::fs::write(bin.join("java.exe"), b"java").unwrap();
+            if with_preferred_exe {
+                std::fs::write(bin.join("javaw.exe"), b"javaw").unwrap();
+            }
+        }
+        #[cfg(not(windows))]
+        if with_preferred_exe {
+            std::fs::write(bin.join("java"), b"java").unwrap();
         }
         std::fs::write(home.join("release"), format!("JAVA_VERSION=\"{version}\"\nIMPLEMENTOR=\"test\"\nOS_ARCH=\"x86_64\"\n")).unwrap();
     }
@@ -1625,12 +1635,12 @@ mod tests {
         let mut instance = preflight_test_instance(&root, "planned");
         let home = root.join("java17");
         write_fake_java(&home, "17.0.13", true);
-        let javaw = home.join("bin").join("javaw.exe");
-        instance.config.java.path = Some(javaw.clone());
+        let exe = crate::java::home_exe(&home);
+        instance.config.java.path = Some(exe.clone());
         instance.save().unwrap();
         let plan = launch::LaunchPlan {
             key: launch::plan_key(&instance),
-            java: javaw,
+            java: exe,
             java_major: 25,
             main_class: "test.Main".into(),
             jvm_args: vec![],
@@ -1729,15 +1739,19 @@ mod tests {
         let mut instance = preflight_test_instance(&root, "java");
         let home = root.join("java-home");
         write_fake_java(&home, "21.0.9", false);
-        instance.config.java.path = Some(home.join("bin").join("javaw.exe"));
+        instance.config.java.path = Some(crate::java::home_exe(&home));
         instance.save().unwrap();
         let core = Core::new(Some(root.clone())).unwrap();
 
         let check = core.launch_check("java").await.unwrap();
-        let missing = check.problems.iter().find(|p| p.id == preflight::CheckId::JavaMissing).expect("java.exe must not satisfy a configured javaw.exe");
+        let missing = check
+            .problems
+            .iter()
+            .find(|p| p.id == preflight::CheckId::JavaMissing)
+            .expect("the sibling executable must not satisfy the configured one");
         assert_eq!(missing.severity, preflight::Severity::Blocking);
 
-        std::fs::write(home.join("bin").join("javaw.exe"), b"javaw").unwrap();
+        std::fs::write(home.join("bin").join(crate::java::JAVA_EXE_NAMES[0]), b"java").unwrap();
         let check = core.launch_check("java").await.unwrap();
         assert!(check.problems.iter().all(|p| p.id != preflight::CheckId::JavaMissing), "{:?}", check.problems);
 

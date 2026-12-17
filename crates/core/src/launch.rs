@@ -273,13 +273,9 @@ async fn prepare(
                 Some(path) => path.clone(),
                 None => java::ensure_runtime(file_http, paths, &component, progress).await?,
             };
-            // Processors need console output for diagnostics; java.exe is the same runtime as javaw.exe.
-            let processor_java = if game_java.file_name().is_some_and(|n| n == "javaw.exe") {
-                let console = game_java.with_file_name("java.exe");
-                if console.is_file() { console } else { game_java.clone() }
-            } else {
-                game_java.clone()
-            };
+            // Processors need console output for diagnostics, so use the console variant of the executable
+            // (on Windows javaw.exe suppresses it; elsewhere there is only `java` and this is a no-op).
+            let processor_java = java::console_exe(&game_java);
             let client = vanilla_version.downloads.as_ref().and_then(|d| d.client.as_ref()).context("version has no client download")?;
             let client_jar = paths.client_jar(&vanilla_id);
             file_http.ensure_all(

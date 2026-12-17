@@ -139,7 +139,7 @@ pub(crate) fn validate_versions(config: &InstanceConfig) -> Result<()> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct JavaSettings {
-    /// Use this `javaw.exe` instead of the Mojang runtime the version asks for.
+    /// Use this java executable instead of the Mojang runtime the version asks for.
     pub path: Option<PathBuf>,
     pub memory_min_mb: u32,
     pub memory_max_mb: u32,

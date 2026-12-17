@@ -173,7 +173,7 @@ enum Cmd {
         memory_max: Option<u32>,
         #[arg(long)]
         memory_min: Option<u32>,
-        /// Path to javaw.exe, or "" for the bundled Mojang runtime.
+        /// Path to the java executable, or "" for the bundled Mojang runtime.
         #[arg(long)]
         java: Option<String>,
         /// Extra JVM arguments, e.g. "-XX:+UseZGC".
