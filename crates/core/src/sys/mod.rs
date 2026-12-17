@@ -28,6 +28,21 @@ pub(crate) use windows::{
 /// arguments and Mojang's `${classpath_separator}` substitution.
 pub(crate) const CLASSPATH_SEPARATOR: char = if cfg!(windows) { ';' } else { ':' };
 
+/// The host OS name in Mojang's rule vocabulary: every `os.name` in version metadata rules and every key of
+/// the legacy `natives` classifier maps uses this spelling. macOS is the legacy `"osx"`, *not* "macos" —
+/// the natives classifier *values* (`natives-macos`) spell it the modern way, but rule names and map keys
+/// never changed. Rust target names don't line up with this table (`"macos"` vs `"osx"`), so it is mapped
+/// explicitly rather than derived.
+#[cfg(windows)]
+pub(crate) const MOJANG_OS_NAME: &str = "windows";
+#[cfg(target_os = "macos")]
+pub(crate) const MOJANG_OS_NAME: &str = "osx";
+#[cfg(target_os = "linux")]
+pub(crate) const MOJANG_OS_NAME: &str = "linux";
+// Off the three supported desktop targets there is no correct name: rules simply never match by os name.
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+pub(crate) const MOJANG_OS_NAME: &str = "unknown";
+
 /// Folds a file name or path-ish string into the key every case-insensitive comparison in ferro routes through.
 /// The key is only for comparison, never for the name shown or written.
 ///

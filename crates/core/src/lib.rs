@@ -37,6 +37,7 @@ pub mod skins;
 pub mod source;
 pub mod update_key;
 pub mod updater;
+pub mod version_support;
 mod sys;
 #[cfg(test)]
 mod testutil;

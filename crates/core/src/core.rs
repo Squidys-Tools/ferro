@@ -467,7 +467,20 @@ impl Core {
             version_component("loader", version)?;
         }
         let manifest = self.manifest().await?;
-        let minecraft = manifest.find(minecraft)?.id.clone();
+        let entry = manifest.find(minecraft)?;
+        let minecraft = entry.id.clone();
+        // The macOS-arm64 launch gate applies here too: creating an instance for a version that can never
+        // start on this host is refused outright when metadata proves it. The proof is best-effort — an
+        // offline client that can't fetch the version JSON still creates the instance, and the launch-time
+        // gate in `prepare` remains the authoritative refusal. Demo roots are exempt: their game processes
+        // are stand-ins, and they deliberately include old versions for UI testing.
+        if self.demo.is_none()
+            && crate::version_support::gate_active()
+            && let Ok(vanilla) = self.meta().vanilla(entry).await
+        {
+            let env = crate::rules::Env::current();
+            crate::version_support::check_launchable(&vanilla, &env)?;
+        }
         let loader = match loader {
             None => Loader::Vanilla,
             Some(kind) => {
@@ -737,6 +750,20 @@ impl Core {
         let instance = self.instance(id)?;
         let plan = valid_launch_plan(&instance);
         let cached_requirement = cached_java_requirement(&self.paths, self.demo.is_some(), &instance.config.minecraft);
+        // Host-compatibility gate, offline-only like every other preflight fact: evaluate it only when real
+        // cached metadata exists (demo mode exempt — its instances launch stand-in processes regardless of
+        // version). Unknown metadata skips the check; launch's hard refusal in `prepare` stays authoritative.
+        let version_refusal = if self.demo.is_some() || !crate::version_support::gate_active() {
+            None
+        } else {
+            crate::meta::cached_vanilla(&self.paths, &instance.config.minecraft).and_then(|v| {
+                let mut env = crate::rules::Env::current();
+                if instance.config.window.is_some() {
+                    env.features.insert("has_custom_resolution");
+                }
+                crate::version_support::refusal_if_blocked(&v, &env)
+            })
+        };
         let required_java_major = plan.as_ref().map(|p| p.java_major).or(cached_requirement.as_ref().map(|r| r.major_version));
         let java = match &instance.config.java.path {
             Some(path) => {
@@ -803,6 +830,7 @@ impl Core {
             mods,
             free_disk_bytes: self.free_disk_bytes(),
             project_names,
+            version_refusal,
         };
         Ok(preflight::evaluate(&facts))
     }
