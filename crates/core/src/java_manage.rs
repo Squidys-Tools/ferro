@@ -1,8 +1,22 @@
 //! Java runtime care and system Java detection.
 //!
-//! Detection never runs `java.exe`: a Java installation's `release` file carries its version, vendor and
-//! architecture. Registry and folder scanning only collect candidate homes; anything without a `bin\java.exe` or
-//! `bin\javaw.exe` is discarded.
+//! Detection never runs `java`: a Java installation's `release` file carries its version, vendor and
+//! architecture. Directory scanning only collects candidate homes; anything without the platform's java
+//! executable (`crate::java::JAVA_EXE_NAMES`) is discarded. Detection also never checks the execute bit: on
+//! POSIX a copied or hand-extracted JDK can lack it, and then the install is still worth *reporting* (and the
+//! version is still readable) — executability is enforced by [`validate_custom_java`] at the settings
+//! boundary, which does run the binary.
+//!
+//! macOS candidate sources (Windows keeps its registry/Program Files scan):
+//! - `/Library/Java/JavaVirtualMachines` and `~/Library/Java/JavaVirtualMachines` — `.jdk` bundles, whose home
+//!   is `<bundle>.jdk/Contents/Home`. Entries are often symlinks (Homebrew links its kegs here); dedup keys are
+//!   canonicalized so every alias collapses to one install.
+//! - `/usr/libexec/java_home -V` — Apple's picker enumerating registered JVMs, including brew casks.
+//! - Homebrew `/opt/homebrew/opt/openjdk*` (and `/usr/local/opt` — x86_64 brew still matters once Rosetta
+//!   Java is a fast-follow consideration).
+//! - `JAVA_HOME` and `PATH` as everywhere. `/usr/bin` PATH entries are skipped: Apple's `java` there is a
+//!   trampoline binary that re-execs a registered JVM, not a Java home, so treating `/usr` as a home would be
+//!   a false positive on every stock Mac.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -12,6 +26,7 @@ use serde::Serialize;
 
 use crate::gc::CleanReport;
 use crate::instance::{self, Instance};
+use crate::java;
 use crate::launch::LaunchPlan;
 use crate::meta::read_json;
 use crate::paths::Paths;
@@ -31,14 +46,14 @@ pub struct JavaRuntimeInfo {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct JavaInstall {
-    /// The executable to use (`javaw.exe` preferred over `java.exe`).
+    /// The executable to use (the console-less variant where the platform has one).
     pub path: PathBuf,
     pub home: PathBuf,
     pub version: String,
     pub major: u32,
     pub vendor: String,
     pub arch: String,
-    /// Where it was found: JAVA_HOME, PATH, a registry vendor, Program Files, or an instance setting.
+    /// Where it was found: JAVA_HOME, PATH, a registry vendor, a JVMs directory, or an instance setting.
     pub source: String,
 }
 
@@ -63,7 +78,11 @@ pub struct DetectionInput {
     pub java_home: Option<PathBuf>,
     pub path_entries: Vec<PathBuf>,
     /// `(home, vendor)` pairs read from the registry (or the demo stand-ins for registry entries).
+    /// Windows-only in practice; the label is built from the vendor name.
     pub registry_homes: Vec<(PathBuf, String)>,
+    /// `(home, label)` pairs from other platform sources — macOS `/usr/libexec/java_home -V` and the
+    /// JavaVirtualMachines directories. The label is the source exactly as shown.
+    pub sourced_homes: Vec<(PathBuf, String)>,
     pub common_roots: Vec<PathBuf>,
     /// Explicit executable paths, e.g. an instance's custom Java. The string is the source label.
     pub explicit: Vec<(PathBuf, String)>,
@@ -108,31 +127,31 @@ fn release_info(home: &Path) -> ReleaseInfo {
     std::fs::read_to_string(home.join("release")).ok().map_or_else(ReleaseInfo::default, |text| parse_release(&text))
 }
 
-/// Accepts an install home, a `bin` directory, or a `java.exe`/`javaw.exe` path, and returns the home.
+/// Accepts an install home, a `bin` directory, or a java executable path, and returns the home. `.jdk` bundles
+/// on macOS (`<name>.jdk` or their `Contents`) resolve to the home inside them.
 fn java_home(path: &Path) -> PathBuf {
     let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-    if name == "java.exe" || name == "javaw.exe" {
+    if java::is_java_exe_name(&name) {
         return path.parent().and_then(Path::parent).unwrap_or(path).to_path_buf();
     }
     if name == "bin" {
         return path.parent().unwrap_or(path).to_path_buf();
     }
+    if name == "contents" {
+        return path.join("Home");
+    }
+    if cfg!(target_os = "macos") && path.extension().is_some_and(|e| e == "jdk") {
+        return path.join("Contents").join("Home");
+    }
     path.to_path_buf()
 }
 
-/// Describes the Java installation at `path` (a home, `bin`, or executable), if one is there.
+/// Describes the Java installation at `path` (a home, `bin`, executable, or `.jdk` bundle), if one is there.
 pub fn inspect_java(path: &Path, source: &str) -> Option<JavaInstall> {
     let home = java_home(path);
     let bin = home.join("bin");
-    let javaw = bin.join("javaw.exe");
-    let java = bin.join("java.exe");
-    let exe = if javaw.is_file() {
-        javaw
-    } else if java.is_file() {
-        java
-    } else {
-        return None;
-    };
+    // First executable name that exists wins, most-preferred first (javaw over java on Windows).
+    let exe = java::JAVA_EXE_NAMES.iter().map(|name| bin.join(name)).find(|p| p.is_file())?;
     let release = release_info(&home);
     Some(JavaInstall {
         path: exe,
@@ -145,6 +164,7 @@ pub fn inspect_java(path: &Path, source: &str) -> Option<JavaInstall> {
     })
 }
 
+#[cfg(windows)]
 fn key(path: &Path) -> String {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut key = absolute.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
@@ -154,9 +174,27 @@ fn key(path: &Path) -> String {
     key
 }
 
+// macOS JVMs are symlinked into several places at once (Homebrew links its keg into /Library/Java, java_home
+// reports the Cellar path, PATH carries opt/), so dedup resolves symlinks before folding — otherwise the same
+// install is listed three times. Keys still go through the shared fold helper because APFS is
+// normalization-insensitive.
+#[cfg(not(windows))]
+fn key(path: &Path) -> String {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = std::fs::canonicalize(&absolute).unwrap_or(absolute);
+    crate::sys::fold_key(&resolved.to_string_lossy())
+}
+
+#[cfg(windows)]
 fn inside(path: &Path, dir: &Path) -> bool {
     let (path, dir) = (key(path), key(dir));
     path == dir || path.strip_prefix(&dir).is_some_and(|rest| rest.starts_with('\\'))
+}
+
+#[cfg(not(windows))]
+fn inside(path: &Path, dir: &Path) -> bool {
+    let (path, dir) = (key(path), key(dir));
+    path == dir || path.strip_prefix(&dir).is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn add_install(out: &mut Vec<JavaInstall>, seen: &mut HashSet<String>, path: &Path, source: &str) {
@@ -195,6 +233,9 @@ pub fn detect(input: DetectionInput) -> Vec<JavaInstall> {
     for (home, vendor) in input.registry_homes {
         add_install(&mut out, &mut seen, &home, &format!("Registry · {vendor}"));
     }
+    for (home, label) in input.sourced_homes {
+        add_install(&mut out, &mut seen, &home, &label);
+    }
     for root in input.common_roots {
         scan_common_root(&root, &mut out, &mut seen);
     }
@@ -211,6 +252,7 @@ pub fn detect(input: DetectionInput) -> Vec<JavaInstall> {
 }
 
 /// Environment, registry and Program Files candidates on this machine.
+#[cfg(windows)]
 pub fn system_detection_input() -> DetectionInput {
     let java_home = std::env::var_os("JAVA_HOME").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
     let path_entries = std::env::var_os("PATH")
@@ -229,7 +271,171 @@ pub fn system_detection_input() -> DetectionInput {
             common_roots.push(PathBuf::from(r"C:\Program Files").join(vendor));
         }
     }
-    DetectionInput { java_home, path_entries, registry_homes: registry_java_homes(), common_roots, explicit: vec![] }
+    DetectionInput { java_home, path_entries, registry_homes: registry_java_homes(), sourced_homes: vec![], common_roots, explicit: vec![] }
+}
+
+/// JAVA_HOME, PATH, Apple's `java_home` picker, the JavaVirtualMachines directories and Homebrew kegs.
+/// Everything is best-effort: a missing directory or a picker that finds no JVMs is normal, not an error.
+/// Scanning is shallow directory reading and one tiny subprocess; java itself is never executed.
+#[cfg(target_os = "macos")]
+pub fn system_detection_input() -> DetectionInput {
+    let java_home = std::env::var_os("JAVA_HOME").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
+    let mut path_entries: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).collect())
+        .unwrap_or_default();
+    // Apple's /usr/bin/java is a trampoline that re-execs a JVM registered with the system; /usr itself is
+    // not a Java home and nothing valid can be inferred from the entry, while every stock Mac has it.
+    path_entries.retain(|entry| entry != Path::new("/usr/bin"));
+
+    let mut sourced = Vec::new();
+    // java_home -V lists every registered JVM ("<version> (<arch>) "<implementor>" - "<name>" <home>"), one
+    // per line after a header. It exits non-zero when no JVM is registered at all; either way the picker
+    // itself is optional input, so failures are simply no candidates.
+    if let Ok(output) = std::process::Command::new("/usr/libexec/java_home").arg("-V").output()
+        && output.status.success()
+    {
+        for line in String::from_utf8_lossy(&output.stderr).lines().chain(String::from_utf8_lossy(&output.stdout).lines()) {
+            if let Some(home) = parse_java_home_v_line(line) {
+                sourced.push((home, "java_home".to_string()));
+            }
+        }
+    }
+    // The JavaVirtualMachines directories are where installer JDKs and brew casks register; entries are
+    // .jdk bundles and frequently symlinks (dedup keys are canonicalized, so aliases collapse later).
+    let mut jvms_dirs = vec![PathBuf::from("/Library/Java/JavaVirtualMachines")];
+    if let Some(home) = std::env::var_os("HOME") {
+        jvms_dirs.push(Path::new(&home).join("Library/Java/JavaVirtualMachines"));
+    }
+    for dir in jvms_dirs {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten().map(|e| e.path()) {
+                // java_home() knows the .jdk/Contents/Home shape; non-bundle dirs pass through as homes.
+                sourced.push((entry, "JavaVirtualMachines".to_string()));
+            }
+        }
+    }
+    // Homebrew keg-only JDKs (brew formula, the common case) link neither into JavaVirtualMachines nor PATH.
+    // The opt/ entries are version-stable symlinks into Cellar. /usr/local is x86_64 brew — worth listing
+    // because an x64 Java is exactly what a future Rosetta fast-follow will want to find.
+    for opt in [Path::new("/opt/homebrew/opt"), Path::new("/usr/local/opt")] {
+        if let Ok(entries) = std::fs::read_dir(opt) {
+            for entry in entries.flatten().map(|e| e.path()) {
+                let name = entry.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+                if name.starts_with("openjdk") || name.starts_with("jdk") || name.starts_with("java") {
+                    sourced.push((entry.join("libexec").join("openjdk.jdk").join("Contents").join("Home"), "Homebrew".to_string()));
+                }
+            }
+        }
+    }
+    DetectionInput { java_home, path_entries, registry_homes: vec![], sourced_homes: sourced, common_roots: vec![], explicit: vec![] }
+}
+
+/// One line of `java_home -V` output: `<version> (<arch>) "<implementor>" - "<title>" <home path>`.
+/// The home is everything after the last quote; returns `None` for the header and malformed lines.
+#[cfg(target_os = "macos")]
+fn parse_java_home_v_line(line: &str) -> Option<PathBuf> {
+    let line = line.trim();
+    // The path cannot contain a quote in practice, so everything after the last one is the path.
+    let home = line.rsplit_once('"')?.1.trim();
+    if home.is_empty() || !line.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(PathBuf::from(home))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn system_detection_input() -> DetectionInput {
+    let java_home = std::env::var_os("JAVA_HOME").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
+    let path_entries = std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).collect())
+        .unwrap_or_default();
+    DetectionInput { java_home, path_entries, registry_homes: vec![], sourced_homes: vec![], common_roots: vec![], explicit: vec![] }
+}
+
+/// Validates a user-chosen java executable for an instance's custom Java setting, returning the executable
+/// launch should spawn (the console-less sibling where the platform has one). On POSIX this *does* run the
+/// binary (`-version`): the macOS traps a file check cannot see are a missing execute bit (downloads and
+/// copies lose it) and a wrong-architecture or corrupt binary that dies at spawn — both surface as a clear
+/// error here instead of a game that never starts. Output is captured, so the probe never reaches the user's
+/// console regardless of the executable variant. Windows keeps its file-only validation: the traps are
+/// POSIX-shaped (no execute bit, no unsigned-binary refusal), and probing there would also reject the inert
+/// fake executables the demo root ships, which POSIX avoids by making its demo java a working script.
+pub fn validate_custom_java(path: &Path) -> Result<PathBuf> {
+    let file_name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    if !java::is_java_exe_name(&file_name) {
+        bail!("{} is not a java executable ({})", path.display(), java::JAVA_EXE_NAMES.join(" or "));
+    }
+    if !path.is_file() {
+        bail!("{} is not an existing java executable file", path.display());
+    }
+    let exe = preferred_sibling(path);
+    probe_java(&exe)?;
+    Ok(exe)
+}
+
+/// The console-less sibling executable when the platform has one and it exists (Windows javaw), otherwise
+/// the chosen path unchanged.
+fn preferred_sibling(path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        let javaw = path.with_file_name("javaw.exe");
+        if javaw != path && javaw.is_file() {
+            return javaw;
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Runs `<exe> -version` and fails unless it starts and exits successfully. Every JVM prints its version to
+/// stderr (HotSpot convention) or stdout and exits 0; the exact text is vendor-shaped, so the probe asserts
+/// process success, not the output format.
+#[cfg(unix)]
+fn probe_java(exe: &Path) -> Result<()> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(exe).is_ok_and(|m| m.permissions().mode() & 0o111 == 0) {
+            bail!("{} is not executable (missing the execute bit — `chmod +x` would fix it)", exe.display());
+        }
+    }
+
+    let mut command = Command::new(exe);
+    command.arg("-version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().with_context(|| format!("{} does not start", exe.display()))?;
+    // `-version` returns in well under a second for a working JVM; the timeout is only for a binary that
+    // hangs (broken install, interference). std::process has no timed wait, so poll briefly.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("{} -version did not finish within 15 seconds", exe.display());
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(e).context(format!("waiting for {} -version", exe.display()));
+            }
+        }
+    }
+    let output = child.wait_with_output().context(format!("reading {} -version output", exe.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let text = if stderr.trim().is_empty() { stdout } else { stderr };
+        let tail: String = text.trim().chars().take(300).collect();
+        bail!("{} -version failed ({}): {}", exe.display(), output.status, tail);
+    }
+    Ok(())
+}
+
+/// Windows validation is file-only: see [`validate_custom_java`].
+#[cfg(not(unix))]
+fn probe_java(_exe: &Path) -> Result<()> {
+    Ok(())
 }
 
 fn valid_component(component: &str) -> bool {
@@ -277,7 +483,8 @@ pub fn installed_runtimes(paths: &Paths) -> Result<Vec<JavaRuntimeInfo>> {
             if component == ".trash" {
                 continue;
             }
-            let release = release_info(&dir);
+            // The release file lives in the runtime's home, which is inside jre.bundle on macOS.
+            let release = release_info(&crate::java::runtime_home(&dir));
             let (_, bytes) = disk_usage(&dir);
             out.push(JavaRuntimeInfo {
                 component,
@@ -439,11 +646,6 @@ fn registry_java_homes() -> Vec<(PathBuf, String)> {
     out
 }
 
-#[cfg(not(windows))]
-fn registry_java_homes() -> Vec<(PathBuf, String)> {
-    vec![]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,10 +683,16 @@ OS_NAME="Windows"
         assert_eq!(plus_build.major, 25);
     }
 
+    /// Writes a fake install in the shape this platform's real installations have: on Windows `java.exe` and
+    /// `javaw.exe`, elsewhere a lone `java` — plus the `release` file detection reads.
     fn write_install(home: &Path, version: &str, vendor: &str, arch: &str) {
         std::fs::create_dir_all(home.join("bin")).unwrap();
-        std::fs::write(home.join("bin").join("java.exe"), b"java").unwrap();
-        std::fs::write(home.join("bin").join("javaw.exe"), b"javaw").unwrap();
+        if cfg!(windows) {
+            std::fs::write(home.join("bin").join("java.exe"), b"java").unwrap();
+            std::fs::write(home.join("bin").join("javaw.exe"), b"javaw").unwrap();
+        } else {
+            std::fs::write(home.join("bin").join("java"), b"java").unwrap();
+        }
         std::fs::write(
             home.join("release"),
             format!("JAVA_VERSION=\"{version}\"\nIMPLEMENTOR=\"{vendor}\"\nOS_ARCH=\"{arch}\"\n"),
@@ -507,7 +715,8 @@ OS_NAME="Windows"
             path_entries: vec![zulu.join("bin")],
             registry_homes: vec![(adoptium.clone(), "Eclipse Adoptium".into())],
             common_roots: vec![root.join("program-files").join("Microsoft")],
-            explicit: vec![(zulu.join("bin").join("javaw.exe"), "Instance setting".into())],
+            explicit: vec![(zulu.join("bin").join(java::JAVA_EXE_NAMES[0]), "Instance setting".into())],
+            ..Default::default()
         };
         let installs = detect(input);
         assert_eq!(installs.len(), 3, "{installs:?}");
@@ -515,7 +724,7 @@ OS_NAME="Windows"
         let adoptium = installs.iter().find(|i| i.home == adoptium).unwrap();
         assert_eq!(adoptium.major, 17);
         assert_eq!(adoptium.source, "JAVA_HOME", "the first source wins after de-duplication");
-        assert!(adoptium.path.ends_with("javaw.exe"));
+        assert!(adoptium.path.ends_with(java::JAVA_EXE_NAMES[0]));
         let zulu = installs.iter().find(|i| i.major == 21).unwrap();
         assert_eq!(zulu.vendor, "Azul Systems, Inc.");
         assert_eq!(zulu.arch, "x86_64");
@@ -526,17 +735,19 @@ OS_NAME="Windows"
     fn runtime_listing_sizes_and_usage() {
         let root = std::env::temp_dir().join(format!("ferro-java-runtimes-{}", uuid::Uuid::new_v4().simple()));
         let paths = Paths { root: root.clone() };
+        // A runtime unpacks into <runtimes>/<component> with the platform's layout inside.
         let runtime = root.join("runtimes").join("java-runtime-epsilon");
-        write_install(&runtime, "25", "Microsoft", "x86_64");
+        let home = crate::java::runtime_home(&runtime);
+        write_install(&home, "25", "Microsoft", "x86_64");
         let inst = crate::instance::create(
             &paths,
             InstanceConfig { name: "Uses Java".into(), minecraft: "26.3".into(), loader: Loader::Vanilla, java: Default::default(), window: None, modpack: None, group: None, created: 0 },
         )
         .unwrap();
-        let javaw = runtime.join("bin").join("javaw.exe");
+        let exe = crate::java::runtime_exe(&runtime);
         crate::meta::write_json(
             &inst.plan_path(),
-            &LaunchPlan { key: "test".into(), java: javaw, java_major: 25, main_class: "x".into(), jvm_args: vec![], game_args: vec![], quick_play_multiplayer: false, natives: vec![], check: vec![] },
+            &LaunchPlan { key: "test".into(), java: exe, java_major: 25, main_class: "x".into(), jvm_args: vec![], game_args: vec![], quick_play_multiplayer: false, natives: vec![], check: vec![] },
         )
         .unwrap();
 
@@ -549,9 +760,100 @@ OS_NAME="Windows"
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(windows)]
     #[test]
     fn inside_ignores_case_and_separators() {
         assert!(inside(Path::new(r"C:\Data\Runtimes\java-runtime\bin\javaw.exe"), Path::new("c:/data/runtimes/JAVA-RUNTIME")));
         assert!(!inside(Path::new(r"C:\Data\Runtimes\java-runtime-extra\bin\javaw.exe"), Path::new(r"C:\Data\Runtimes\java-runtime")));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn inside_ignores_case_on_unix() {
+        assert!(inside(Path::new("/x/runtimes/java-runtime/bin/java"), Path::new("/x/runtimes/java-runtime")));
+        assert!(!inside(Path::new("/x/runtimes/java-runtime-extra/bin/java"), Path::new("/x/runtimes/java-runtime")));
+    }
+
+    // Keys collapse symlinks only off Windows: that is what makes the Homebrew `opt` symlink, the
+    // JavaVirtualMachines alias and the Cellar path of one macOS install a single detected entry.
+    #[cfg(not(windows))]
+    #[test]
+    fn symlinked_aliases_of_one_install_deduplicate() {
+        let root = std::env::temp_dir().join(format!("ferro-java-alias-{}", uuid::Uuid::new_v4().simple()));
+        let cellar = root.join("cellar").join("openjdk-21");
+        write_install(&cellar, "21.0.7", "Homebrew", "aarch64");
+        let alias = root.join("jvms").join("openjdk.jdk");
+        std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&cellar, &alias).unwrap();
+
+        let input = DetectionInput {
+            sourced_homes: vec![(cellar.clone(), "Homebrew".into()), (alias, "JavaVirtualMachines".into())],
+            ..Default::default()
+        };
+        let installs = detect(input);
+        assert_eq!(installs.len(), 1, "both spellings are the same install: {installs:?}");
+        assert_eq!(installs[0].source, "Homebrew", "the first source wins");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parses_java_home_v_listing_lines() {
+        // Shape copied from a real /usr/libexec/java_home -V run.
+        let line = r#"    17.0.20.1 (arm64) "Homebrew" - "OpenJDK 17.0.20.1" /opt/homebrew/Cellar/openjdk@17/17.0.20.1/libexec/openjdk.jdk/Contents/Home"#;
+        assert_eq!(
+            parse_java_home_v_line(line),
+            Some(PathBuf::from("/opt/homebrew/Cellar/openjdk@17/17.0.20.1/libexec/openjdk.jdk/Contents/Home"))
+        );
+        assert_eq!(parse_java_home_v_line("Matching Java Virtual Machines (1):"), None);
+        assert_eq!(parse_java_home_v_line(""), None);
+        // A path with spaces still parses: only quotes delimit it.
+        let spaced = r#"    21.0.5 (arm64) "Oracle Corporation" - "Java SE 21" /Library/Java/JavaVirtualMachines/jdk 21.jdk/Contents/Home"#;
+        assert_eq!(parse_java_home_v_line(spaced), Some(PathBuf::from("/Library/Java/JavaVirtualMachines/jdk 21.jdk/Contents/Home")));
+    }
+
+    #[test]
+    fn java_home_resolves_bundle_shapes() {
+        if cfg!(target_os = "macos") {
+            assert_eq!(java_home(Path::new("/Library/Java/JavaVirtualMachines/openjdk.jdk")), Path::new("/Library/Java/JavaVirtualMachines/openjdk.jdk/Contents/Home"));
+            assert_eq!(java_home(Path::new("/Library/Java/JavaVirtualMachines/openjdk.jdk/Contents")), Path::new("/Library/Java/JavaVirtualMachines/openjdk.jdk/Contents/Home"));
+        }
+        let exe = Path::new("/x/home/bin").join(java::JAVA_EXE_NAMES[0]);
+        assert_eq!(java_home(&exe), Path::new("/x/home"));
+        assert_eq!(java_home(Path::new("/x/home/bin")), Path::new("/x/home"));
+    }
+
+    #[test]
+    fn custom_java_validation_rejects_missing_and_wrong_names() {
+        let root = std::env::temp_dir().join(format!("ferro-java-validate-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(validate_custom_java(&root.join("bin").join(java::JAVA_EXE_NAMES[0])).is_err(), "missing file");
+        let wrong_name = root.join("bin").join("javac");
+        std::fs::create_dir_all(wrong_name.parent().unwrap()).unwrap();
+        std::fs::write(&wrong_name, b"x").unwrap();
+        assert!(validate_custom_java(&wrong_name).is_err(), "javac is not a java executable");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_java_validation_probes_and_requires_the_execute_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("ferro-java-probe-{}", uuid::Uuid::new_v4().simple()));
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // A shell script standing in for java: prints a HotSpot-shaped version line to stderr and exits 0.
+        let java = bin.join("java");
+        std::fs::write(&java, "#!/bin/sh\necho 'openjdk version \"21.0.7\" test' 1>&2\n").unwrap();
+        std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = validate_custom_java(&java).unwrap_err().to_string();
+        assert!(err.contains("execute bit"), "{err}");
+        std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(validate_custom_java(&java).unwrap(), java);
+
+        // A binary that runs but fails is still rejected.
+        std::fs::write(&java, "#!/bin/sh\nexit 1\n").unwrap();
+        assert!(validate_custom_java(&java).is_err(), "a crashing java is not valid");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

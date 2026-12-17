@@ -992,28 +992,61 @@ fn write_release(home: &Path, version: &str, vendor: &str, arch: &str) -> Result
     Ok(())
 }
 
+/// The java executables of a fake installation, in this platform's shape: on Windows the `java.exe`/`javaw.exe`
+/// pair as inert bytes, elsewhere a single `bin/java` — a *working* shell script, because POSIX custom-java
+/// validation probes the binary (`java -version`), so a demo install must actually run to be pickable.
+fn write_demo_java_exes(home: &Path, version: &str) -> Result<()> {
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    #[cfg(windows)]
+    {
+        let _ = version;
+        std::fs::write(bin.join("java.exe"), b"ferro demo java\r\n")?;
+        std::fs::write(bin.join("javaw.exe"), b"ferro demo javaw\r\n")?;
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = format!("#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then echo 'openjdk version \"{version}\" ferro-demo' 1>&2; exit 0; fi\nexit 0\n");
+        std::fs::write(bin.join("java"), script)?;
+        std::fs::set_permissions(bin.join("java"), std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
 fn write_demo_runtime(paths: &Paths, component: &str) -> Result<()> {
     let Some((version, _major, vendor)) = runtime_spec(component) else { bail!("no demo runtime `{component}`") };
     let dir = paths.runtimes().join(component);
-    write_release(&dir, version, vendor, "x86_64")?;
-    std::fs::create_dir_all(dir.join("bin").join("server"))?;
-    std::fs::create_dir_all(dir.join("lib"))?;
-    std::fs::write(dir.join("bin").join("java.exe"), b"ferro demo java\r\n")?;
-    std::fs::write(dir.join("bin").join("javaw.exe"), b"ferro demo javaw\r\n")?;
+    // Runtime files live in the platform's runtime home — on macOS that is inside jre.bundle/Contents/Home,
+    // which the real extraction layout shares, so every path consumer sees a truthful tree.
+    let home = crate::java::runtime_home(&dir);
+    write_release(&home, version, vendor, "x86_64")?;
+    write_demo_java_exes(&home, version)?;
     let h = seed(component);
     let modules = 1_100_000 + (h % 1_400_000) as usize;
-    std::fs::write(dir.join("lib").join("modules"), java_bytes(h, modules))?;
-    std::fs::write(dir.join("bin").join("server").join("jvm.dll"), java_bytes(h + 7, 500_000 + (h % 500_000) as usize))?;
-    std::fs::write(dir.join("lib").join("jvm.cfg"), "-server KNOWN\n")?;
+    std::fs::create_dir_all(home.join("lib"))?;
+    std::fs::write(home.join("lib").join("modules"), java_bytes(h, modules))?;
+    std::fs::write(home.join("lib").join("jvm.cfg"), "-server KNOWN\n")?;
+    let server = crate::java::cds_dir(&home);
+    std::fs::create_dir_all(&server)?;
+    // Seven files per runtime either way (the cleanup test counts them): Windows pairs two executables where
+    // POSIX instead ships jspawnhelper, which the real manifests mark executable.
+    #[cfg(windows)]
+    std::fs::write(server.join("jvm.dll"), java_bytes(h + 7, 500_000 + (h % 500_000) as usize))?;
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(server.join("libjvm.dylib"), java_bytes(h + 7, 500_000 + (h % 500_000) as usize))?;
+        std::fs::write(home.join("lib").join("jspawnhelper"), java_bytes(h + 3, 30_000))?;
+        std::fs::set_permissions(home.join("lib").join("jspawnhelper"), std::fs::Permissions::from_mode(0o755))?;
+    }
     std::fs::write(dir.join(".ferro-manifest"), format!("demo-{component}\n"))?;
     Ok(())
 }
 
 fn write_demo_install(home: &Path, version: &str, vendor: &str) -> Result<()> {
     write_release(home, version, vendor, "x86_64")?;
-    std::fs::create_dir_all(home.join("bin"))?;
-    std::fs::write(home.join("bin").join("java.exe"), b"ferro demo system java\r\n")?;
-    std::fs::write(home.join("bin").join("javaw.exe"), b"ferro demo system javaw\r\n")?;
+    write_demo_java_exes(home, version)?;
     Ok(())
 }
 
@@ -1022,35 +1055,56 @@ fn generate_java(paths: &Paths) -> Result<()> {
         write_demo_runtime(paths, component)?;
     }
 
-    let input = java_detection_input(paths);
-    if let Some(home) = input.java_home {
-        write_demo_install(&home, "25.0.1", "Microsoft")?;
+    for (home, version, vendor) in system_java_fixtures(paths) {
+        write_demo_install(&home, version, vendor)?;
     }
-    for entry in input.path_entries {
-        if let Some(home) = entry.parent() {
-            write_demo_install(home, "21.0.9", "Azul Systems, Inc.")?;
-        }
-    }
-    for (home, vendor) in input.registry_homes {
-        let version = if vendor.contains("Oracle") { "11.0.29" } else { "17.0.13" };
-        write_demo_install(&home, version, &vendor)?;
-    }
-    let liberica = paths.root.join("demo").join("system-java").join("program-files").join("BellSoft").join("LibericaJDK-8");
-    write_demo_install(&liberica, "1.8.0_482", "BellSoft")?;
     Ok(())
 }
 
-/// Candidates inside the demo root, arranged exactly like the machine sources detection reads on a real root.
-pub fn java_detection_input(paths: &Paths) -> DetectionInput {
+/// The demo machine's system Java installations as one table of truth: the fixtures are written from this,
+/// and `java_detection_input` arranges the same homes the way the platform's detection sources would find
+/// them — so what is written and what is detected can never drift apart.
+fn system_java_fixtures(paths: &Paths) -> Vec<(PathBuf, &'static str, &'static str)> {
     let base = paths.root.join("demo").join("system-java");
+    vec![
+        (base.join("java-home").join("microsoft-jdk-25"), "25.0.1", "Microsoft"),
+        (base.join("path").join("azul-zulu-21"), "21.0.9", "Azul Systems, Inc."),
+        (base.join("jvms").join("eclipse-adoptium").join("jdk-17"), "17.0.13", "Eclipse Adoptium"),
+        (base.join("jvms").join("oracle").join("jdk-11"), "11.0.29", "Oracle Corporation"),
+        (base.join("program-files").join("BellSoft").join("LibericaJDK-8"), "1.8.0_482", "BellSoft"),
+    ]
+}
+
+/// Candidates inside the demo root, arranged exactly like the machine sources detection reads on a real root.
+/// Windows models its registry vendors; macOS models `/usr/libexec/java_home` and the JavaVirtualMachines
+/// directory — both land in `sourced_homes` there, so the demo feeds the same field.
+pub fn java_detection_input(paths: &Paths) -> DetectionInput {
+    let fixtures = system_java_fixtures(paths);
+    let mut iter = fixtures.into_iter();
+    let (microsoft, zulu, adoptium, oracle, liberica) = (
+        iter.next().expect("five fixtures").0,
+        iter.next().expect("five fixtures").0,
+        iter.next().expect("five fixtures").0,
+        iter.next().expect("five fixtures").0,
+        iter.next().expect("five fixtures").0,
+    );
+    let (registry_homes, sourced_homes) = if cfg!(windows) {
+        (
+            vec![(adoptium, "Eclipse Adoptium".into()), (oracle, "Oracle JavaSoft".into())],
+            vec![],
+        )
+    } else {
+        (
+            vec![],
+            vec![(adoptium, "JavaVirtualMachines".into()), (oracle, "java_home".into())],
+        )
+    };
     DetectionInput {
-        java_home: Some(base.join("java-home").join("microsoft-jdk-25")),
-        path_entries: vec![base.join("path").join("azul-zulu-21").join("bin")],
-        registry_homes: vec![
-            (base.join("registry").join("eclipse-adoptium").join("jdk-17"), "Eclipse Adoptium".into()),
-            (base.join("registry").join("oracle").join("jdk-11"), "Oracle JavaSoft".into()),
-        ],
-        common_roots: vec![base.join("program-files").join("BellSoft")],
+        java_home: Some(microsoft),
+        path_entries: vec![zulu.join("bin")],
+        registry_homes,
+        sourced_homes,
+        common_roots: vec![liberica.parent().expect("the Liberica fixture nests under the vendor dir").to_path_buf()],
         explicit: vec![],
     }
 }
@@ -1071,7 +1125,7 @@ fn write_launch_plan(paths: &Paths, instance: &Instance) -> Result<()> {
         .java
         .path
         .clone()
-        .unwrap_or_else(|| paths.runtimes().join(&requirement.component).join("bin").join("javaw.exe"));
+        .unwrap_or_else(|| crate::java::runtime_exe(&paths.runtimes().join(&requirement.component)));
     let plan = LaunchPlan {
         key: crate::launch::plan_key(instance),
         java: java.clone(),
@@ -2041,7 +2095,7 @@ fn extras(paths: &Paths, cat: &Catalog, instance: &Instance, played: bool) -> Re
             instance.config.java = JavaSettings {
                 // Deliberately too old for Minecraft 26.3 (which asks for Java 25), so pre-launch checks have a
                 // deterministic custom-Java case. The picker still offers the newer Microsoft and Azul installs.
-                path: Some(paths.root.join("demo").join("system-java").join("registry").join("eclipse-adoptium").join("jdk-17").join("bin").join("javaw.exe")),
+                path: Some(paths.root.join("demo").join("system-java").join("jvms").join("eclipse-adoptium").join("jdk-17").join("bin").join(crate::java::JAVA_EXE_NAMES[0])),
                 memory_min_mb: 2048,
                 memory_max_mb: 8192,
                 extra_args: vec!["-XX:+UseZGC".into(), "-XX:+ZGenerational".into()],
@@ -2589,7 +2643,7 @@ fn generate_cleanup_debris(paths: &Paths) -> Result<()> {
         (paths.root.join("store").join("zz").join("orphan-mod.jar"), b"orphaned demo store file".as_slice()),
         (paths.libraries().join("demo").join("orphan-library.jar"), b"orphaned demo library".as_slice()),
         (paths.root.join("versions").join("demo-unused").join("demo-unused.jar"), b"orphaned demo client".as_slice()),
-        (paths.runtimes().join("orphan-runtime").join("bin").join("javaw.exe"), b"orphaned demo runtime".as_slice()),
+        (crate::java::runtime_exe(&paths.runtimes().join("orphan-runtime")), b"orphaned demo runtime".as_slice()),
     ];
     for (path, bytes) in files {
         std::fs::create_dir_all(path.parent().expect("debris path has a parent"))?;
@@ -2754,7 +2808,7 @@ mod tests {
 
         // Java management is fully exercised offline: every Mojang runtime and five system-style installs.
         for component in ["java-runtime-epsilon", "java-runtime-delta", "java-runtime-gamma", "java-runtime-beta", "java-runtime-alpha", "jre-legacy"] {
-            assert!(root.join("runtimes").join(component).join("release").exists(), "{component}");
+            assert!(crate::java::runtime_home(&root.join("runtimes").join(component)).join("release").exists(), "{component}");
         }
         let detected = crate::java_manage::detect(java_detection_input(&paths));
         assert!(detected.len() >= 5, "{detected:?}");
@@ -2769,7 +2823,7 @@ mod tests {
         assert!(!root.join("store/zz/orphan-mod.jar").exists());
         assert!(!root.join("runtimes/orphan-runtime").exists());
         assert!(!root.join("runtimes/java-runtime-alpha").exists() && !root.join("runtimes/java-runtime-beta").exists());
-        assert!(root.join("runtimes/java-runtime-epsilon/bin/javaw.exe").exists());
+        assert!(crate::java::runtime_exe(&root.join("runtimes/java-runtime-epsilon")).exists());
 
         // Generated pack instances start one pack version behind; updating replaces pack files but not user files.
         let kitchen = instances.iter().find(|i| i.config.name == "Kitchen Sink").unwrap();

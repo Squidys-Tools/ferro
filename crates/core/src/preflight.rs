@@ -61,7 +61,7 @@ pub struct Problem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JavaSource {
-    /// The exact `java.exe`/`javaw.exe` launch will spawn. `present` means that exact file exists.
+    /// The exact java executable launch will spawn. `present` means that exact file exists.
     Custom { path: PathBuf, present: bool },
     /// The Mojang runtime the Minecraft version asks for. A missing one is fine: launch downloads it.
     Managed { component: String, installed: bool },
@@ -243,7 +243,7 @@ pub fn evaluate(facts: &LaunchFacts) -> LaunchCheck {
                     id: CheckId::JavaMissing,
                     severity: Severity::Blocking,
                     title: "The selected Java isn't there".into(),
-                    detail: format!("{} is not an existing java.exe or javaw.exe file.", path.display()),
+                    detail: format!("{} is not an existing java executable file.", path.display()),
                     action: Some(PreflightAction::PickJava),
                 });
             } else if let (Some(major), Some(required)) = (facts.java.major, facts.required_java_major)
