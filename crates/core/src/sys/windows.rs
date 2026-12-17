@@ -127,12 +127,14 @@ pub fn link_count(path: &std::path::Path) -> std::io::Result<u32> {
     Ok(info.nNumberOfLinks)
 }
 
-/// Encrypts `data` with DPAPI so only the current Windows user can read it.
-pub fn protect(data: &[u8]) -> Result<Vec<u8>> {
+/// Encrypts `data` with DPAPI so only the current Windows user can read it. The `root` is unused: DPAPI keys
+/// are per-user, so protection doesn't depend on which data root the bytes belong to (unlike the macOS
+/// backend, which keeps a different format for demo roots).
+pub fn protect(data: &[u8], _root: &std::path::Path) -> Result<Vec<u8>> {
     dpapi(data, true)
 }
 
-pub fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
+pub fn unprotect(data: &[u8], _root: &std::path::Path) -> Result<Vec<u8>> {
     dpapi(data, false)
 }
 

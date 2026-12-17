@@ -1,5 +1,7 @@
 //! Microsoft account sign-in and the Xbox Live → XSTS → Minecraft services token chain.
-//! Accounts are stored DPAPI-encrypted, so only the current Windows user can read the tokens.
+//! Accounts are stored encrypted at rest: DPAPI on Windows (only the current user can read them), an
+//! AES-256-GCM blob keyed by the login keychain on macOS (`sys/macos/secrets.rs`). Blobs are not portable
+//! across platforms or users; the error for a copied-over foreign store says to sign in again.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -203,13 +205,13 @@ impl AccountStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e).context("reading the account store"),
         };
-        let plain = crate::sys::unprotect(&bytes)?;
+        let plain = crate::sys::unprotect(&bytes, &paths.root)?;
         Ok(serde_json::from_slice(&plain)?)
     }
 
     pub fn save(&self, paths: &Paths) -> Result<()> {
         std::fs::create_dir_all(&paths.root)?;
-        let bytes = crate::sys::protect(&serde_json::to_vec(self)?)?;
+        let bytes = crate::sys::protect(&serde_json::to_vec(self)?, &paths.root)?;
         crate::fs::write_atomic(&paths.accounts(), &bytes)?;
         Ok(())
     }
