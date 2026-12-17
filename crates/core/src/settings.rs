@@ -80,13 +80,12 @@ pub fn apply_local(mut config: InstanceConfig, changes: &InstanceChanges, total_
             "" => None,
             p => {
                 let p = PathBuf::from(p);
-                let file_name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-                if !p.is_file() || !(file_name == "javaw.exe" || file_name == "java.exe") {
-                    bail!("{} is not a java.exe or javaw.exe", p.display());
+                if !p.is_file() || !crate::java_manage::is_java_executable(&p) {
+                    bail!("{} is not {}", p.display(), crate::java_manage::java_exe_description());
                 }
-                // javaw has no console window; prefer it when it sits next to java.exe.
+                // javaw has no console window; prefer it when it sits next to java.exe. unix has no such pair.
                 let javaw = p.with_file_name("javaw.exe");
-                Some(if javaw.is_file() { javaw } else { p })
+                Some(if cfg!(windows) && javaw.is_file() { javaw } else { p })
             }
         };
     }

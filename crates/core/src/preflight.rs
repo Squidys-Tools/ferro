@@ -243,7 +243,7 @@ pub fn evaluate(facts: &LaunchFacts) -> LaunchCheck {
                     id: CheckId::JavaMissing,
                     severity: Severity::Blocking,
                     title: "The selected Java isn't there".into(),
-                    detail: format!("{} is not an existing java.exe or javaw.exe file.", path.display()),
+                    detail: format!("{} is not an existing Java executable file.", path.display()),
                     action: Some(PreflightAction::PickJava),
                 });
             } else if let (Some(major), Some(required)) = (facts.java.major, facts.required_java_major)

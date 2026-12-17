@@ -87,8 +87,10 @@ pub fn clean_game_files(paths: &Paths) -> Result<CleanReport> {
                     keep.extend(index.objects.values().map(|o| key(&objects.join(&o.hash[..2]).join(&o.hash))));
                 }
         }
-        // `<runtimes>/<component>/bin/javaw.exe`
-        if let Some(component) = plan.java.parent().and_then(Path::parent) {
+        // The plan's java is `<runtimes>/<component>/…` at whatever depth the platform layout puts it
+        // (`bin/javaw.exe` on Windows, `jre.bundle/Contents/Home/bin/java` on macOS) — keep the component
+        // folder it lives in.
+        if let Some(component) = plan.java.ancestors().find(|a| a.parent() == Some(paths.runtimes().as_path())) {
             runtimes.insert(key(component));
         }
     }
