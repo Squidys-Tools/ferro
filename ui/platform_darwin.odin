@@ -275,7 +275,15 @@ folder_dialog :: proc() -> (path: string, ok: bool) {
 platform_open_path :: proc(path: string) {
 	pool := NS.AutoreleasePool.alloc()->init()
 	defer pool->drain()
-	url := NS.URL.fileURLWithPath_isDirectory(ns_str(path), false)
+	url: ^NS.URL
+	if strings.has_prefix(path, "http://") || strings.has_prefix(path, "https://") {
+		// Callers hand this proc both folder paths and web addresses (sign-in fallbacks, CurseForge
+		// project pages): fileURLWithPath mangles https://… into a file reference NSWorkspace silently
+		// fails to open, so URLs take URLWithString instead.
+		url = NS.URL.URLWithString_(ns_str(path))
+	} else {
+		url = NS.URL.fileURLWithPath_isDirectory(ns_str(path), false)
+	}
 	if url != nil {
 		NS.Workspace.sharedWorkspace()->openURL_(url)
 	}
