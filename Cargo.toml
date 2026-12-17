@@ -33,6 +33,9 @@ windows-sys = { version = "0.61.2", features = ["Wdk_Foundation", "Wdk_Storage_F
 libc = "0.2.191"
 # NFD normalization for APFS-style file-name comparison keys on macOS.
 unicode-normalization = "0.1.25"
+# AES-256-GCM for the macOS keychain-keyed account-store encryption. Pinned like sha2/ed25519: cryptographic
+# crate versions move only deliberately.
+aes-gcm = "=0.11.1"
 # NSFileManager trashItemAtURL on macOS (undoable deletes, like the Windows Recycle Bin).
 trash = { version = "5.2.5", default-features = false }
 zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
