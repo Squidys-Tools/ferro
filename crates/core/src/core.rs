@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{self, Account, AccountStore, DeviceCode};
+use crate::auth::{self, Account, AccountStore};
 use crate::blocked::{self, Watch};
 use crate::curseforge::{self, CurseForge};
 use crate::content::{self, ContentKind, ContentManifest, UpdateReport};
@@ -221,6 +221,21 @@ impl Drop for LoginCancelGuard<'_> {
     }
 }
 
+/// The one interactive sign-in allowed at a time: the cancellation sender, and — only for the first-party
+/// flow — the state and delivery endpoint of the paste-back step. `paste` is installed mid-flow, when sisu
+/// has answered and the state the paste must match is known; `LoginPaste` validation lives here so the UI
+/// and the CLI share one implementation.
+struct LoginSlot {
+    tag: u64,
+    cancel: tokio::sync::watch::Sender<bool>,
+    paste: Option<PasteSlot>,
+}
+
+struct PasteSlot {
+    state: String,
+    tx: crate::first_party::PasteTx,
+}
+
 fn persist_account(store: &mut AccountStore, paths: &Paths, account: &Account) -> Result<()> {
     match store.accounts.iter_mut().find(|a| a.uuid == account.uuid) {
         Some(existing) => *existing = account.clone(),
@@ -257,7 +272,7 @@ pub struct Core {
     /// Opens the browser sign-in page; tests replace it so no real browser appears.
     browser_opener: auth::BrowserOpener,
     /// Sender for the one interactive sign-in allowed at a time, tagged by the caller's sign-in request id.
-    login_cancel: std::sync::Mutex<Option<(u64, tokio::sync::watch::Sender<bool>)>>,
+    login_cancel: std::sync::Mutex<Option<LoginSlot>>,
     /// Serialises edits to instance content manifests.
     content_lock: tokio::sync::Mutex<()>,
     /// Serialises edits to `servers.dat` files.
@@ -428,9 +443,11 @@ impl Core {
         auth::resolve_client_id(self.config().msa_client_id)
     }
 
-    /// True when Microsoft sign-in can be started. Demo roots use a deterministic local sign-in.
+    /// True when Microsoft sign-in can be started. Always true in practice: a configured application id
+    /// uses the third-party chain, and every other build falls back to the first-party device-key flow
+    /// (demo roots use a deterministic local sign-in). The config event keeps the field for wire compat.
     pub fn msa_available(&self) -> bool {
-        self.demo.is_some() || self.msa_client_id().is_some()
+        true
     }
 
     pub fn config(&self) -> Config {
@@ -523,31 +540,44 @@ impl Core {
         Ok(out)
     }
 
-    pub async fn login_microsoft(&self, cancel_tag: u64, on_code: impl FnOnce(&DeviceCode) + Send) -> Result<Account> {
-        self.login_microsoft_replacing(cancel_tag, None, on_code).await
+    pub async fn login_microsoft(&self, cancel_tag: u64, on_prompt: impl FnOnce(&auth::LoginPrompt) + Send) -> Result<Account> {
+        self.login_microsoft_replacing(cancel_tag, None, on_prompt).await
     }
 
     /// Interactive sign-in for a re-authentication prompt. Only after the new sign-in succeeds does the target change;
     /// when it is the same Minecraft account this is simply a credential replacement.
-    pub async fn login_microsoft_replacing(&self, cancel_tag: u64, replace: Option<&str>, on_code: impl FnOnce(&DeviceCode) + Send) -> Result<Account> {
+    ///
+    /// Which chain runs is decided here: a configured application id (env, config or compile-time) uses the
+    /// standard third-party browser/device-code race unchanged; otherwise sign-in falls back to the
+    /// first-party device-key flow (`first_party.rs`), so Microsoft sign-in works on every build.
+    pub async fn login_microsoft_replacing(&self, cancel_tag: u64, replace: Option<&str>, on_prompt: impl FnOnce(&auth::LoginPrompt) + Send) -> Result<Account> {
         let rx = {
             let mut active = self.login_cancel.lock().expect("login cancel lock");
             if active.is_some() {
                 anyhow::bail!("a Microsoft sign-in is already in progress");
             }
             let (tx, rx) = tokio::sync::watch::channel(false);
-            *active = Some((cancel_tag, tx));
+            *active = Some(LoginSlot { tag: cancel_tag, cancel: tx, paste: None });
             rx
         };
         // If this future is dropped, the guard still frees the slot for a later sign-in.
         let _cancel_guard = LoginCancelGuard { core: self };
         let account = if self.demo.is_some() {
-            auth::demo_sign_in(on_code, rx).await?
+            auth::demo_sign_in(on_prompt, rx).await?
+        } else if let Some(client_id) = self.msa_client_id() {
+            auth::sign_in(self.http(), &self.auth_endpoints, &client_id, on_prompt, rx, self.browser_opener.clone()).await?
         } else {
-            let client_id = self
-                .msa_client_id()
-                .context("Microsoft sign-in isn't available in this build: no Microsoft application id is configured")?;
-            auth::sign_in(self.http(), &self.auth_endpoints, &client_id, on_code, rx, self.browser_opener.clone()).await?
+            let (paste_tx, paste_rx) = crate::first_party::paste_channel();
+            let paste_ready = {
+                move |state: &str| {
+                    if let Ok(mut active) = self.login_cancel.lock()
+                        && let Some(slot) = active.as_mut()
+                    {
+                        slot.paste = Some(PasteSlot { state: state.to_string(), tx: paste_tx });
+                    }
+                }
+            };
+            crate::first_party::sign_in(self.http(), &self.auth_endpoints, &self.paths, on_prompt, paste_ready, paste_rx, rx, self.browser_opener.clone()).await?
         };
         self.update_accounts(|s| {
             upsert_signed_in_account(s, replace, &account);
@@ -557,9 +587,30 @@ impl Core {
         Ok(account)
     }
 
+    /// Delivers the pasted redirect text to the first-party sign-in waiting for it. Validation — no code,
+    /// a state from another session, a decline — is answered here, so both the UI dialog and the CLI can
+    /// show exactly why a paste was refused. `Err` is the user-facing rejection; `Ok(false)` means no
+    /// sign-in is waiting for a paste right now (never started, wrong flow, or the paste was already
+    /// accepted); `Ok(true)` means the paste was accepted and sign-in is finishing.
+    pub fn login_paste(&self, cancel_tag: u64, text: &str) -> std::result::Result<bool, String> {
+        let active = self.login_cancel.lock().expect("login cancel lock");
+        let Some(slot) = active.as_ref() else {
+            return Ok(false);
+        };
+        if cancel_tag != 0 && slot.tag != cancel_tag {
+            return Ok(false);
+        }
+        let Some(paste) = slot.paste.as_ref() else {
+            return Ok(false);
+        };
+        let outcome = crate::first_party::parse_login_paste(text, &paste.state)?;
+        let _ = paste.tx.send(outcome);
+        Ok(true)
+    }
+
     /// Cancels the interactive sign-in with this tag. A cancel for an older request must never hit a later sign-in.
     pub fn cancel_login(&self, cancel_tag: u64) -> bool {
-        self.login_cancel.lock().expect("login cancel lock").as_ref().is_some_and(|(tag, tx)| *tag == cancel_tag && tx.send(true).is_ok())
+        self.login_cancel.lock().expect("login cancel lock").as_ref().is_some_and(|slot| slot.tag == cancel_tag && slot.cancel.send(true).is_ok())
     }
 
     /// UI commands are concurrent, so a fast Cancel can reach the core just before its sign-in command registers.
@@ -615,11 +666,16 @@ impl Core {
             anyhow::bail!("account is neither Microsoft nor offline");
         };
 
-        let mismatch = match (&ms.client_id, &client_id) {
-            (Some(stored), Some(current)) => stored != current,
-            // No current application id is unavailable sign-in configuration, not proof of a mismatch.
-            (Some(_), None) | (None, _) => false,
-        };
+        // Refresh dispatch keys off the application id recorded on the account, because a Microsoft
+        // refresh token is bound to the application that issued it: first-party accounts refresh through
+        // the device-key chain, everything else through the configured application's v2 chain.
+        let first_party = ms.client_id.as_deref() == Some(crate::first_party::FIRST_PARTY_CLIENT_ID);
+        let mismatch = !first_party
+            && match (&ms.client_id, &client_id) {
+                (Some(stored), Some(current)) => stored != current,
+                // No current application id is unavailable sign-in configuration, not proof of a mismatch.
+                (Some(_), None) | (None, _) => false,
+            };
         if mismatch {
             let reason = "this account was signed in with a different Microsoft application id".to_string();
             ms.needs_reauth = true;
@@ -627,15 +683,35 @@ impl Core {
             account.set_microsoft(ms.clone());
             persist_account(&mut store, &self.paths, &account)?;
         } else if ms.expires_at < auth::now() + 300 && !ms.needs_reauth {
-            if let Some(id) = client_id.as_deref() {
-                match auth::refresh_ms_token(self.http(), &self.auth_endpoints, id, &ms.refresh_token).await {
+            // Both chains hand back the MS access token and its rotation as one `MsToken`. The v2 grant
+            // goes to the application the token belongs to: a refresh token is bound to the id that issued
+            // it, so the account's own recorded id is usable even when this build configures none (or a
+            // different one — a mismatch is flagged before we get here).
+            let v2_id = client_id.as_deref().or(ms.client_id.as_deref());
+            let grant: Option<(String, auth::AuthResult<auth::MsToken>)> = if first_party {
+                let grant = crate::first_party::refresh_grant(self.http(), &self.auth_endpoints, &ms.refresh_token).await.map(|g| g.ms);
+                Some((crate::first_party::FIRST_PARTY_CLIENT_ID.to_string(), grant))
+            } else if let Some(id) = v2_id {
+                let grant = auth::refresh_ms_token(self.http(), &self.auth_endpoints, id, &ms.refresh_token).await;
+                Some((id.to_string(), grant))
+            } else {
+                None
+            };
+            if let Some((id, grant)) = grant {
+                match grant {
                     Ok(token) => {
+                        let ms_access_token = token.access_token.clone();
                         ms.refresh_token = token.refresh_token.clone();
-                        ms.client_id = Some(id.to_string());
+                        ms.client_id = Some(id);
                         account.set_microsoft(ms.clone());
                         // The old refresh token is dead now. Save the rotation before any later step can lose it.
                         persist_account(&mut store, &self.paths, &account)?;
-                        match auth::minecraft_session(self.http(), &self.auth_endpoints, &token.access_token).await {
+                        let session = if first_party {
+                            crate::first_party::refresh_minecraft_session(self.http(), &self.auth_endpoints, &self.paths, &ms_access_token).await
+                        } else {
+                            auth::minecraft_session(self.http(), &self.auth_endpoints, &ms_access_token).await
+                        };
+                        match session {
                             Ok(session) => {
                                 account.uuid = session.uuid;
                                 account.name = session.name;
@@ -671,8 +747,14 @@ impl Core {
                         }
                     }
                 }
-            } else if ms.expires_at <= auth::now() + 30 {
-                anyhow::bail!("Microsoft sign-in isn't available in this build, and this account's Minecraft token has expired");
+            } else {
+                // Legacy accounts predate recorded application ids. With nothing configured there is no way
+                // to refresh them, but sign-in itself is always available (first-party fallback), so this
+                // renews interactively instead of being a dead end.
+                ms.needs_reauth = true;
+                ms.reauth_reason = Some("this account was signed in before ferro recorded the Microsoft application id, so it must sign in once more".to_string());
+                account.set_microsoft(ms.clone());
+                persist_account(&mut store, &self.paths, &account)?;
             }
         }
 
@@ -2205,6 +2287,172 @@ mod tests {
         let again = core.prepare_auth(None).await.expect("flagged but still-valid account launches");
         assert!(again.reauth.is_some());
         assert_eq!(server.requests().iter().filter(|r| r.path == "/token").count(), 1, "a flagged account waits for interactive sign-in");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// First-party accounts refresh through the legacy live.com endpoint and the device-key chain; the v2
+    /// endpoint must never see their refresh token, and sisu/authorize runs with a null session id.
+    #[tokio::test]
+    async fn first_party_accounts_refresh_through_the_device_key_chain() {
+        use crate::testutil::{MockServer, Response};
+        let server = MockServer::start(|req| match req.path.as_str() {
+            "/live/token" => Response::json(200, r#"{"access_token":"fp-ms-access","refresh_token":"fp-rotated"}"#),
+            "/device/authenticate" => Response::json(200, r#"{"Token":"device-token","NotAfter":"2999-01-01T00:00:00Z"}"#),
+            "/sisu/authorize" => Response::json(200, r#"{"UserToken":{"Token":"user-token"},"TitleToken":{"Token":"title-token"}}"#),
+            "/xsts" => Response::json(200, r#"{"Token":"xsts-token","DisplayClaims":{"xui":[{"uhs":"uhs-1"}]}}"#),
+            "/launcher/login" => Response::json(200, r#"{"access_token":"fp-mc-access","expires_in":3600}"#),
+            path if path.starts_with("/entitlements/license") => Response::json(200, r#"{"items":[{"name":"product_minecraft"}]}"#),
+            "/minecraft/profile" => Response::json(200, r#"{"id":"0123456789abcdef0123456789abcdef","name":"PlayerOne"}"#),
+            _ => Response::text(404, "not found"),
+        })
+        .await;
+        let account = auth_test_account("fp-old-refresh", "fp-old-access", auth::now() + 120, crate::first_party::FIRST_PARTY_CLIENT_ID);
+        let root = seed_auth_root("fp-refresh-dispatch", account, "");
+        let endpoints = auth::AuthEndpoints::loopback(server.base());
+        let core = Core::new_with_auth_endpoints(Some(root.clone()), endpoints).unwrap();
+
+        let prepared = core.prepare_auth(None).await.expect("the first-party chain refreshes");
+        assert_eq!(prepared.auth.access_token, "fp-mc-access");
+        let stored = stored_microsoft(&root);
+        assert_eq!(stored.refresh_token, "fp-rotated", "the rotation is persisted");
+        assert_eq!(stored.client_id.as_deref(), Some(crate::first_party::FIRST_PARTY_CLIENT_ID), "the account stays first-party");
+        assert!(!stored.needs_reauth);
+
+        let requests = server.requests();
+        assert!(!requests.iter().any(|r| r.path == "/token"), "the v2 endpoint never sees a first-party token");
+        let live = requests.iter().find(|r| r.path == "/live/token").expect("the legacy endpoint carries the refresh");
+        let form = live.form();
+        assert_eq!(form.get("grant_type").map(String::as_str), Some("refresh_token"));
+        assert_eq!(form.get("refresh_token").map(String::as_str), Some("fp-old-refresh"));
+        let authorize = requests.iter().find(|r| r.path == "/sisu/authorize").expect("sisu authorize");
+        assert!(authorize.json()["SessionId"].is_null(), "refresh re-runs sisu without a session");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// invalid_grant on the first-party endpoint flags re-auth exactly like the v2 chain.
+    #[tokio::test]
+    async fn first_party_invalid_grant_marks_reauth() {
+        use crate::testutil::{MockServer, Response};
+        let server = MockServer::start(|req| {
+            if req.path == "/live/token" {
+                Response::json(400, r#"{"error":"invalid_grant","error_description":"revoked by the user"}"#)
+            } else {
+                Response::text(500, "unexpected request")
+            }
+        })
+        .await;
+        let account = auth_test_account("fp-dead-refresh", "fp-valid-access", auth::now() + 120, crate::first_party::FIRST_PARTY_CLIENT_ID);
+        let root = seed_auth_root("fp-invalid-grant", account, "");
+        let endpoints = auth::AuthEndpoints::loopback(server.base());
+        let core = Core::new_with_auth_endpoints(Some(root.clone()), endpoints).unwrap();
+
+        let prepared = core.prepare_auth(None).await.expect("the still-valid Minecraft token launches");
+        assert!(prepared.reauth.is_some(), "re-auth is required");
+        let stored = stored_microsoft(&root);
+        assert!(stored.needs_reauth);
+        assert!(stored.reauth_reason.as_deref().unwrap_or_default().contains("revoked by the user"), "{:?}", stored.reauth_reason);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The whole interactive first-party path through Core: the login future waits on a paste, pastes are
+    /// validated (wrong state rejected with the user-facing reason, right one accepted), and the signed-in
+    /// account lands in the store marked first-party.
+    #[tokio::test]
+    async fn first_party_login_paste_flow_signs_in_end_to_end() {
+        use crate::testutil::{MockServer, Response};
+        let server = MockServer::start(|req| match req.path.as_str() {
+            "/live/token" => Response::json(200, r#"{"access_token":"fp-ms","refresh_token":"fp-refresh"}"#),
+            "/device/authenticate" => Response::json(200, r#"{"Token":"device-token","NotAfter":"2999-01-01T00:00:00Z"}"#),
+            "/sisu/authenticate" => {
+                let state = req.json()["Query"]["state"].as_str().unwrap_or_default().to_string();
+                let mut response = Response::json(200, &format!(r#"{{"MsaOAuthRedirect":"https://login.live.com/oauth20_authorize.srf?state={state}"}}"#));
+                response.headers.push(("X-SessionId".into(), "session-1".into()));
+                response
+            }
+            "/sisu/authorize" => Response::json(200, r#"{"UserToken":{"Token":"user-token"},"TitleToken":{"Token":"title-token"}}"#),
+            "/xsts" => Response::json(200, r#"{"Token":"xsts-token","DisplayClaims":{"xui":[{"uhs":"uhs-1"}]}}"#),
+            "/launcher/login" => Response::json(200, r#"{"access_token":"fp-mc","expires_in":3600}"#),
+            path if path.starts_with("/entitlements/license") => Response::json(200, r#"{"items":[{"name":"product_minecraft"}]}"#),
+            "/minecraft/profile" => Response::json(200, r#"{"id":"0123456789abcdef0123456789abcdef","name":"PlayerOne"}"#),
+            _ => Response::text(404, "not found"),
+        })
+        .await;
+        let root = std::env::temp_dir().join(format!("ferro-fp-login-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let endpoints = auth::AuthEndpoints::loopback(server.base());
+        let core = std::sync::Arc::new(Core::new_with_auth_endpoints(Some(root.clone()), endpoints).unwrap());
+
+        // Nothing is waiting before the flow starts.
+        assert_eq!(core.login_paste(0, "anything"), Ok(false));
+
+        let (url_tx, mut url_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let login_core = core.clone();
+        let login = tokio::spawn(async move {
+            login_core
+                .login_microsoft(77, move |prompt| {
+                    if let auth::LoginPrompt::Url { url } = prompt {
+                        let _ = url_tx.send(url.clone());
+                    }
+                })
+                .await
+        });
+
+        // The prompt URL carries the flow's state; that is what a real user sees in the browser, and what the
+        // pasted address is validated against.
+        let url = tokio::time::timeout(std::time::Duration::from_secs(10), url_rx.recv()).await.expect("prompt arrives").expect("url");
+        let parsed_url = reqwest::Url::parse(&url).unwrap();
+        let state = parsed_url.query_pairs().find(|(k, _)| k == "state").map(|(_, v)| v.into_owned()).expect("state in the prompt url");
+
+        // Junk and wrong-state pastes are rejected with the exact reason; the flow keeps waiting.
+        let junk = core.login_paste(77, "this is not a url").unwrap_err();
+        assert!(junk.contains("no sign-in code"), "{junk}");
+        let foreign = format!("https://login.live.com/oauth20_desktop.srf?code=abc&state=not-{state}");
+        let wrong = core.login_paste(77, &foreign).unwrap_err();
+        assert!(wrong.contains("different sign-in attempt"), "{wrong}");
+
+        // The right paste is accepted once, and a second paste finds no waiting flow afterwards.
+        let good = format!("https://login.live.com/oauth20_desktop.srf?code=the-code&state={state}");
+        assert_eq!(core.login_paste(77, &good), Ok(true));
+
+        let account = tokio::time::timeout(std::time::Duration::from_secs(10), login).await.expect("sign-in finishes").expect("task").expect("account");
+        assert_eq!(account.name, "PlayerOne");
+        let ms = account.microsoft().expect("microsoft account");
+        assert_eq!(ms.client_id.as_deref(), Some(crate::first_party::FIRST_PARTY_CLIENT_ID));
+        assert_eq!(core.login_paste(77, &good), Ok(false), "the paste slot is gone once the sign-in finished");
+
+        let stored = stored_microsoft(&root);
+        assert_eq!(stored.refresh_token, "fp-refresh");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Accounts written before ferro recorded application ids can't be refreshed on a build with nothing
+    /// configured — but sign-in is always available (first-party fallback), so they need re-authentication
+    /// instead of being a dead end.
+    #[tokio::test]
+    async fn legacy_accounts_without_a_client_id_need_reauth_when_nothing_is_configured() {
+        use crate::testutil::{MockServer, Response};
+        let server = MockServer::start(|_| Response::text(500, "no request expected")).await;
+        let mut account = auth_test_account("legacy-refresh", "legacy-access", auth::now() + 120, "client-test");
+        account.kind = auth::AccountKind::Microsoft {
+            refresh_token: "legacy-refresh".into(),
+            access_token: "legacy-access".into(),
+            expires_at: auth::now() + 120,
+            client_id: None,
+            ownership_verified: Some(auth::now()),
+            needs_reauth: false,
+            reauth_reason: None,
+        };
+        let root = seed_auth_root("legacy-no-client-id", account, "");
+        let endpoints = auth::AuthEndpoints::loopback(server.base());
+        let core = Core::new_with_auth_endpoints(Some(root.clone()), endpoints).unwrap();
+
+        let prepared = core.prepare_auth(None).await.expect("the still-valid Minecraft token launches");
+        assert_eq!(prepared.auth.access_token, "legacy-access");
+        let required = prepared.reauth.expect("re-auth is required");
+        assert!(required.reason.contains("must sign in once more"), "{}", required.reason);
+        assert!(server.requests().is_empty(), "no refresh is even attempted");
+        let stored = stored_microsoft(&root);
+        assert!(stored.needs_reauth);
         std::fs::remove_dir_all(root).unwrap();
     }
 

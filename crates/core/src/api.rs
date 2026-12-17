@@ -67,6 +67,14 @@ pub enum Command {
         #[serde(default)]
         target: u64,
     },
+    /// Delivers the pasted final-redirect address (or bare code) to a first-party Microsoft sign-in waiting
+    /// for it. `target` is the login request id (0 tolerates any active one). Answers `ok` when accepted, an
+    /// `error` event with the user-facing reason when the paste is invalid or no sign-in is waiting.
+    LoginPaste {
+        #[serde(default)]
+        target: u64,
+        text: String,
+    },
     AddOfflineAccount {
         name: String,
     },
@@ -516,6 +524,9 @@ pub enum Event {
     ModpackUpdate { request: u64, instance: String, update: Option<ModpackUpdate> },
     Accounts { request: u64, accounts: Vec<AccountSummary>, default: Option<String>, offline_allowed: bool },
     DeviceCode { request: u64, user_code: String, verification_uri: String, message: String },
+    /// First-party sign-in: the URL the user signs in at. The core already opened it in the browser; the UI
+    /// displays it for manual copying and then takes the pasted final-redirect address back via `login_paste`.
+    LoginUrl { request: u64, url: String },
     AccountAdded { request: u64, account: AccountSummary },
     /// This account must be signed in interactively again. `launched` says whether the game still started with its current valid token.
     AuthRequired { request: u64, account: String, name: String, reason: String, launched: bool },
@@ -792,16 +803,26 @@ async fn run(core: &Arc<Core>, sink: &Sink, watches: &Watches, request: u64, com
         Command::LoginMicrosoft { account: replace_account } => {
             let code_sink = sink.clone();
             let account = core
-                .login_microsoft_replacing(request, replace_account.as_deref(), move |code| {
-                    code_sink.emit(Event::DeviceCode {
-                        request,
-                        user_code: code.user_code.clone(),
-                        verification_uri: code.verification_uri.clone(),
-                        message: code.message.clone(),
-                    })
+                .login_microsoft_replacing(request, replace_account.as_deref(), move |prompt| {
+                    match prompt {
+                        crate::auth::LoginPrompt::Device(code) => code_sink.emit(Event::DeviceCode {
+                            request,
+                            user_code: code.user_code.clone(),
+                            verification_uri: code.verification_uri.clone(),
+                            message: code.message.clone(),
+                        }),
+                        crate::auth::LoginPrompt::Url { url } => code_sink.emit(Event::LoginUrl { request, url: url.clone() }),
+                    }
                 })
                 .await?;
             sink.emit(Event::AccountAdded { request, account: (&account).into() });
+        }
+        Command::LoginPaste { target, text } => {
+            match core.login_paste(target, &text) {
+                Ok(true) => sink.emit(Event::Ok { request }),
+                Ok(false) => sink.emit(Event::Error { request, message: "no Microsoft sign-in is waiting for a pasted address".into(), kind: None }),
+                Err(message) => sink.emit(Event::Error { request, message, kind: None }),
+            }
         }
         Command::CancelLogin { target } => {
             core.cancel_login_wait(target).await;

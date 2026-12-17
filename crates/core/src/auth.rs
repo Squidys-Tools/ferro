@@ -30,6 +30,13 @@ const MC_ENTITLEMENTS: &str = "https://api.minecraftservices.com/entitlements/li
 const MC_PROFILE: &str = "https://api.minecraftservices.com/minecraft/profile";
 pub(crate) const SCOPE: &str = "XboxLive.signin XboxLive.offline_access";
 
+// First-party (device-key) chain endpoints: the legacy live.com OAuth surface and the Xbox device/Sisu
+// services the official Minecraft Launcher uses. See first_party.rs.
+const LIVE_TOKEN: &str = "https://login.live.com/oauth20_token.srf";
+const XBOX_DEVICE_AUTH: &str = "https://device.auth.xboxlive.com/device/authenticate";
+const XBOX_SISU_AUTHENTICATE: &str = "https://sisu.xboxlive.com/authenticate";
+const XBOX_SISU_AUTHORIZE: &str = "https://sisu.xboxlive.com/authorize";
+
 pub(crate) const OFFLINE_GATE_MESSAGE: &str = "Offline accounts become available after a Microsoft account that owns Minecraft has signed in on this install. Open Settings > Accounts and choose Sign in.";
 
 /// Every remote endpoint in the sign-in chain. Tests point these at a loopback server.
@@ -44,12 +51,17 @@ pub(crate) struct AuthEndpoints {
     pub mc_legacy_login: String,
     pub mc_entitlements: String,
     pub mc_profile: String,
+    /// First-party chain (first_party.rs): legacy live.com OAuth token endpoint and Xbox device/Sisu services.
+    pub live_token: String,
+    pub xbox_device_auth: String,
+    pub xbox_sisu_authenticate: String,
+    pub xbox_sisu_authorize: String,
     pub device_poll_interval: Option<Duration>,
 }
 
 impl Default for AuthEndpoints {
     fn default() -> Self {
-        Self {
+        let production = Self {
             authorize: MS_AUTHORIZE.into(),
             device_code: MS_DEVICE_CODE.into(),
             token: MS_TOKEN.into(),
@@ -59,13 +71,25 @@ impl Default for AuthEndpoints {
             mc_legacy_login: MC_LEGACY_LOGIN.into(),
             mc_entitlements: MC_ENTITLEMENTS.into(),
             mc_profile: MC_PROFILE.into(),
+            live_token: LIVE_TOKEN.into(),
+            xbox_device_auth: XBOX_DEVICE_AUTH.into(),
+            xbox_sisu_authenticate: XBOX_SISU_AUTHENTICATE.into(),
+            xbox_sisu_authorize: XBOX_SISU_AUTHORIZE.into(),
             device_poll_interval: None,
+        };
+        #[cfg(debug_assertions)]
+        {
+            // Dev-only loopback override so the UI's sign-in flow can be smoke-tested end to end without real
+            // Microsoft traffic, mirroring FERRO_UPDATE_URL. Release builds never read it.
+            if let Some(base) = std::env::var("FERRO_AUTH_TEST_BASE").ok().and_then(nonblank) {
+                return Self::loopback(&base);
+            }
         }
+        production
     }
 }
 
 impl AuthEndpoints {
-    #[cfg(test)]
     pub(crate) fn loopback(base: &str) -> Self {
         Self {
             authorize: format!("{base}/authorize"),
@@ -77,6 +101,10 @@ impl AuthEndpoints {
             mc_legacy_login: format!("{base}/authentication/login_with_xbox"),
             mc_entitlements: format!("{base}/entitlements/license"),
             mc_profile: format!("{base}/minecraft/profile"),
+            live_token: format!("{base}/live/token"),
+            xbox_device_auth: format!("{base}/device/authenticate"),
+            xbox_sisu_authenticate: format!("{base}/sisu/authenticate"),
+            xbox_sisu_authorize: format!("{base}/sisu/authorize"),
             device_poll_interval: Some(Duration::from_millis(10)),
         }
     }
@@ -370,6 +398,9 @@ struct AuthErrorDetails {
     body: Option<String>,
 }
 
+/// Shorthand for fallible sign-in steps; keeps multi-chain dispatch code readable.
+pub(crate) type AuthResult<T> = Result<T, AuthError>;
+
 /// Sign-in/refresh failure with its response details intact for diagnostics, but a concise user-facing Display.
 #[derive(Debug)]
 pub(crate) struct AuthError {
@@ -392,15 +423,15 @@ impl AuthError {
         Self::new(kind, context, message)
     }
 
-    fn malformed(context: &'static str, err: impl fmt::Display) -> Self {
+    pub(crate) fn malformed(context: &'static str, err: impl fmt::Display) -> Self {
         Self::new(AuthErrorKind::Malformed, context, format!("the service returned an unexpected response ({err})"))
     }
 
-    fn network(context: &'static str, err: impl fmt::Display) -> Self {
+    pub(crate) fn network(context: &'static str, err: impl fmt::Display) -> Self {
         Self::new(AuthErrorKind::Network, context, format!("couldn't reach the service: {err}"))
     }
 
-    fn with_detail(mut self, detail: Option<String>) -> Self {
+    pub(crate) fn with_detail(mut self, detail: Option<String>) -> Self {
         self.details.detail = detail.filter(|s| !s.trim().is_empty());
         self
     }
@@ -465,6 +496,15 @@ pub struct DeviceCode {
     pub message: String,
 }
 
+/// What an interactive sign-in needs the user to see, whichever chain is running: either the device code of
+/// the configured-application flow, or the first-party sign-in URL to open (and, after the final redirect,
+/// paste the address back).
+#[derive(Debug, Clone)]
+pub enum LoginPrompt {
+    Device(DeviceCode),
+    Url { url: String },
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct MsToken {
     pub access_token: String,
@@ -508,10 +548,10 @@ pub(crate) async fn cancelable<T>(future: impl Future<Output = T>, cancel: &Sign
     }
 }
 
-struct ResponseBody {
-    status: u16,
-    retry_after: Option<Duration>,
-    text: String,
+pub(crate) struct ResponseBody {
+    pub(crate) status: u16,
+    pub(crate) retry_after: Option<Duration>,
+    pub(crate) text: String,
 }
 
 fn truncate_body(text: String) -> String {
@@ -524,7 +564,7 @@ fn truncate_body(text: String) -> String {
     out
 }
 
-async fn read_response(context: &'static str, resp: reqwest::Response) -> Result<ResponseBody, AuthError> {
+pub(crate) async fn read_response(context: &'static str, resp: reqwest::Response) -> Result<ResponseBody, AuthError> {
     let status = resp.status().as_u16();
     let retry_after = resp
         .headers()
@@ -546,7 +586,7 @@ fn response_error_parts(text: &str) -> (String, Option<String>) {
     (error, detail)
 }
 
-fn http_error(context: &'static str, body: ResponseBody) -> AuthError {
+pub(crate) fn http_error(context: &'static str, body: ResponseBody) -> AuthError {
     let (error, detail) = response_error_parts(&body.text);
     let lower = format!("{} {} {}", error, detail.as_deref().unwrap_or_default(), body.text).to_lowercase();
     let mut kind = AuthErrorKind::Http;
@@ -573,7 +613,7 @@ fn http_error(context: &'static str, body: ResponseBody) -> AuthError {
     err
 }
 
-async fn send_with_retry(context: &'static str, mut request: impl FnMut() -> reqwest::RequestBuilder) -> Result<reqwest::Response, AuthError> {
+pub(crate) async fn send_with_retry(context: &'static str, mut request: impl FnMut() -> reqwest::RequestBuilder) -> Result<reqwest::Response, AuthError> {
     let first = request().send().await.map_err(|e| AuthError::network(context, e))?;
     if !first.status().is_server_error() {
         return Ok(first);
@@ -583,7 +623,7 @@ async fn send_with_retry(context: &'static str, mut request: impl FnMut() -> req
     request().send().await.map_err(|e| AuthError::network(context, e))
 }
 
-async fn ms_token_from_response(context: &'static str, resp: reqwest::Response) -> Result<MsToken, AuthError> {
+pub(crate) async fn ms_token_from_response(context: &'static str, resp: reqwest::Response) -> Result<MsToken, AuthError> {
     let body = read_response(context, resp).await?;
     if !(200..300).contains(&body.status) {
         return Err(http_error(context, body));
@@ -593,8 +633,8 @@ async fn ms_token_from_response(context: &'static str, resp: reqwest::Response) 
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct XboxToken {
-    token: String,
+pub(crate) struct XboxToken {
+    pub(crate) token: String,
     display_claims: Claims,
 }
 
@@ -609,7 +649,7 @@ struct Xui {
 }
 
 impl XboxToken {
-    fn uhs(&self) -> Option<&str> {
+    pub(crate) fn uhs(&self) -> Option<&str> {
         self.display_claims.xui.first().map(|x| x.uhs.as_str())
     }
 }
@@ -638,8 +678,8 @@ struct Entitlement {
     name: String,
 }
 
-fn xsts_error(body: ResponseBody) -> AuthError {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&body.text) else { return http_error("Xbox authorization", body) };
+pub(crate) fn xsts_error(context: &'static str, body: ResponseBody) -> AuthError {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&body.text) else { return http_error(context, body) };
     let code = value.get("XErr").and_then(|v| v.as_u64());
     let redirect = value.get("Redirect").and_then(|v| v.as_str()).map(str::to_string);
     let detail = json_string(&value, &["Message", "message", "errorMessage"]).map(str::to_string);
@@ -652,17 +692,17 @@ fn xsts_error(body: ResponseBody) -> AuthError {
         Some(2148916238) => "this is a child account; add it to a Microsoft family and allow Xbox multiplayer, then try again",
         Some(2148916227) => "this Xbox account is suspended or banned",
         Some(code) => {
-            let mut err = AuthError::new(AuthErrorKind::Xsts, "Xbox authorization", format!("Xbox authorization was refused (XErr {code})"));
+            let mut err = AuthError::new(AuthErrorKind::Xsts, context, format!("Xbox authorization was refused (XErr {code})"));
             err.details.detail = detail;
             err.details.redirect = redirect;
             err.details.status = Some(body.status);
             err.details.body = Some(body.text);
             return err;
         }
-        None => return http_error("Xbox authorization", body),
+        None => return http_error(context, body),
     };
     let kind = if code == Some(2148916227) { AuthErrorKind::Banned } else { AuthErrorKind::Xsts };
-    let mut err = AuthError::new(kind, "Xbox authorization", message).with_detail(detail).with_body(body.text);
+    let mut err = AuthError::new(kind, context, message).with_detail(detail).with_body(body.text);
     err.details.redirect = redirect;
     err.details.status = Some(body.status);
     err
@@ -701,7 +741,7 @@ pub(crate) async fn minecraft_session(http: &reqwest::Client, endpoints: &AuthEn
     .await?;
     let xsts_body = read_response("Xbox authorization", xsts_resp).await?;
     if !(200..300).contains(&xsts_body.status) {
-        return Err(xsts_error(xsts_body));
+        return Err(xsts_error("Xbox authorization", xsts_body));
     }
     let xsts: XboxToken = serde_json::from_str(&xsts_body.text).map_err(|e| AuthError::malformed("Xbox authorization", e))?;
     let xsts_uhs = xsts.uhs().ok_or_else(|| AuthError::simple(AuthErrorKind::Malformed, "Xbox authorization", "the response had no user hash"))?.to_string();
@@ -710,7 +750,14 @@ pub(crate) async fn minecraft_session(http: &reqwest::Client, endpoints: &AuthEn
     }
 
     let xtoken = format!("XBL3.0 x={xsts_uhs};{}", xsts.token);
-    let mc = minecraft_login(http, endpoints, &xtoken).await?;
+    minecraft_session_from_xtoken(http, endpoints, &xtoken).await
+}
+
+/// Everything after the XSTS token: Minecraft services login, then the ownership and profile checks. The
+/// third-party chain and the first-party device-key chain both end here; the only difference is how the
+/// xtoken was produced.
+pub(crate) async fn minecraft_session_from_xtoken(http: &reqwest::Client, endpoints: &AuthEndpoints, xtoken: &str) -> Result<MinecraftSession, AuthError> {
+    let mc = minecraft_login(http, endpoints, xtoken).await?;
 
     let ent_url = format!("{}?requestId={}", endpoints.mc_entitlements, uuid::Uuid::new_v4());
     let ent_resp = send_with_retry("Minecraft ownership check", || http.get(&ent_url).header(reqwest::header::ACCEPT, "application/json").bearer_auth(&mc.access_token)).await?;
@@ -796,17 +843,17 @@ fn percent_encode(text: &str) -> String {
     out
 }
 
-fn base64url(bytes: &[u8]) -> String {
+pub(crate) fn base64url(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn random_urlsafe(bytes: usize) -> Result<String, AuthError> {
+pub(crate) fn random_urlsafe(bytes: usize) -> Result<String, AuthError> {
     let mut random = vec![0_u8; bytes];
     getrandom::fill(&mut random).map_err(|e| AuthError::simple(AuthErrorKind::Browser, "browser sign-in", format!("no system randomness for sign-in: {e}")))?;
     Ok(base64url(&random))
 }
 
-fn pkce_pair() -> Result<(String, String), AuthError> {
+pub(crate) fn pkce_pair() -> Result<(String, String), AuthError> {
     let verifier = random_urlsafe(32)?;
     let challenge = base64url(&sha2::Sha256::digest(verifier.as_bytes()));
     Ok((verifier, challenge))
@@ -1019,13 +1066,13 @@ pub(crate) async fn sign_in(
     http: &reqwest::Client,
     endpoints: &AuthEndpoints,
     client_id: &str,
-    on_code: impl FnOnce(&DeviceCode) + Send,
+    on_prompt: impl FnOnce(&LoginPrompt) + Send,
     cancel: SignInCancel,
     open_browser: BrowserOpener,
 ) -> Result<Account, AuthError> {
     let device_cancel = cancel.clone();
     let browser_cancel = cancel.clone();
-    let device = device_ms_token(http, endpoints, client_id, on_code, device_cancel);
+    let device = device_ms_token(http, endpoints, client_id, |code| on_prompt(&LoginPrompt::Device(code.clone())), device_cancel);
     let browser = browser_ms_token(http, endpoints, client_id, browser_cancel, open_browser);
     let token = cancelable(race_ms_token(device, browser), &cancel).await??;
     let session = cancelable(minecraft_session(http, endpoints, &token.access_token), &cancel).await??;
@@ -1049,15 +1096,15 @@ pub(crate) fn account_from_parts(client_id: &str, refresh_token: String, session
 }
 
 /// Demo roots don't talk to Microsoft. This deterministic fake sign-in exercises the real UI and cancellation path.
-pub(crate) async fn demo_sign_in(on_code: impl FnOnce(&DeviceCode) + Send, cancel: SignInCancel) -> Result<Account, AuthError> {
-    on_code(&DeviceCode {
+pub(crate) async fn demo_sign_in(on_prompt: impl FnOnce(&LoginPrompt) + Send, cancel: SignInCancel) -> Result<Account, AuthError> {
+    on_prompt(&LoginPrompt::Device(DeviceCode {
         user_code: "FERRO-DEMO".into(),
         device_code: "demo-device-code".into(),
         verification_uri: "https://www.microsoft.com/link".into(),
         expires_in: 900,
         interval: 5,
         message: "Demo sign-in: no network request is made.".into(),
-    });
+    }));
     cancelable(tokio::time::sleep(Duration::from_secs(5)), &cancel).await?;
     Ok(account_from_parts(
         "demo",
@@ -1161,7 +1208,7 @@ mod tests {
         ];
         for (code, snippet, kind) in cases {
             let text = format!(r#"{{"XErr":{code},"Message":"xsts detail","Redirect":"https://xbox.example.test/help"}}"#);
-            let err = xsts_error(ResponseBody { status: 401, retry_after: None, text: text.clone() });
+            let err = xsts_error("Xbox authorization", ResponseBody { status: 401, retry_after: None, text: text.clone() });
             assert_eq!(err.kind(), kind, "{code}");
             assert_eq!(err.redirect(), Some("https://xbox.example.test/help"));
             assert_eq!(err.body(), Some(text.as_str()));
@@ -1571,7 +1618,12 @@ mod tests {
         let opener: BrowserOpener = Arc::new(|_| Ok(()));
         let (_tx, rx) = cancel_pair();
         let mut user_code = String::new();
-        let account = sign_in(&reqwest::Client::new(), &endpoints, CLIENT_ID, |code| user_code = code.user_code.clone(), rx, opener).await.expect("sign-in succeeds");
+        let account = sign_in(&reqwest::Client::new(), &endpoints, CLIENT_ID, |prompt| {
+            let LoginPrompt::Device(code) = prompt else { panic!("the configured-application flow prompts with a device code") };
+            user_code = code.user_code.clone();
+        }, rx, opener)
+        .await
+        .expect("sign-in succeeds");
         assert_eq!(user_code, "RACE-CODE");
         assert_eq!(account.name, "PlayerOne");
         assert!(account.verified_ownership());

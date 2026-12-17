@@ -701,21 +701,86 @@ async fn main() -> Result<()> {
         }
         Cmd::Account { command } => match command {
             AccountCmd::Login => {
-                let login = core.login_microsoft(0, |code| {
-                    eprintln!("A browser sign-in page opens automatically. If it doesn't work, open {} and enter code {}", code.verification_uri, code.user_code);
+                // Prompts arrive mid-flow: the device code of the configured-application flow, or the
+                // first-party sign-in URL (after which the flow waits for the pasted redirect address).
+                let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<ferro_core::auth::LoginPrompt>();
+                let login = core.login_microsoft(0, move |prompt| {
+                    let _ = prompt_tx.send(prompt.clone());
                 });
                 tokio::pin!(login);
-                let account = tokio::select! {
-                    result = &mut login => result?,
-                    signal = tokio::signal::ctrl_c() => {
-                        signal.context("listening for Ctrl+C")?;
-                        eprintln!("\ncancelling sign-in...");
-                        core.cancel_login_wait(0).await;
-                        // Wait until both sign-in methods have actually stopped before exiting.
-                        login.await?
+                // Lines from stdin are pasted sign-in redirects. The reader only starts once the first-party
+                // flow asks for a paste, so other sign-in methods never consume stdin; piped input works the
+                // same as typing.
+                let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                let mut stdin_started = false;
+                // The result is handled rather than propagated: the stdin reader is a blocking task that can
+                // never finish (the pipe stays open), and tokio's shutdown waits on blocking tasks forever —
+                // this command must exit explicitly once the sign-in future is done with it.
+                let outcome: Result<ferro_core::auth::Account> = loop {
+                    tokio::select! {
+                        result = &mut login => break result,
+                        signal = tokio::signal::ctrl_c() => {
+                            if let Err(err) = signal {
+                                break Err(err).context("listening for Ctrl+C");
+                            }
+                            eprintln!("\ncancelling sign-in...");
+                            core.cancel_login_wait(0).await;
+                            // Wait until both sign-in methods have actually stopped before exiting.
+                            break login.await;
+                        }
+                        prompt = prompt_rx.recv() => {
+                            match prompt {
+                                Some(ferro_core::auth::LoginPrompt::Device(code)) => {
+                                    eprintln!("A browser sign-in page opens automatically. If it doesn't work, open {} and enter code {}", code.verification_uri, code.user_code);
+                                }
+                                Some(ferro_core::auth::LoginPrompt::Url { url }) => {
+                                    eprintln!("Sign in with Microsoft in the browser window that opened (or open this address yourself):");
+                                    eprintln!("{url}");
+                                    eprintln!();
+                                    eprintln!("When the browser finishes, it lands on a blank page. Copy that page's full address and paste it here:");
+                                    if !stdin_started {
+                                        stdin_started = true;
+                                        let line_tx = line_tx.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            use std::io::BufRead;
+                                            let stdin = std::io::stdin();
+                                            for line in stdin.lock().lines() {
+                                                let Ok(line) = line else { break };
+                                                if line_tx.send(line).is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        line = line_rx.recv() => {
+                            if let Some(line) = line {
+                                match core.login_paste(0, &line) {
+                                    Ok(true) => eprintln!("finishing sign-in..."),
+                                    Ok(false) => {}
+                                    Err(message) => eprintln!("that didn't work: {message}"),
+                                }
+                            }
+                        }
                     }
                 };
-                println!("signed in as {}", account.name);
+                // std::process::exit skips destructors, so stdout must be flushed by hand — everything
+                // else the exit skips belongs to the runtime that would otherwise hang on the stdin reader.
+                match outcome {
+                    Ok(account) => {
+                        println!("signed in as {}", account.name);
+                        let _ = std::io::stdout().flush();
+                        std::process::exit(0);
+                    }
+                    Err(err) => {
+                        eprintln!("error: {err:#}");
+                        let _ = std::io::stdout().flush();
+                        std::process::exit(1);
+                    }
+                }
             }
             AccountCmd::Offline { name } => {
                 let a = core.add_offline(&name).await?;

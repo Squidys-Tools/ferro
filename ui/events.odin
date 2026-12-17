@@ -423,7 +423,29 @@ finish_microsoft_signin :: proc() {
 	app.msa_cancel = 0
 	replace(&app.device_code, "")
 	replace(&app.device_uri, "")
+	replace(&app.login_url, "")
+	replace(&app.login_paste_error, "")
+	strings.builder_reset(&app.login_paste.text)
+	app.login_paste_request = 0
+	app.login_paste_accepted = false
 	if app.dialog.kind == .Sign_In {close_dialog()}
+}
+
+// Sends the pasted redirect address to the waiting first-party sign-in. The core validates it and either
+// accepts (ok event) or answers with the exact reason it couldn't be used, shown next to the field.
+submit_login_paste :: proc() {
+	if app.msa_request == 0 || app.login_paste_request != 0 || app.login_paste_accepted {return}
+	text := strings.trim_space(strings.to_string(app.login_paste.text))
+	if text == "" {
+		replace(&app.login_paste_error, "Paste the browser page's address first; it appears once Microsoft sign-in finishes there.")
+		return
+	}
+	replace(&app.login_paste_error, "")
+	app.login_paste_request = send(struct {
+		op:     string,
+		target: u64,
+		text:   string,
+	} {"login_paste", app.msa_request, text})
 }
 
 handle_event :: proc(e: json.Object) {
@@ -799,6 +821,12 @@ handle_event :: proc(e: json.Object) {
 		send(struct {op: string} {"list_accounts"})
 	case "ok":
 		if request == app.msa_cancel {app.msa_cancel = 0}
+		if request != 0 && request == app.login_paste_request {
+			// The core took the paste; the flow is exchanging tokens and the account arrives as its own event.
+			app.login_paste_request = 0
+			app.login_paste_accepted = true
+			return
+		}
 		if request == app.op.request {
 			app.op.request = 0
 			set_status("Modpack exported")
@@ -818,6 +846,12 @@ handle_event :: proc(e: json.Object) {
 		replace(&app.device_code, jstr(e, "user_code"))
 		replace(&app.device_uri, jstr(e, "verification_uri"))
 		if app.dialog.kind != .Sign_In {open_dialog(.Sign_In, "Sign in with Microsoft")}
+	case "login_url":
+		if request != app.msa_request {return}
+		replace(&app.login_url, jstr(e, "url"))
+		if app.dialog.kind != .Sign_In {open_dialog(.Sign_In, "Sign in with Microsoft")}
+		// The paste is the next thing the user does; focus the field as the flow reaches it.
+		ui.focus = id("field:Paste the page address here")
 	case "progress":
 		stage := jstr(e, "stage")
 		done, total := u64(jnum(e, "done")), u64(jnum(e, "total"))
@@ -911,6 +945,12 @@ handle_event :: proc(e: json.Object) {
 		if request == app.msa_request && jstr(e, "kind") == "cancelled" {
 			finish_microsoft_signin()
 			set_status("Microsoft sign-in cancelled")
+			return
+		}
+		if request != 0 && request == app.login_paste_request {
+			// A refused paste is not a sign-in failure: the flow keeps waiting and the field keeps the text.
+			app.login_paste_request = 0
+			replace(&app.login_paste_error, message)
 			return
 		}
 		if request != 0 && request == app.blocked.request && strings.contains(message, "cancelled while waiting") {
