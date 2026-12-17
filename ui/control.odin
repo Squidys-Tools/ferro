@@ -310,6 +310,20 @@ control_widgets :: proc() -> string {
 control_state :: proc() -> string {
 	selected_id, selected_name: string
 	if inst, ok := selected_instance(); ok {selected_id, selected_name = inst.id, inst.name}
+	// Scroll offsets keyed by scroll area, so a verification run can assert that a wheel actually
+	// moved a list instead of inferring it from widget positions.
+	scrolls := make(map[string]f32, context.temp_allocator)
+	for k, v in ui.scroll {
+		// The keys are fnv hashes of the label strings; keep the stable, well-known ones readable.
+		name := fmt.tprintf("%x", k)
+		for known in KNOWN_SCROLL_KEYS {
+			if id(known) == k {
+				name = strings.clone(known, context.temp_allocator)
+				break
+			}
+		}
+		scrolls[name] = v
+	}
 	data, _ := json.marshal(
 		struct {
 			ok:                  bool,
@@ -323,6 +337,8 @@ control_state :: proc() -> string {
 			running:             bool,
 			instances:           int,
 			demo:                bool,
+			mouse_x, mouse_y:    f32,
+			scrolls:             map[string]f32,
 		} {
 			true,
 			fmt.tprint(app.page),
@@ -339,8 +355,13 @@ control_state :: proc() -> string {
 			app.launch.running,
 			len(app.instances),
 			app.demo,
+			ui.mouse.x, ui.mouse.y,
+			scrolls,
 		},
 		allocator = context.temp_allocator,
 	)
 	return strings.clone(string(data))
 }
+
+// Scroll-area labels verification cares about; scroll keys in `state` use these names when they match.
+KNOWN_SCROLL_KEYS :: []string{"instances", "results", "overview", "content", "log", "instance-settings", "import-sources", "versions", "launch-check", "diag-preview", "diag-desc"}
