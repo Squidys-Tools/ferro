@@ -15,6 +15,8 @@ pub mod processes;
 pub mod registry;
 #[cfg(windows)]
 mod restart_manager;
+#[cfg(test)]
+pub mod testutil;
 #[cfg(windows)]
 pub mod shortcuts;
 #[cfg(windows)]

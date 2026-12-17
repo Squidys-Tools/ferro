@@ -71,6 +71,39 @@ pub(crate) fn fold_key(text: &str) -> String {
     }
 }
 
+/// Byte-oriented form of `fold_key` for unix paths, where a file name is a byte string that need not be valid
+/// UTF-8. Each maximal valid-UTF-8 span is folded exactly like `fold_key` (NFD + simple uppercase); invalid
+/// bytes pass through unchanged. Keys built this way are still only ever compared against other keys, so the
+/// exact treatment of invalid bytes matters only for distinctness — and distinct byte strings always produce
+/// distinct keys (the fold never *introduces* invalid bytes, so a valid span can never collide with passthrough
+/// bytes). On macOS this is theoretical armor: APFS refuses invalid-UTF-8 names at the VFS layer, so in
+/// practice every span is the whole name.
+#[cfg(unix)]
+pub(crate) fn fold_key_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                out.extend_from_slice(fold_key(valid).as_bytes());
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    // The prefix is valid UTF-8 by the contract of `valid_up_to`.
+                    let span = std::str::from_utf8(&rest[..valid_up_to]).expect("valid_up_to prefix is valid UTF-8");
+                    out.extend_from_slice(fold_key(span).as_bytes());
+                }
+                let bad = err.error_len().unwrap_or(rest.len() - valid_up_to);
+                out.extend_from_slice(&rest[valid_up_to..valid_up_to + bad]);
+                rest = &rest[valid_up_to + bad..];
+            }
+        }
+    }
+    out
+}
+
 // Windows-domain folding used inside Windows-domain path keys (launcher_import) and for raw UTF-16 names that
 // may hold unpaired surrogates (valid file names on both NTFS and APFS; in-place because surrogate pairs must
 // stay exactly as they are). These are intentionally the *same implementation* as `fold_key` on every platform:

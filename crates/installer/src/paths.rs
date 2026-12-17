@@ -522,7 +522,8 @@ fn canonical_path_form(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::{create_junction, temp_test_dir};
+    use crate::testutil::temp_test_dir;
+    use crate::util::create_junction;
     use windows_sys::Win32::Storage::FileSystem::{
         GetShortPathNameW, GetVolumeNameForVolumeMountPointW,
     };

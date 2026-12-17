@@ -1,3 +1,7 @@
+// Removal behavior is exercised through the Win32 install pipeline; there is nothing unix-specific
+// to test here until the macOS installer stream lands.
+#![cfg(windows)]
+
 use std::path::{Path, PathBuf};
 
 use ferro_installer::archive::PayloadEntry;

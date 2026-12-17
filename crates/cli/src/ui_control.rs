@@ -2,6 +2,8 @@
 //! synthetic mouse input at pixel coordinates.
 
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::path::Path;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
@@ -58,13 +60,37 @@ fn pipe_path(pid: u32) -> PathBuf {
 }
 
 /// POSIX has no named pipes in the Windows sense; the control channel is a unix socket in the user's temp dir.
-/// Provisional (port stream 6 owns the UI side and may move it, e.g. under the data root): the location must be
-/// independent of which `--root` the window uses, and `$TMPDIR` is the only per-user directory a client can find
-/// without knowing the root. Note several roots mean several windows are distinguishable only by pid, same as
-/// on Windows.
+/// Settled contract (macOS port stream 6): `$TMPDIR/ferro-ui-<pid>.sock`. The location must be independent of
+/// which `--root` the window uses — the CLI driving a window does not know that window's root — and `$TMPDIR`
+/// is the only per-user directory satisfying that on macOS. macOS per-user temp dirs are already `drwx------`,
+/// so only the same user can even see the socket; the server additionally verifies peer credentials (see
+/// `spike/reports/phase1-stream67-ffi-tail.md` for the full contract the UI implements). Note several roots
+/// mean several windows are distinguishable only by pid, same as on Windows.
 #[cfg(unix)]
 fn pipe_path(pid: u32) -> PathBuf {
-    std::env::temp_dir().join(format!("{PIPE_PREFIX}{pid}.sock"))
+    socket_dir().join(format!("{PIPE_PREFIX}{pid}.sock"))
+}
+
+#[cfg(unix)]
+fn socket_dir() -> PathBuf {
+    std::env::temp_dir()
+}
+
+/// Pids of every control socket in `dir`, sorted. Stale sockets (process exited without unlinking) are not
+/// filtered here: connecting to one fails fast with ECONNREFUSED, which the caller surfaces as "no window".
+#[cfg(unix)]
+fn scan_socket_pids(dir: &Path) -> Vec<u32> {
+    let mut pids: Vec<u32> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            name.strip_prefix(PIPE_PREFIX)?.strip_suffix(".sock")?.parse().ok()
+        })
+        .collect();
+    pids.sort_unstable();
+    pids
 }
 
 /// The control socket of the only running ferro-ui, or of `pid`.
@@ -91,14 +117,7 @@ fn find_pipe(pid: Option<u32>) -> Result<PathBuf> {
     if let Some(pid) = pid {
         return Ok(pipe_path(pid));
     }
-    let mut pids: Vec<u32> = std::fs::read_dir(std::env::temp_dir())
-        .context("listing control sockets")?
-        .filter_map(|e| {
-            let name = e.ok()?.file_name().to_str()?.to_string();
-            name.strip_prefix(PIPE_PREFIX)?.strip_suffix(".sock")?.parse().ok()
-        })
-        .collect();
-    pids.sort_unstable();
+    let pids = scan_socket_pids(&socket_dir());
     match pids.as_slice() {
         [] => bail!("no ferro-ui window is running"),
         [pid] => Ok(pipe_path(*pid)),
@@ -121,16 +140,23 @@ pub fn call(pid: Option<u32>, request: &Value) -> Result<Value> {
     serde_json::from_str(&line).with_context(|| format!("bad reply: {line:?}"))
 }
 
-/// Sends one request line and reads one reply line.
+/// Sends one request line to the socket at `path` and reads one reply line. The protocol is deliberately
+/// identical to the Windows pipe's: one JSON object per line in each direction, exactly one reply per request.
 #[cfg(unix)]
-pub fn call(pid: Option<u32>, request: &Value) -> Result<Value> {
+pub fn call_at(path: &Path, request: &Value) -> Result<Value> {
     use std::os::unix::net::UnixStream;
-    let path = find_pipe(pid)?;
-    let mut socket = UnixStream::connect(&path).with_context(|| format!("connecting to {}", path.display()))?;
+    let mut socket = UnixStream::connect(path).with_context(|| format!("connecting to {}", path.display()))?;
     writeln!(socket, "{request}")?;
     let mut line = String::new();
     BufReader::new(socket).read_line(&mut line)?;
     serde_json::from_str(&line).with_context(|| format!("bad reply: {line:?}"))
+}
+
+/// Sends one request line and reads one reply line.
+#[cfg(unix)]
+pub fn call(pid: Option<u32>, request: &Value) -> Result<Value> {
+    let path = find_pipe(pid)?;
+    call_at(&path, request)
 }
 
 pub fn run(pid: Option<u32>, cmd: UiCmd) -> Result<()> {
@@ -174,5 +200,26 @@ mod tests {
         assert_eq!(click, json!({"op": "click", "name": "button:Launch", "double": false}));
         let key = UiCmd::Key { key: "1".into(), ctrl: true, shift: false }.request();
         assert_eq!(key, json!({"op": "key", "key": "1", "ctrl": true, "shift": false}));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_socket_pids_finds_control_sockets() {
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("ferro-scan-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(scan_socket_pids(&dir).is_empty());
+        // Noise files don't parse.
+        std::fs::write(dir.join("ferro-ui-abc.sock"), "").unwrap();
+        std::fs::write(dir.join("ferro-ui-1.txt"), "").unwrap();
+        std::fs::write(dir.join("other-5.sock"), "").unwrap();
+        assert!(scan_socket_pids(&dir).is_empty());
+        let mut listeners = Vec::new();
+        for pid in [4242u32, 1234, 7777] {
+            listeners.push(UnixListener::bind(dir.join(format!("ferro-ui-{pid}.sock"))).unwrap());
+        }
+        assert_eq!(scan_socket_pids(&dir), vec![1234, 4242, 7777]);
+        drop(listeners);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

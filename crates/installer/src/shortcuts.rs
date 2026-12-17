@@ -255,7 +255,7 @@ fn read_shortcut_target(path: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::temp_test_dir;
+    use crate::testutil::temp_test_dir;
 
     #[test]
     fn shortcut_target_round_trips() {
