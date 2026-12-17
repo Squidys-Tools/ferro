@@ -3,8 +3,6 @@ package ferro_ui
 // Keyboard input and focus navigation. Widgets still use the immediate-mode mouse path; this file turns key
 // messages into per-frame events, moves focus through the previous frame's draw order, and applies app shortcuts.
 
-import win "core:sys/windows"
-
 // Focus loss means the key-up may never reach us; don't let stale modifiers reinterpret the next keys.
 keyboard_focus_lost :: proc() {
 	ui.ctrl_down = false
@@ -14,20 +12,19 @@ keyboard_focus_lost :: proc() {
 }
 
 // Tracks modifiers ourselves: verification input (and any SendMessage input) doesn't affect GetKeyState.
-keyboard_key :: proc(wparam: win.WPARAM, down: bool) {
-	vk := u32(wparam)
+keyboard_key :: proc(vk: u32, down: bool) {
 	switch vk {
-	case win.VK_SHIFT, win.VK_LSHIFT, win.VK_RSHIFT:
+	case VK_SHIFT, VK_LSHIFT, VK_RSHIFT:
 		ui.shift_down = down
 		return
-	case win.VK_CONTROL, win.VK_LCONTROL, win.VK_RCONTROL:
+	case VK_CONTROL, VK_LCONTROL, VK_RCONTROL:
 		ui.ctrl_down = down
 		return
 	}
 	if !down {
 		return
 	}
-	if vk == win.VK_ESCAPE {
+	if vk == VK_ESCAPE {
 		ui.escape = true
 	} else {
 		append(&ui.keys, Key_Event{vk, ui.ctrl_down, ui.shift_down, false})
@@ -50,7 +47,7 @@ take_key :: proc(vk: u32, include_ctrl := false) -> bool {
 take_activation :: proc() -> bool {
 	found := false
 	for &k in ui.keys {
-		if k.consumed || k.ctrl || (k.vk != win.VK_RETURN && k.vk != win.VK_SPACE) {continue}
+		if k.consumed || k.ctrl || (k.vk != VK_RETURN && k.vk != VK_SPACE) {continue}
 		k.consumed = true
 		found = true
 	}
@@ -132,8 +129,8 @@ move_row_focus :: proc(prefix: string, options: []string) {
 		return
 	}
 	delta := 0
-	if take_key(win.VK_LEFT) {delta -= 1}
-	if take_key(win.VK_RIGHT) {delta += 1}
+	if take_key(VK_LEFT) {delta -= 1}
+	if take_key(VK_RIGHT) {delta += 1}
 	if delta == 0 {
 		return
 	}
@@ -211,12 +208,12 @@ keyboard_begin_frame :: proc() {
 			}
 			continue
 		}
-		if k.vk == win.VK_TAB {
+		if k.vk == VK_TAB {
 			move_focus(-1 if k.shift else 1, layer)
 			k.consumed = true
 			continue
 		}
-		if layer == 0 && k.vk == win.VK_F5 {
+		if layer == 0 && k.vk == VK_F5 {
 			refresh_current()
 			k.consumed = true
 			continue
@@ -224,8 +221,8 @@ keyboard_begin_frame :: proc() {
 		if layer == 1 {
 			delta := 0
 			switch k.vk {
-			case win.VK_UP, win.VK_LEFT: delta = -1
-			case win.VK_DOWN, win.VK_RIGHT: delta = 1
+			case VK_UP, VK_LEFT: delta = -1
+			case VK_DOWN, VK_RIGHT: delta = 1
 			}
 			if delta != 0 {
 				move_focus(delta, layer)

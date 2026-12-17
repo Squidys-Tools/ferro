@@ -4,19 +4,11 @@ import win "core:sys/windows"
 import d3d "vendor:directx/d3d11"
 import dxgi "vendor:directx/dxgi"
 
+gpu_api_name :: "Direct3D 11"
+CORE_LIBRARY :: "ferro.dll"
+
 VS_SHADER :: #load(".generated/vs.bin")
 PS_SHADER :: #load(".generated/ps.bin")
-
-Quad :: struct {
-	rect:   [4]f32,
-	uv:     [4]f32,
-	color:  Color,
-	bcolor: Color,
-	params: [4]f32,
-	clip:   [4]f32,
-}
-
-NO_CLIP :: [4]f32{-1e9, -1e9, 1e9, 1e9}
 
 Gfx :: struct {
 	device:       ^d3d.IDevice,
@@ -50,23 +42,12 @@ Gfx :: struct {
 	clip:         [4]f32,
 }
 
-// Every quad goes through here so it picks up the current clip rectangle.
-push_quad :: proc(g: ^Gfx, q: Quad) {
-	q := q
-	q.clip = g.clip
-	if g.alpha < 1 {
-		q.color.a *= g.alpha
-		q.bcolor.a *= g.alpha
-	}
-	q.rect.y += g.offset_y
-	append(&g.quads, q)
-}
-
 failed :: proc(hr: d3d.HRESULT) -> bool {
 	return hr < 0
 }
 
-gfx_init :: proc(g: ^Gfx, hwnd: win.HWND) -> (ok: bool) {
+gfx_init :: proc(g: ^Gfx, target: rawptr) -> (ok: bool) {
+	hwnd := win.HWND(target)
 	levels := [?]d3d.FEATURE_LEVEL{._11_0}
 	if failed(d3d.CreateDevice(nil, .HARDWARE, nil, {.BGRA_SUPPORT}, &levels[0], len(levels), d3d.SDK_VERSION, &g.device, nil, &g.ctx)) {
 		return false
@@ -157,11 +138,6 @@ gfx_init :: proc(g: ^Gfx, hwnd: win.HWND) -> (ok: bool) {
 	return true
 }
 
-ICON_ATLAS :: 1024
-IMAGE_ATLAS :: 2048
-IMAGE_CELL :: 1024 // each theme image is scaled to fit one quadrant
-IMAGE_SLOTS :: 4
-
 gfx_ensure_texture :: proc(g: ^Gfx, tex: ^^d3d.ITexture2D, srv: ^^d3d.IShaderResourceView, width, height: u32) -> bool {
 	if tex^ != nil {
 		return true
@@ -195,13 +171,6 @@ gfx_image_upload :: proc(g: ^Gfx, slot, width, height: int, rgba: []u8) {
 	box := d3d.BOX{x, y, 0, x + u32(width), y + u32(height), 1}
 	g.ctx->UpdateSubresource((^d3d.IResource)(g.image_tex), 0, &box, raw_data(rgba), u32(width * 4), 0)
 }
-
-THUMB_ATLAS :: 2048
-THUMB_W :: 256
-THUMB_H :: 144
-
-SKIN_ATLAS :: 1024
-SKIN_CELL :: 64
 
 // Copies a skin preview (at most SKIN_CELL x SKIN_CELL) into cell `slot` of the skin atlas.
 gfx_skin_upload :: proc(g: ^Gfx, slot, width, height: int, rgba: []u8) {
@@ -366,7 +335,7 @@ gfx_frame :: proc(g: ^Gfx, clear_color: Color, sync_interval: u32) {
 		g.ctx->DrawInstanced(4, u32(count), 0, 0)
 	}
 	if g.swapchain->Present(sync_interval, {}) == DXGI_STATUS_OCCLUDED {
-		win.SetTimer(app.hwnd, OCCLUDED_TIMER, 250, nil)
+		win.SetTimer(app_hwnd(), OCCLUDED_TIMER, 250, nil)
 	}
 	clear_dynamic_array(&g.quads)
 }

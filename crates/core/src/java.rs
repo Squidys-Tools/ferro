@@ -13,6 +13,7 @@ use crate::paths::Paths;
 const RUNTIME_INDEX: &str =
     "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
 const MARKER: &str = ".ferro-manifest";
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Deserialize)]
@@ -120,7 +121,9 @@ pub async fn ensure_base_cds(javaw: &Path, compact_headers: bool) -> Result<()> 
     if compact_headers {
         cmd.arg("-XX:+UseCompactObjectHeaders");
     }
-    let out = cmd.arg("-Xshare:dump").creation_flags(CREATE_NO_WINDOW).output().await.context("running -Xshare:dump")?;
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd.arg("-Xshare:dump").output().await.context("running -Xshare:dump")?;
     if !out.status.success() {
         bail!("-Xshare:dump failed: {}", String::from_utf8_lossy(&out.stderr));
     }

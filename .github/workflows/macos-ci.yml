@@ -1,0 +1,86 @@
+# macOS arm64 CI for the macOS port, additive to ci.yml (which stays Windows-only).
+# Runs on the GitHub mirror (Squidys-Tools/ferro) of https://git.cafe/squidllee/ferro.
+# Mirrors the Windows job's structure: rust toolchain + Odin + clippy + tests + release
+# artifact, but for aarch64-apple-darwin. The workspace excludes crates/installer and
+# crates/shaderc on macOS — both are Windows-only by design — so every cargo invocation
+# uses the explicit package list in MACOS_PACKAGES.
+name: CI (macOS)
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-macos-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  ODIN_RELEASE: dev-2026-12
+  # crates/installer (Win32 installer) and crates/shaderc (D3DCompiler shim) are
+  # Windows-only; there is no per-platform default-members in cargo, so list what
+  # macOS builds explicitly. ferro-sign is pure Rust and portable.
+  MACOS_PACKAGES: -p ferro-core -p ferro-ffi -p ferro-cli -p ferro-sign
+  MACOS_TARGET: aarch64-apple-darwin
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Rust toolchain (aarch64-apple-darwin)
+        run: |
+          rustup toolchain install stable-aarch64-apple-darwin --profile minimal --component clippy
+          rustup default stable-aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Odin
+        run: |
+          mkdir -p "$RUNNER_TEMP/odin"
+          gh release download "$ODIN_RELEASE" --repo odin-lang/Odin --pattern "odin-macos-arm64-*.tar.gz" --output "$RUNNER_TEMP/odin.tar.gz"
+          tar -xzf "$RUNNER_TEMP/odin.tar.gz" -C "$RUNNER_TEMP/odin"
+          odin_bin="$(find "$RUNNER_TEMP/odin" -type f -name odin | head -n 1)"
+          if [ -z "$odin_bin" ]; then echo "odin binary not found in $ODIN_RELEASE" >&2; exit 1; fi
+          chmod +x "$odin_bin"
+          dirname "$odin_bin" >> "$GITHUB_PATH"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Clippy
+        run: cargo clippy $MACOS_PACKAGES --target "$MACOS_TARGET" -- -D warnings
+
+      - name: Tests
+        run: cargo test $MACOS_PACKAGES --target "$MACOS_TARGET"
+
+      - name: Release build (ferro.app zip)
+        run: scripts/release-macos.sh
+        env:
+          # Compiled into libferro.dylib and ferro. Empty for forks and PRs without the secret: the build then simply
+          # has no CurseForge.
+          CURSEFORGE_API_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
+          # Compiled in as the Microsoft public-client application id. Empty means sign-in is unavailable in that build.
+          FERRO_MSA_CLIENT_ID: ${{ secrets.MSA_CLIENT_ID }}
+
+      # Runs after the release build because compiling the ui package needs the
+      # offline-compiled shader blobs in ui/.generated (same dependency as on Windows).
+      - name: Odin UI tests
+        run: odin test ui -out:target/odin-tests.exe
+
+      - name: CLI smoke
+        run: |
+          "target/$MACOS_TARGET/release/ferro" --version
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ferro-macos-arm64-${{ github.sha }}
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 14

@@ -10,4 +10,9 @@ crate-type = ["cdylib"]
 
 [dependencies]
 ferro-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"

@@ -10,7 +10,6 @@ import "core:os"
 import "core:path/filepath"
 import "core:reflect"
 import "core:strings"
-import win "core:sys/windows"
 
 Slot_Hit :: struct {
 	slot: Slot,
@@ -234,7 +233,7 @@ page_theme_editor :: proc(r: Rect) {
 				stem := filepath.stem(path)
 				id := stem
 				for n := 2; os.exists(theme_path(id)); n += 1 {id = concat({stem, "-", itoa(n)})}
-				if win.CopyFileW(win.utf8_to_wstring(path, context.temp_allocator), win.utf8_to_wstring(theme_path(id), context.temp_allocator), false) {
+				if platform_copy_file(path, theme_path(id)) {
 					refresh_theme_list()
 					choose_theme(id)
 					editor_open()
@@ -433,7 +432,7 @@ editor_slot_panel :: proc(px: f32, py: ^f32, pw: f32) {
 		if path, ok := file_dialog(false, "", "Images (*.png, *.jpg, *.webp)\x00*.png;*.jpg;*.jpeg;*.webp\x00", "png"); ok {
 			base := filepath.base(path)
 			target, _ := filepath.join({app.themes_dir, base}, context.temp_allocator)
-			if target == path || win.CopyFileW(win.utf8_to_wstring(path, context.temp_allocator), win.utf8_to_wstring(target, context.temp_allocator), false) {
+			if target == path || platform_copy_file(path, target) {
 				f.image = strings.clone(base, a)
 				if f.image_opacity == nil {f.image_opacity = 1}
 				set(name, f)

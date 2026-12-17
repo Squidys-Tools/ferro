@@ -307,7 +307,7 @@ impl Core {
             config: std::sync::Mutex::new(config),
             accounts_lock: Default::default(),
             auth_endpoints,
-            browser_opener: Arc::new(crate::win::open_url),
+            browser_opener: Arc::new(crate::sys::open_url),
             login_cancel: Default::default(),
             content_lock: Default::default(),
             servers_lock: Default::default(),
@@ -1277,7 +1277,7 @@ impl Core {
     }
 
     fn physical_memory_mb(&self) -> Option<u32> {
-        if self.demo.is_some() { Some(demo::TOTAL_MEMORY_MB) } else { crate::win::physical_memory_mb() }
+        if self.demo.is_some() { Some(demo::TOTAL_MEMORY_MB) } else { crate::sys::physical_memory_mb() }
     }
 
     /// RAM ceiling used by settings forms and import clamping. The fallback exists only for those clamps;
@@ -1287,7 +1287,7 @@ impl Core {
     }
 
     fn free_disk_bytes(&self) -> Option<u64> {
-        if self.demo.is_some() { Some(demo::FREE_DISK_BYTES) } else { crate::win::free_disk_bytes(&self.paths.root) }
+        if self.demo.is_some() { Some(demo::FREE_DISK_BYTES) } else { crate::sys::free_disk_bytes(&self.paths.root) }
     }
 
     pub fn logs(&self, id: &str) -> Result<Vec<logs::LogSource>> {
@@ -1535,12 +1535,7 @@ mod tests {
     }
 
     fn stop_launched(mut launched: Launched) {
-        let pid = launched.child.id().to_string();
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid, "/T", "/F"])
-            .status();
-        let _ = launched.child.kill();
-        let _ = launched.child.wait();
+        crate::testutil::kill_launched(&mut launched.child);
     }
 
 
@@ -1738,12 +1733,7 @@ mod tests {
         let instance = instance::find(&core.paths, "kitchen-sink").unwrap();
         let rel = "config/user-added.toml";
         let (backup, journal, original) = plant_pending_rollback(&instance, rel);
-        use std::os::windows::fs::OpenOptionsExt;
-        let locked = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .open(instance.game_dir().join(rel))
-            .unwrap();
+        let locked = crate::testutil::HeldFile::hold(&instance.game_dir().join(rel));
 
         let err = core
             .apply_modpack_update("kitchen-sink", &update.new_version_id, &Watch::none(), &silent)
@@ -1820,12 +1810,7 @@ mod tests {
         let instance = instance::find(&core.paths, "kitchen-sink").unwrap();
         let rel = "config/user-added.toml";
         let (backup, journal, original) = plant_pending_rollback(&instance, rel);
-        use std::os::windows::fs::OpenOptionsExt;
-        let locked = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .open(instance.game_dir().join(rel))
-            .unwrap();
+        let locked = crate::testutil::HeldFile::hold(&instance.game_dir().join(rel));
 
         let result = core
             .launch("kitchen-sink", None, None, Verify::Size, false, &silent)
@@ -1899,12 +1884,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        let pid = launched.child.id().to_string();
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid, "/T", "/F"])
-            .status();
-        let _ = launched.child.kill();
-        let _ = launched.child.wait();
+        crate::testutil::kill_launched(&mut launched.child);
         std::fs::remove_dir_all(root).unwrap();
     }
 

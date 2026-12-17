@@ -125,6 +125,7 @@ impl std::fmt::Display for NeedFiles {
 impl std::error::Error for NeedFiles {}
 
 /// The user's Downloads folder.
+#[cfg(windows)]
 pub fn downloads_dir() -> Option<PathBuf> {
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
@@ -138,6 +139,12 @@ pub fn downloads_dir() -> Option<PathBuf> {
     let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(raw, len) });
     unsafe { CoTaskMemFree(raw.cast()) };
     Some(PathBuf::from(text))
+}
+
+/// The user's Downloads folder: `~/Downloads`, the fixed macOS location (it is not user-configurable).
+#[cfg(unix)]
+pub fn downloads_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Downloads"))
 }
 
 /// `name.jar`, or the browser's duplicate spellings `name (1).jar` / `name(1).jar`. Case-insensitive.

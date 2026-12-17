@@ -1,7 +1,8 @@
 package ferro_ui
 
-// Programmatic control. Anything a person can do in the window is also an API: ferro-ui serves the named pipe
-// `\\.\pipe\ferro-ui-<pid>` (local clients only; `ferro ui` is the client). Each request is one JSON line and gets
+// Programmatic control. Anything a person can do in the window is also an API: ferro-ui serves a local
+// socket (named pipe on Windows, unix domain socket on macOS; the transports are control_windows.odin and
+// control_darwin.odin) and `ferro ui` is the client. Each request is one JSON line and gets
 // one JSON reply line:
 //   {"op":"widgets"}                         every interactive widget on screen: name, rect, layer, state
 //   {"op":"state"}                           page, tab, dialog, menu, selected instance, toasts, running operation
@@ -16,10 +17,6 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
 import "core:sync"
-import win "core:sys/windows"
-import "core:thread"
-
-CONTROL_MESSAGE :: win.WM_APP + 3
 
 Control_Item :: struct {
 	wid:        u64,
@@ -59,62 +56,12 @@ Control :: struct {
 
 control: Control
 
-control_start :: proc() {
-	thread.create_and_start(control_serve, self_cleanup = true, name = "ferro-ui-control")
-}
-
-// Pipe thread: one client at a time, requests answered in order.
-control_serve :: proc() {
-	name := win.utf8_to_wstring(fmt.tprintf(`\\.\pipe\ferro-ui-%d`, win.GetCurrentProcessId()))
-	for {
-		pipe := win.CreateNamedPipeW(name, win.PIPE_ACCESS_DUPLEX, win.PIPE_TYPE_BYTE | win.PIPE_READMODE_BYTE | win.PIPE_WAIT | win.PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 16, 1 << 16, 0, nil)
-		if pipe == win.INVALID_HANDLE_VALUE {
-			return
-		}
-		if win.ConnectNamedPipe(pipe, nil) || win.GetLastError() == win.ERROR_PIPE_CONNECTED {
-			control_session(pipe)
-		}
-		win.DisconnectNamedPipe(pipe)
-		win.CloseHandle(pipe)
-	}
-}
-
-control_session :: proc(pipe: win.HANDLE) {
-	pending: [dynamic]u8
-	defer delete(pending)
-	buf: [4096]u8
-	for {
-		n: u32
-		if !win.ReadFile(pipe, &buf[0], len(buf), &n, nil) || n == 0 {
-			return
-		}
-		append(&pending, ..buf[:n])
-		for {
-			end := -1
-			for b, i in pending {
-				if b == '\n' {end = i; break}
-			}
-			if end < 0 {break}
-			line := strings.trim_space(string(pending[:end]))
-			reply := control_call(line) if line != "" else ""
-			remove_range(&pending, 0, end + 1)
-			if reply == "" {continue}
-			out := strings.concatenate({reply, "\n"})
-			delete(reply)
-			written: u32
-			ok := win.WriteFile(pipe, raw_data(out), u32(len(out)), &written, nil)
-			delete(out)
-			if !ok {return}
-		}
-	}
-}
-
 // Hands one request to the UI thread and waits for its reply.
 control_call :: proc(line: string) -> string {
 	sync.mutex_lock(&control.lock)
 	control.incoming = strings.clone(line)
 	sync.mutex_unlock(&control.lock)
-	win.PostMessageW(app.hwnd, CONTROL_MESSAGE, 0, 0)
+	control_notify()
 	sync.sema_wait(&control.answered)
 	sync.mutex_lock(&control.lock)
 	defer sync.mutex_unlock(&control.lock)
@@ -273,15 +220,15 @@ control_key :: proc(key: string, ctrl, shift: bool) -> bool {
 	case "escape", "esc":
 		ui.escape = true
 		return true
-	case "enter", "return": vk, char = win.VK_RETURN, '\r'
-	case "space": vk, char = win.VK_SPACE, ' '
-	case "backspace": vk, char = win.VK_BACK, '\b'
-	case "tab": vk = win.VK_TAB
-	case "left": vk = win.VK_LEFT
-	case "right": vk = win.VK_RIGHT
-	case "up": vk = win.VK_UP
-	case "down": vk = win.VK_DOWN
-	case "f5": vk = win.VK_F5
+	case "enter", "return": vk, char = VK_RETURN, '\r'
+	case "space": vk, char = VK_SPACE, ' '
+	case "backspace": vk, char = VK_BACK, '\b'
+	case "tab": vk = VK_TAB
+	case "left": vk = VK_LEFT
+	case "right": vk = VK_RIGHT
+	case "up": vk = VK_UP
+	case "down": vk = VK_DOWN
+	case "f5": vk = VK_F5
 	case:
 		if len(key) != 1 {return false}
 		c := key[0]

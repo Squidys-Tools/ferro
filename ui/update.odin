@@ -10,7 +10,6 @@ import "core:fmt"
 import "core:os"
 import "core:reflect"
 import "core:strings"
-import win "core:sys/windows"
 
 Update_View :: struct {
 	phase, current, channel, version, url, message, reason, updated_from: string,
@@ -97,8 +96,7 @@ update_event :: proc(e: json.Object, request: u64) {
 	// check the user asked for raise a toast.
 	if u.phase == "restarting" && request != 0 && request == u.restart_request {
 		// The new window has drawn its first frame where this one is; leave without a visible gap.
-		win.ShowWindow(app.hwnd, win.SW_HIDE)
-		win.DestroyWindow(app.hwnd)
+		platform_window_close_now()
 		return
 	}
 	if u.updated_from != "" && !u.announced {
@@ -155,11 +153,9 @@ update_restart :: proc() {
 		clicked_at = filetime_now(),
 	}
 	if inst, ok := selected_instance(); ok {state.instance = inst.id}
-	wp := win.WINDOWPLACEMENT{length = size_of(win.WINDOWPLACEMENT)}
-	if win.GetWindowPlacement(app.hwnd, &wp) {
-		r := wp.rcNormalPosition
-		state.x, state.y, state.w, state.h = r.left, r.top, r.right - r.left, r.bottom - r.top
-		state.maximized = win.IsZoomed(app.hwnd) == true
+	if x, y, w, h, maximized, ok := platform_window_placement(); ok {
+		state.x, state.y, state.w, state.h = x, y, w, h
+		state.maximized = maximized
 	}
 	perf_event("update_clicked")
 	replace(&app.update.phase, "restarting")
@@ -197,9 +193,7 @@ update_handoff_load :: proc() {
 		app.update.restore_instance = page == .Instance
 	}
 	if state.w > 0 && state.h > 0 {
-		wp := win.WINDOWPLACEMENT{length = size_of(win.WINDOWPLACEMENT), showCmd = u32(win.SW_HIDE)}
-		wp.rcNormalPosition = {state.x, state.y, state.x + state.w, state.y + state.h}
-		win.SetWindowPlacement(app.hwnd, &wp)
+		platform_window_set_placement(state.x, state.y, state.w, state.h)
 	}
 	app.update.show_maximized = state.maximized
 }

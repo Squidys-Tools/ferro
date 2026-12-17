@@ -4,6 +4,7 @@
 //! Later launches take the fast path: read the plan, `stat` the files it lists, substitute the account and spawn.
 
 use std::collections::HashMap;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -24,7 +25,9 @@ use crate::{LAUNCHER_NAME, LAUNCHER_VERSION, java};
 /// Bump when the plan layout or argument construction changes, so old plans are rebuilt.
 const PLAN_FORMAT: u32 = 4;
 const RESOURCES_URL: &str = "https://resources.download.minecraft.net";
+#[cfg(windows)]
 const DETACHED_PROCESS: u32 = 0x0000_0008;
+#[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -118,16 +121,25 @@ pub async fn launch(
     std::fs::create_dir_all(log_path.parent().expect("log has a parent"))?;
     // The game writes straight to a file rather than a pipe, so it keeps running if the launcher exits.
     let log = std::fs::File::create(&log_path)?;
-    crate::win::stop_inheriting_std_handles();
-    let child = Command::new(&plan.java)
+    crate::sys::stop_inheriting_std_handles();
+    let mut command = Command::new(&plan.java);
+    command
         .args(args)
         .current_dir(instance.game_dir())
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
-        .stderr(log)
-        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-        .spawn()
-        .with_context(|| format!("starting {}", plan.java.display()))?;
+        .stderr(log);
+    // Windows: no console window, and an independent process group so Ctrl+C in the launcher's terminal never
+    // reaches the game. POSIX equivalent of the group: the game leads its own process group, so a terminal
+    // SIGINT aimed at the launcher doesn't hit it. There is no console concept to suppress.
+    #[cfg(windows)]
+    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let child = command.spawn().with_context(|| format!("starting {}", plan.java.display()))?;
 
     Ok(Launched { child, timings: Timings { fast_path, prepare_ms, spawn_ms: spawn_start.elapsed().as_millis() as u64 }, check: None, auth_required: None })
 }
@@ -328,7 +340,8 @@ async fn prepare(
     let cds = base_cds && cfg.java.class_data_sharing && java_major >= 19;
 
     let assets_root = paths.assets().display().to_string();
-    let cp = classpath.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(";");
+    let separator = crate::sys::CLASSPATH_SEPARATOR.to_string();
+    let cp = classpath.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(&separator);
     let (width, height) = cfg.window.map_or((0, 0), |w| (w.width, w.height));
     let vars: HashMap<&str, String> = [
         ("version_name", version.id.clone()),
@@ -342,7 +355,7 @@ async fn prepare(
         ("launcher_name", LAUNCHER_NAME.to_string()),
         ("launcher_version", LAUNCHER_VERSION.to_string()),
         ("classpath", cp),
-        ("classpath_separator", ";".to_string()),
+        ("classpath_separator", separator),
         ("user_properties", "{}".to_string()),
         ("resolution_width", width.to_string()),
         ("resolution_height", height.to_string()),
@@ -538,13 +551,21 @@ mod tests {
 
         let checked = root.join("checked.bin");
         std::fs::write(&checked, b"ok").unwrap();
-        let cmd = std::env::var_os("COMSPEC").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        // Any executable that starts and exits quietly stands in for the JVM; the test is about skipping the
+        // network, not about the child.
+        #[cfg(windows)]
+        let (cmd, exit_args) = (
+            std::env::var_os("COMSPEC").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe")),
+            vec!["/c".to_string(), "exit".to_string(), "0".to_string()],
+        );
+        #[cfg(unix)]
+        let (cmd, exit_args) = (PathBuf::from("/bin/sh"), vec!["-c".to_string(), "exit 0".to_string()]);
         let plan = LaunchPlan {
             key: plan_key(&instance),
             java: cmd,
             java_major: 17,
             main_class: "offline.Main".into(),
-            jvm_args: vec!["/c".into(), "exit".into(), "0".into()],
+            jvm_args: exit_args,
             game_args: vec![],
             quick_play_multiplayer: false,
             natives: vec![],

@@ -8,7 +8,6 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:path/filepath"
 import "core:strings"
-import win "core:sys/windows"
 import "core:time"
 
 Log_Level :: enum u8 {
@@ -196,10 +195,10 @@ logs_poll :: proc(inst: Instance) {
 	kind := logs_source_kind(l.source)
 	live := (kind == "game" || kind == "latest") && app.launch.instance == inst.id && (app.launch.running || app.launch.request != 0)
 	if live && !l.polling {
-		win.SetTimer(app.hwnd, LOG_POLL_TIMER, 1000, nil)
+		ui_timer_set(LOG_POLL_TIMER, 1000)
 		l.polling = true
 	} else if !live && l.polling {
-		win.KillTimer(app.hwnd, LOG_POLL_TIMER)
+		ui_timer_kill(LOG_POLL_TIMER)
 		l.polling = false
 	}
 	if live && l.request == 0 && time.duration_milliseconds(time.tick_since(l.polled_at)) >= 900 {
@@ -209,27 +208,9 @@ logs_poll :: proc(inst: Instance) {
 
 logs_stop_polling :: proc() {
 	if app.logs.polling {
-		win.KillTimer(app.hwnd, LOG_POLL_TIMER)
+		ui_timer_kill(LOG_POLL_TIMER)
 		app.logs.polling = false
 	}
-}
-
-copy_to_clipboard :: proc(text: string) -> bool {
-	wide := win.utf8_to_utf16(text, context.temp_allocator)
-	if !win.OpenClipboard(app.hwnd) {
-		return false
-	}
-	defer win.CloseClipboard()
-	win.EmptyClipboard()
-	mem := win.GlobalAlloc(win.GMEM_MOVEABLE, uint((len(wide) + 1) * 2))
-	if mem == nil {
-		return false
-	}
-	p := ([^]u16)(win.GlobalLock(win.HGLOBAL(mem)))
-	copy(p[:len(wide)], wide)
-	p[len(wide)] = 0
-	win.GlobalUnlock(win.HGLOBAL(mem))
-	return win.SetClipboardData(win.CF_UNICODETEXT, win.HANDLE(mem)) != nil
 }
 
 // Indices of the lines that pass the search and level filter, rebuilt only when something changed.

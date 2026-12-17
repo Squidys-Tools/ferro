@@ -885,11 +885,9 @@ impl DownloadLockRegistry {
     }
 
     fn lock(self: &Arc<Self>, path: &Path) -> DownloadLock {
-        let key = crate::fs::extended_path(path)
-            .unwrap_or_else(|_| path.to_path_buf())
-            .to_string_lossy()
-            .replace('/', "\\")
-            .to_lowercase();
+        // In-process identity only (the cross-process exclusion is the .part file lock): the platform
+        // comparison key makes the same file reached through different case spellings share one mutex.
+        let key = crate::sys::fold_key(&crate::fs::normalized_absolute(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy());
         let mut entries = self
             .entries
             .lock()
@@ -984,6 +982,11 @@ async fn is_present_async(
         .map_err(blocking_task_failure)
 }
 
+/// Opens the `.part` file with cross-process write exclusion. Windows expresses this as a share mode
+/// (delete-sharing only, so the finished download can still be renamed away); POSIX has no share modes, so
+/// the opened file is `flock`ed instead — same effect: a second ferro process resuming the same download
+/// fails here rather than interleaving writes. Within one process the download mutex registry serializes
+/// writers to the same destination, so an in-process flock no-op can't corrupt anything.
 fn open_part_exclusive_sync(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true);
@@ -993,7 +996,21 @@ fn open_part_exclusive_sync(path: &Path) -> std::io::Result<std::fs::File> {
         use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
         options.share_mode(FILE_SHARE_DELETE);
     }
-    options.open(path)
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "another launcher process is downloading this file",
+                ));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    Ok(file)
 }
 
 async fn open_part_exclusive(path: &Path) -> std::result::Result<tokio::fs::File, AttemptFailure> {
@@ -2046,9 +2063,9 @@ mod tests {
         fetch_with_retry(&test_client(), &item, fast_policy())
             .await
             .unwrap();
-        let extended = crate::fs::extended_path(&path).unwrap();
+        let extended = crate::fs::normalized_absolute(&path).unwrap();
         assert_eq!(std::fs::read(&extended).unwrap(), body);
-        std::fs::remove_dir_all(crate::fs::extended_path(&dir).unwrap()).unwrap();
+        std::fs::remove_dir_all(crate::fs::normalized_absolute(&dir).unwrap()).unwrap();
     }
 
     #[tokio::test]

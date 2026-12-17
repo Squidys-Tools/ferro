@@ -5,7 +5,6 @@ package ferro_ui
 import "core:hash"
 import "core:math"
 import "core:strings"
-import win "core:sys/windows"
 import "core:unicode/utf8"
 
 Rect :: struct {
@@ -470,10 +469,10 @@ slider :: proc(g: ^Gfx, t: ^Theme, key: string, value, lo, hi, step: int, r: Rec
 	v := clamp(value, lo, hi)
 	if ui.focus == wid {
 		delta := 0
-		if take_key(win.VK_LEFT) {delta -= step}
-		if take_key(win.VK_DOWN) {delta -= step}
-		if take_key(win.VK_RIGHT) {delta += step}
-		if take_key(win.VK_UP) {delta += step}
+		if take_key(VK_LEFT) {delta -= step}
+		if take_key(VK_DOWN) {delta -= step}
+		if take_key(VK_RIGHT) {delta += step}
+		if take_key(VK_UP) {delta += step}
 		if delta != 0 {
 			v = clamp(v + delta, lo, hi)
 			ui.clicked = true

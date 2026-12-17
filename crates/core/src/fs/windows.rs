@@ -1,4 +1,6 @@
-use std::io::Write;
+//! Win32 filesystem mechanics: verbatim extended paths (no MAX_PATH), ACL preservation across atomic-write
+//! replacement, and the sharing-violation-tolerant rename the Windows filesystem needs.
+
 use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::{
@@ -13,41 +15,13 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileAttributeTagInfo, GetDiskFreeSpaceExW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetFullPathNameW, GetLongPathNameW,
+    FileAttributeTagInfo, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetFullPathNameW, GetLongPathNameW,
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, READ_CONTROL, VOLUME_NAME_DOS, WRITE_DAC, WRITE_OWNER,
 };
 
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let target = extended_path(path)?;
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = temp_path(&target)?;
-    let written = write_then_rename(&tmp, &target, bytes);
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
-}
-
-/// Windows file lookups are case-insensitive. Match `CompareStringOrdinal(..., TRUE)`: uppercase each UTF-16
-/// code unit with Windows' simple 1:1 table rather than Rust's Unicode lowercase (which folds `ß` to `ss`).
-/// The folded key is only for comparison, never for the name shown or written.
-pub(crate) fn windows_uppercase(text: &str) -> String {
-    let mut wide: Vec<u16> = text.encode_utf16().collect();
-    windows_uppercase_units(&mut wide);
-    String::from_utf16(&wide).expect("1:1 UTF-16 uppercasing keeps valid surrogate pairs")
-}
-
-/// `windows_uppercase` over raw UTF-16, for names that may hold unpaired surrogates (NTFS allows them).
-pub(crate) fn windows_uppercase_units(units: &mut [u16]) {
-    use windows_sys::Wdk::System::SystemServices::RtlUpcaseUnicodeChar;
-    for unit in units {
-        *unit = unsafe { RtlUpcaseUnicodeChar(*unit) };
-    }
-}
-
-pub(crate) fn extended_path(path: &Path) -> std::io::Result<PathBuf> {
+/// The absolute, normalized, verbatim (`\\?\`-prefixed) form of a path, so no path ferro writes is subject to
+/// MAX_PATH and `..`/`.` components are resolved the way Win32 would resolve them.
+pub(crate) fn normalized_absolute(path: &Path) -> std::io::Result<PathBuf> {
     use std::path::{Component, Prefix};
     let verbatim = matches!(
         path.components().next(),
@@ -145,6 +119,7 @@ fn wide_null(path: &Path) -> Vec<u16> {
 }
 
 pub(crate) fn free_disk_space(path: &Path) -> std::io::Result<u64> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     let path = wide_null(path);
     let mut free = 0u64;
     if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
@@ -158,6 +133,8 @@ fn path_from_wide(wide: &[u16]) -> PathBuf {
     PathBuf::from(std::ffi::OsString::from_wide(wide))
 }
 
+/// Opens a file for reading without following a final-component reparse point, so a link scanned earlier is
+/// detected as itself rather than its target.
 pub(crate) fn open_file_no_reparse(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
@@ -184,6 +161,7 @@ pub(crate) fn file_attribute_tag(file: &std::fs::File) -> std::io::Result<FILE_A
     Ok(info)
 }
 
+/// The authoritative on-disk path of an open handle, without a second namespace lookup.
 pub(crate) fn final_path_by_handle(file: &std::fs::File) -> std::io::Result<PathBuf> {
     use std::os::windows::io::AsRawHandle;
     let mut capacity = 1024usize;
@@ -203,25 +181,7 @@ pub(crate) fn final_path_by_handle(file: &std::fs::File) -> std::io::Result<Path
     }
 }
 
-fn temp_path(path: &Path) -> std::io::Result<PathBuf> {
-    let Some(file_name) = path.file_name() else {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "atomic write target has no file name"));
-    };
-    let mut name = file_name.to_os_string();
-    name.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
-    Ok(path.with_file_name(name))
-}
-
-fn write_then_rename(tmp: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    copy_existing_security(tmp, path)?;
-    rename_write_through(tmp, path)
-}
-
-fn copy_existing_security(tmp: &Path, target: &Path) -> std::io::Result<()> {
+pub(crate) fn copy_existing_security(tmp: &Path, target: &Path) -> std::io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     let target_file = match open_metadata(target, READ_CONTROL) {
         Ok(file) => file,
@@ -362,8 +322,8 @@ pub(crate) fn rename_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 fn rename_write_through(from: &Path, to: &Path) -> std::io::Result<()> {
-    let from = extended_path(from)?;
-    let to = extended_path(to)?;
+    let from = normalized_absolute(from)?;
+    let to = normalized_absolute(to)?;
     let from = wide_null(&from);
     let to = wide_null(&to);
     let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
@@ -386,86 +346,26 @@ mod tests {
     use super::*;
 
     fn test_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ferro-{name}-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!("ferro-fs-win-{name}-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    fn tmp_files(dir: &Path) -> Vec<PathBuf> {
-        std::fs::read_dir(dir)
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .filter(|path| path.file_name().is_some_and(|name| name.to_string_lossy().ends_with(".tmp")))
-            .collect()
-    }
-
-    #[test]
-    fn write_atomic_round_trips_bytes() {
-        let dir = test_dir("atomic-round-trip");
-        let path = dir.join("state.json");
-        write_atomic(&path, br#"{"ok":true}"#).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), br#"{"ok":true}"#);
-        assert_eq!(tmp_files(&dir), Vec::<PathBuf>::new());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn write_atomic_overwrites_an_existing_file() {
-        let dir = test_dir("atomic-overwrite");
-        let path = dir.join("state.toml");
-        write_atomic(&path, b"before").unwrap();
-        write_atomic(&path, b"after").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"after");
-        assert_eq!(tmp_files(&dir), Vec::<PathBuf>::new());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn write_atomic_normalizes_a_trailing_dot_component_like_std() {
-        let dir = test_dir("atomic-trailing-dot");
-        let mut dotted_name = dir.file_name().unwrap().to_os_string();
-        dotted_name.push(".");
-        let dotted_dir = dir.with_file_name(dotted_name);
-        let path = dotted_dir.join("state.json");
-        write_atomic(&path, b"dot normalized").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"dot normalized");
-        assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), b"dot normalized");
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn write_atomic_supports_paths_longer_than_max_path() {
-        let dir = test_dir("atomic-long-path");
-        let mut long_dir = dir.clone();
-        while long_dir.as_os_str().len() < 245 {
-            long_dir.push("segment-01234567890123456789");
-        }
-        let path = long_dir.join("state.json");
-        assert!(path.as_os_str().len() > 260);
-        write_atomic(&path, b"long path").unwrap();
-        write_atomic(&path, b"long path update").unwrap();
-        let extended = extended_path(&path).unwrap();
-        assert_eq!(std::fs::read(&extended).unwrap(), b"long path update");
-        assert_eq!(tmp_files(&extended_path(&long_dir).unwrap()), Vec::<PathBuf>::new());
-        std::fs::remove_dir_all(extended_path(&dir).unwrap()).unwrap();
-    }
-
     #[test]
     fn extended_paths_normalize_before_adding_the_prefix() {
-        assert_eq!(extended_path(Path::new(r"C:\foo\..\bar/./baz")).unwrap(), PathBuf::from(r"\\?\C:\bar\baz"));
-        assert_eq!(extended_path(Path::new(r"\\server\share\foo\..\bar")).unwrap(), PathBuf::from(r"\\?\UNC\server\share\bar"));
+        assert_eq!(normalized_absolute(Path::new(r"C:\foo\..\bar/./baz")).unwrap(), PathBuf::from(r"\\?\C:\bar\baz"));
+        assert_eq!(normalized_absolute(Path::new(r"\\server\share\foo\..\bar")).unwrap(), PathBuf::from(r"\\?\UNC\server\share\bar"));
         let verbatim = Path::new(r"\\?\C:\foo\..\bar");
-        assert_eq!(extended_path(verbatim).unwrap(), verbatim);
+        assert_eq!(normalized_absolute(verbatim).unwrap(), verbatim);
     }
 
     #[test]
     fn write_atomic_preserves_an_unprotected_inherited_dacl() {
-        let dir = test_dir("atomic-inherited-acl");
+        let dir = test_dir("inherited-acl");
         let path = dir.join("state.json");
         std::fs::write(&path, b"before").unwrap();
         let before = dacl_sddl(&path);
-        write_atomic(&path, b"after").unwrap();
+        crate::fs::write_atomic(&path, b"after").unwrap();
         let after = dacl_sddl(&path);
         assert_eq!(before, after);
         std::fs::remove_dir_all(dir).unwrap();
@@ -473,13 +373,13 @@ mod tests {
 
     #[test]
     fn write_atomic_preserves_a_protected_owner_only_dacl() {
-        let dir = test_dir("atomic-acl");
+        let dir = test_dir("acl");
         let path = dir.join("accounts.dat");
         std::fs::write(&path, b"before").unwrap();
         apply_owner_only_dacl(&path);
         let before = dacl_sddl(&path);
         assert!(before.starts_with("D:P"), "test DACL is protected: {before}");
-        write_atomic(&path, b"after").unwrap();
+        crate::fs::write_atomic(&path, b"after").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"after");
         let after = dacl_sddl(&path);
         assert_eq!(before, after);
@@ -489,7 +389,7 @@ mod tests {
 
     #[test]
     fn write_atomic_preserves_explicit_aces_in_an_unprotected_dacl() {
-        let dir = test_dir("atomic-explicit-acl");
+        let dir = test_dir("explicit-acl");
         let path = dir.join("state.json");
         std::fs::write(&path, b"before").unwrap();
         let owner = owner_sid(&path, false);
@@ -497,7 +397,7 @@ mod tests {
         apply_sddl_dacl(&path, &sddl, false, false);
         assert!(dacl_has_explicit_aces_at_path(&path));
         let before = dacl_sddl(&path);
-        write_atomic(&path, b"after").unwrap();
+        crate::fs::write_atomic(&path, b"after").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"after");
         assert!(dacl_has_explicit_aces_at_path(&path));
         assert_eq!(before, dacl_sddl(&path));
@@ -506,54 +406,17 @@ mod tests {
 
     #[test]
     fn write_atomic_repeatedly_saves_where_owner_rights_remove_write_dac() {
-        let dir = test_dir("atomic-owner-rights");
+        let dir = test_dir("owner-rights");
         let restricted = dir.join("restricted");
         std::fs::create_dir_all(&restricted).unwrap();
         apply_owner_rights_no_write_dac_dacl(&restricted);
         let path = restricted.join("state.json");
-        write_atomic(&path, b"before").unwrap();
+        crate::fs::write_atomic(&path, b"before").unwrap();
         let inherited = dacl_sddl(&path);
         assert!(inherited.contains("WDWO") && (inherited.contains("S-1-3-4") || inherited.contains("OW")), "test file inherited OWNER_RIGHTS: {inherited}");
-        write_atomic(&path, b"after").unwrap();
-        write_atomic(&path, b"again").unwrap();
+        crate::fs::write_atomic(&path, b"after").unwrap();
+        crate::fs::write_atomic(&path, b"again").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"again");
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn concurrent_writes_leave_valid_content_and_no_temp_files() {
-        let dir = test_dir("atomic-concurrent");
-        let path = dir.join("state.json");
-        let barrier = std::sync::Barrier::new(8);
-        std::thread::scope(|scope| {
-            for writer in 0..8 {
-                let path = &path;
-                let barrier = &barrier;
-                scope.spawn(move || {
-                    barrier.wait();
-                    for round in 0..20 {
-                        let bytes = format!(r#"{{"writer":{writer},"round":{round}}}"#);
-                        write_atomic(path, bytes.as_bytes()).unwrap();
-                    }
-                });
-            }
-        });
-        let final_bytes = std::fs::read(&path).unwrap();
-        let expected: Vec<Vec<u8>> = (0..8)
-            .flat_map(|writer| (0..20).map(move |round| format!(r#"{{"writer":{writer},"round":{round}}}"#).into_bytes()))
-            .collect();
-        assert!(expected.contains(&final_bytes), "final content is one complete write: {}", String::from_utf8_lossy(&final_bytes));
-        assert_eq!(tmp_files(&dir), Vec::<PathBuf>::new());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn failed_rename_removes_the_temp_file() {
-        let dir = test_dir("atomic-failure");
-        let target = dir.join("target");
-        std::fs::create_dir_all(&target).unwrap();
-        assert!(write_atomic(&target, b"state").is_err());
-        assert_eq!(tmp_files(&dir), Vec::<PathBuf>::new());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

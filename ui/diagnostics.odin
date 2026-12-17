@@ -8,7 +8,6 @@ package ferro_ui
 import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
-import win "core:sys/windows"
 import "core:unicode/utf8"
 
 Bundle_Part :: struct {
@@ -203,28 +202,6 @@ diag_format_markdown :: proc(description, details: string, allocator := context.
 		desc = "_Describe what happened and how to reproduce it._"
 	}
 	return strings.concatenate({"## Summary\n\n", desc, "\n\n", details}, allocator)
-}
-
-// Reads plain Unicode text from the Windows clipboard for Ctrl+V in multi-line fields.
-read_clipboard_text :: proc(allocator := context.temp_allocator) -> (string, bool) {
-	if !win.OpenClipboard(app.hwnd) {
-		return "", false
-	}
-	defer win.CloseClipboard()
-	handle := win.GetClipboardData(win.CF_UNICODETEXT)
-	if handle == nil {
-		return "", false
-	}
-	locked := win.GlobalLock(win.HGLOBAL(handle))
-	if locked == nil {
-		return "", false
-	}
-	defer win.GlobalUnlock(win.HGLOBAL(handle))
-	ptr := ([^]u16)(locked)
-	n := 0
-	for n < 16384 && ptr[n] != 0 {n += 1}
-	text, err := win.utf16_to_utf8(ptr[:n], allocator)
-	return text, err == nil
 }
 
 // Wraps `text` (preserving explicit newlines) into visual lines that fit `max_w`.

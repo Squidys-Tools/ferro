@@ -320,7 +320,7 @@ pub fn restore_backup(instance: &Instance, world: &str, backup: &str, mode: Rest
     };
     let target = dir.join(&name);
     if mode == RestoreMode::Replace
-        && let Err(e) = crate::win::recycle(&target)
+        && let Err(e) = crate::sys::recycle(&target)
     {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e);
@@ -333,10 +333,11 @@ pub fn restore_backup(instance: &Instance, world: &str, backup: &str, mode: Rest
 }
 
 pub fn delete_backup(instance: &Instance, world: &str, name: &str) -> Result<()> {
-    crate::win::recycle(&resolve_backup(instance, world, name)?)
+    crate::sys::recycle(&resolve_backup(instance, world, name)?)
 }
 
 /// Local date and time as `2026-12-03 22-41-05`, safe for a file name.
+#[cfg(windows)]
 fn chrono_like_stamp() -> String {
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
     let t = unsafe {
@@ -347,8 +348,30 @@ fn chrono_like_stamp() -> String {
     format!("{:04}-{:02}-{:02} {:02}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
 }
 
+/// Local date and time as `2026-12-03 22-41-05`, safe for a file name.
+#[cfg(unix)]
+fn chrono_like_stamp() -> String {
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            // Essentially unreachable; a zeroed tm formats as 1900-01-00, which is still a valid unique-ish stamp.
+            tm = std::mem::zeroed();
+        }
+        format!(
+            "{:04}-{:02}-{:02} {:02}-{:02}-{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
+    }
+}
+
 pub fn delete(instance: &Instance, kind: Kind, name: &str) -> Result<()> {
-    crate::win::recycle(&resolve(instance, kind, name)?)
+    crate::sys::recycle(&resolve(instance, kind, name)?)
 }
 
 #[cfg(test)]

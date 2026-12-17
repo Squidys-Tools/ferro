@@ -45,7 +45,7 @@ pub struct Env {
 
 impl Env {
     pub fn current() -> Self {
-        Self { os_version: crate::win::os_version(), features: HashSet::new() }
+        Self { os_version: crate::sys::os_version(), features: HashSet::new() }
     }
 }
 

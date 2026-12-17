@@ -1,23 +1,16 @@
 package ferro_ui
 
 // Panel animations: page/tab changes and dialogs fade and slide in over `app.animation_ms` (0 = instant, the
-// default). Windows' "show animations" setting off disables them too.
+// default). The OS "show animations" setting (motion_allowed, per platform) off disables them too.
 
 import "core:fmt"
 import "core:time"
-import win "core:sys/windows"
 
 Transition :: struct {
 	key:         string,
 	start:       time.Tick,
 	dialog:      Dialog_Kind,
 	dialog_from: time.Tick,
-}
-
-motion_allowed :: proc() -> bool {
-	enabled: win.BOOL = true
-	win.SystemParametersInfoW(0x1042, 0, &enabled, 0) // SPI_GETCLIENTAREAANIMATION
-	return bool(enabled)
 }
 
 // 0 -> 1 with an ease-out curve; keeps the window redrawing until it reaches 1.

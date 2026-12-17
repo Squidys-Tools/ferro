@@ -154,3 +154,89 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<Request> {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Cross-platform process and file-locking test helpers
+
+/// Kills a spawned process and everything it started. Windows uses `taskkill /T` for the tree; POSIX sends the
+/// kill to the child's process group (the launcher spawns games with `process_group(0)`, and demo games fork
+/// grandchildren) and then the pid itself in case the process never became a group leader.
+pub(crate) fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).status();
+    }
+    #[cfg(unix)]
+    {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+    }
+}
+
+pub(crate) fn kill_launched(child: &mut std::process::Child) {
+    kill_process_tree(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Simulates a file the test has "in use" so an atomic rename over it — or a rename of it — must fail, in the
+/// way each platform can actually express that. On Windows the hold is a `share_mode(1)` open (no delete
+/// sharing), exactly what a running game or launcher does. POSIX has no share modes and an open file can always
+/// be renamed over, so on macOS the hold is the user-immutable file flag (`chflags uchg`, settable and clearable
+/// by the owner): renaming, deleting or writing the file all fail with `EPERM` while it is set, which is the
+/// same set of operations the Windows hold blocks. Dropping the guard clears the flag.
+///
+/// This tests the same production property — a failed restore or swap leaves the backup in place and reports the
+/// file — through a different obstruction, because the obstruction itself is platform-shaped.
+pub(crate) struct HeldFile {
+    #[cfg(unix)]
+    target: std::path::PathBuf,
+    #[cfg(windows)]
+    _file: std::fs::File,
+}
+
+impl HeldFile {
+    #[cfg(windows)]
+    pub(crate) fn hold(path: &std::path::Path) -> Self {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new().read(true).share_mode(1).open(path).expect("hold test file");
+        Self { _file: file }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn hold(path: &std::path::Path) -> Self {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("test paths have no NUL");
+        let result = unsafe { libc::chflags(c_path.as_ptr(), libc::UF_IMMUTABLE) };
+        assert_eq!(result, 0, "setting the user-immutable flag on {}", path.display());
+        Self { target: path.to_path_buf() }
+    }
+
+    /// Best-effort fallback for unixes without `chflags`: permissions 0 block writes but not renames, so this
+    /// only supports tests that exercise in-place writes.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub(crate) fn hold(path: &std::path::Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0)).expect("chmod the held file");
+        Self { target: path.to_path_buf() }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for HeldFile {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let c_path = std::ffi::CString::new(self.target.as_os_str().as_bytes()).expect("test paths have no NUL");
+            unsafe { libc::chflags(c_path.as_ptr(), 0) };
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.target, std::fs::Permissions::from_mode(0o644));
+        }
+    }
+}

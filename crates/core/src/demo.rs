@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -885,6 +886,7 @@ fn missing_requirements(cat: &Catalog, manifest: &ContentManifest) -> Vec<Missin
 /// Pretends to prepare and start the game: progress events, a game log, and a hidden process that stays up for
 /// a while. Like a real loader, it exits with code 1 (and a crash log naming them) when required mods are missing.
 pub async fn launch(cat: &Catalog, instance: &Instance, server: Option<&ServerAddress>, progress: &ProgressFn) -> Result<Launched> {
+    #[cfg(windows)]
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let start = Instant::now();
     for (stage, total) in [("checking files", 60u64), ("libraries", 12), ("assets", 30)] {
@@ -903,16 +905,33 @@ pub async fn launch(cat: &Catalog, instance: &Instance, server: Option<&ServerAd
         lines.insert(1, format!("[{}] [main/INFO]: Quick play multiplayer {}", clock(now(), 0), server.host_port()));
     }
     std::fs::write(&log_path, lines.join("\n") + "\n")?;
+    // Windows: a hidden cmd pinging localhost. POSIX: a shell sleeping. Both stay up about 45 seconds (or exit
+    // 1 quickly for the crash fixture) with no console attachment, so "game running" behaves like the real thing.
+    #[cfg(windows)]
     let script = if crash { "ping -n 4 127.0.0.1 >nul & exit /b 1" } else { "ping -n 46 127.0.0.1 >nul" };
+    #[cfg(unix)]
+    let script = if crash { "sleep 3; exit 1" } else { "sleep 45" };
     let spawn = Instant::now();
-    let child = Command::new("cmd")
-        .args(["/d", "/c", script])
+    #[cfg(windows)]
+    let mut command = Command::new("cmd");
+    #[cfg(unix)]
+    let mut command = Command::new("sh");
+    #[cfg(windows)]
+    command.args(["/d", "/c", script]);
+    #[cfg(unix)]
+    command.args(["-c", script]);
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .context("starting the demo game process")?;
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    let child = command.spawn().context("starting the demo game process")?;
     let prepare_ms = (spawn - start).as_millis() as u64;
     Ok(Launched { child, timings: Timings { fast_path: false, prepare_ms, spawn_ms: spawn.elapsed().as_millis() as u64 }, check: None, auth_required: None })
 }
@@ -1201,6 +1220,11 @@ fn demo_game_bits(game: &Path) -> Result<()> {
 
 fn demo_junction(link: &Path, target: &Path) -> Result<()> {
     std::fs::create_dir_all(target)?;
+    demo_junction_at(link, target)
+}
+
+#[cfg(windows)]
+fn demo_junction_at(link: &Path, target: &Path) -> Result<()> {
     // `cmd` treats forward slashes in these arguments as switches, so normalize the paths before handing them over.
     let link = link.to_string_lossy().replace('/', "\\");
     let target = target.to_string_lossy().replace('/', "\\");
@@ -1209,6 +1233,13 @@ fn demo_junction(link: &Path, target: &Path) -> Result<()> {
         anyhow::bail!("couldn't create demo junction {}: {}", link, String::from_utf8_lossy(&output.stderr));
     }
     Ok(())
+}
+
+/// POSIX has no junctions; the import machinery's reparse-point detection treats symlinks as the same class of
+/// indirection, so a symlink exercises the same scan paths.
+#[cfg(unix)]
+fn demo_junction_at(link: &Path, target: &Path) -> Result<()> {
+    std::os::unix::fs::symlink(target, link).with_context(|| format!("creating demo link {}", link.display()))
 }
 
 fn write_demo_prism_metadata(instance: &Path, name: &str) -> Result<()> {

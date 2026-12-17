@@ -17,6 +17,7 @@ use crate::instance::{LoaderKind, version_component};
 use crate::meta::{self, Artifact, Library, VersionJson, read_json, write_json};
 use crate::paths::Paths;
 
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const EXECUTABLE_HOSTS: &[&str] = &[
     "maven.neoforged.net",
@@ -640,15 +641,17 @@ async fn run_processors_in(
             .iter()
             .map(|p| p.display().to_string())
             .collect::<Vec<_>>()
-            .join(";");
+            .join(crate::sys::CLASSPATH_SEPARATOR.to_string().as_str());
         let mut command = tokio::process::Command::new(java);
         command
             .arg("-cp")
             .arg(cp)
             .arg(&main_class)
             .args(&args)
-            .stdin(std::process::Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW);
+            .stdin(std::process::Stdio::null());
+        // Windows-only console suppression; there is no console window on POSIX.
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
         let output = command
             .output()
             .await

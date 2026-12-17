@@ -32,7 +32,8 @@ Fonts :: struct {
 	atlas_size: int,
 }
 
-// Absolute paths are used as-is; otherwise `themes\fonts` (fonts shipped with themes) wins over the system fonts.
+// Absolute paths are used as-is; otherwise `themes/fonts` (fonts shipped with themes) wins over the
+// platform's system font directory (font_system_path, per platform).
 font_path :: proc(name: string) -> string {
 	if filepath.is_abs(name) {
 		return name
@@ -43,34 +44,45 @@ font_path :: proc(name: string) -> string {
 			return bundled
 		}
 	}
-	joined, _ := filepath.join({"C:\\Windows\\Fonts", name}, context.temp_allocator)
-	return joined
+	return font_system_path(name)
 }
 
-// Reads a font file, or the fallback when it's missing or not a font.
+// Reads a font file, or the fallback when it's missing or not a font. The face index of the file that
+// actually read back is returned too: .ttc fallback fonts keep their own face, so packing must know
+// which file it got.
 @(private = "file")
-font_data :: proc(file, fallback: string) -> []u8 {
-	for name in ([]string{file, fallback}) {
-		data, err := os.read_entire_file(font_path(name), context.temp_allocator)
+font_data :: proc(file, fallback: string) -> (data: []u8, from_fallback: bool) {
+	for name, i in ([]string{file, fallback}) {
+		bytes, err := os.read_entire_file(font_path(name), context.temp_allocator)
 		if err != nil {
 			continue
 		}
 		info: stbtt.fontinfo
-		if stbtt.InitFont(&info, raw_data(data), stbtt.GetFontOffsetForIndex(raw_data(data), 0)) {
-			return data
+		if stbtt.InitFont(&info, raw_data(bytes), stbtt.GetFontOffsetForIndex(raw_data(bytes), 0)) {
+			return bytes, i == 1
 		}
 	}
-	return nil
+	return nil, false
+}
+
+// A themed family name is a file in one of the font folders (always face 0, as on Windows); the
+// per-platform fallback kicks in when the theme names nothing usable and carries the TrueType-collection
+// face index of its font file (macOS system fonts are .ttc collections).
+Font_Spec :: struct {
+	family:        string,
+	fallback:      string,
+	fallback_face: i32,
 }
 
 @(private = "file")
-pack_font :: proc(spc: ^stbtt.pack_context, font: ^Font, file, fallback: string, size: f32, count: int) -> bool {
-	data := font_data(file, fallback)
-	if data == nil || !stbtt.PackFontRange(spc, raw_data(data), 0, size, FIRST_CHAR, i32(count), &font.chars[0]) {
+pack_font :: proc(spc: ^stbtt.pack_context, font: ^Font, spec: Font_Spec, size: f32, count: int) -> bool {
+	data, from_fallback := font_data(spec.family, spec.fallback)
+	face := spec.fallback_face if from_fallback else i32(0)
+	if data == nil || !stbtt.PackFontRange(spc, raw_data(data), face, size, FIRST_CHAR, i32(count), &font.chars[0]) {
 		return false
 	}
 	ascent, descent, gap: f32
-	stbtt.GetScaledFontVMetrics(raw_data(data), 0, size, &ascent, &descent, &gap)
+	stbtt.GetScaledFontVMetrics(raw_data(data), face, size, &ascent, &descent, &gap)
 	font.ascent = math.round(ascent)
 	font.height = math.round(ascent - descent)
 	font.count = count
@@ -99,6 +111,16 @@ pack_icons :: proc(spc: ^stbtt.pack_context, fonts: ^Fonts, scale: f32) -> bool 
 	return true
 }
 
+// Font roles, used by pack_all to pick the platform fallback through font_spec (per platform).
+Font_Role :: enum {
+	Body,
+	Strong,
+	Mono,
+}
+FONT_BODY   :: Font_Role.Body
+FONT_STRONG :: Font_Role.Strong
+FONT_MONO   :: Font_Role.Mono
+
 @(private = "file")
 pack_all :: proc(fonts: ^Fonts, theme: Theme, scale: f32) -> bool {
 	spc: stbtt.pack_context
@@ -107,11 +129,11 @@ pack_all :: proc(fonts: ^Fonts, theme: Theme, scale: f32) -> bool {
 		return false
 	}
 	defer stbtt.PackEnd(&spc)
-	pack_font(&spc, &fonts.body, theme.font_family, "segoeui.ttf", theme.font_size * scale, NUM_CHARS) or_return
-	pack_font(&spc, &fonts.strong, theme.title_family, "seguisb.ttf", theme.font_size * scale, NUM_CHARS) or_return
-	pack_font(&spc, &fonts.title, theme.title_family, "seguisb.ttf", theme.title_size * scale, NUM_CHARS) or_return
-	pack_font(&spc, &fonts.mono, theme.mono_family, "consola.ttf", (theme.font_size - 1) * scale, NUM_CHARS) or_return
-	pack_font(&spc, &fonts.hero, theme.title_family, "seguisb.ttf", theme.title_size * 2 * scale, HERO_CHARS) or_return
+	pack_font(&spc, &fonts.body, font_spec(theme.font_family, FONT_BODY), theme.font_size * scale, NUM_CHARS) or_return
+	pack_font(&spc, &fonts.strong, font_spec(theme.title_family, FONT_STRONG), theme.font_size * scale, NUM_CHARS) or_return
+	pack_font(&spc, &fonts.title, font_spec(theme.title_family, FONT_STRONG), theme.title_size * scale, NUM_CHARS) or_return
+	pack_font(&spc, &fonts.mono, font_spec(theme.mono_family, FONT_MONO), (theme.font_size - 1) * scale, NUM_CHARS) or_return
+	pack_font(&spc, &fonts.hero, font_spec(theme.title_family, FONT_STRONG), theme.title_size * 2 * scale, HERO_CHARS) or_return
 	return pack_icons(&spc, fonts, scale)
 }
 

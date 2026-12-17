@@ -52,11 +52,23 @@ impl UiCmd {
     }
 }
 
+#[cfg(windows)]
 fn pipe_path(pid: u32) -> PathBuf {
     PathBuf::from(format!(r"\\.\pipe\{PIPE_PREFIX}{pid}"))
 }
 
-/// The pipe of the only running ferro-ui, or of `pid`.
+/// POSIX has no named pipes in the Windows sense; the control channel is a unix socket in the user's temp dir.
+/// Provisional (port stream 6 owns the UI side and may move it, e.g. under the data root): the location must be
+/// independent of which `--root` the window uses, and `$TMPDIR` is the only per-user directory a client can find
+/// without knowing the root. Note several roots mean several windows are distinguishable only by pid, same as
+/// on Windows.
+#[cfg(unix)]
+fn pipe_path(pid: u32) -> PathBuf {
+    std::env::temp_dir().join(format!("{PIPE_PREFIX}{pid}.sock"))
+}
+
+/// The control socket of the only running ferro-ui, or of `pid`.
+#[cfg(windows)]
 fn find_pipe(pid: Option<u32>) -> Result<PathBuf> {
     if let Some(pid) = pid {
         return Ok(pipe_path(pid));
@@ -73,7 +85,29 @@ fn find_pipe(pid: Option<u32>) -> Result<PathBuf> {
     }
 }
 
+/// The control socket of the only running ferro-ui, or of `pid`.
+#[cfg(unix)]
+fn find_pipe(pid: Option<u32>) -> Result<PathBuf> {
+    if let Some(pid) = pid {
+        return Ok(pipe_path(pid));
+    }
+    let mut pids: Vec<u32> = std::fs::read_dir(std::env::temp_dir())
+        .context("listing control sockets")?
+        .filter_map(|e| {
+            let name = e.ok()?.file_name().to_str()?.to_string();
+            name.strip_prefix(PIPE_PREFIX)?.strip_suffix(".sock")?.parse().ok()
+        })
+        .collect();
+    pids.sort_unstable();
+    match pids.as_slice() {
+        [] => bail!("no ferro-ui window is running"),
+        [pid] => Ok(pipe_path(*pid)),
+        _ => bail!("several ferro-ui windows are running ({pids:?}); pick one with --pid"),
+    }
+}
+
 /// Sends one request line and reads one reply line.
+#[cfg(windows)]
 pub fn call(pid: Option<u32>, request: &Value) -> Result<Value> {
     let path = find_pipe(pid)?;
     let mut pipe = std::fs::OpenOptions::new()
@@ -84,6 +118,18 @@ pub fn call(pid: Option<u32>, request: &Value) -> Result<Value> {
     writeln!(pipe, "{request}")?;
     let mut line = String::new();
     BufReader::new(pipe).read_line(&mut line)?;
+    serde_json::from_str(&line).with_context(|| format!("bad reply: {line:?}"))
+}
+
+/// Sends one request line and reads one reply line.
+#[cfg(unix)]
+pub fn call(pid: Option<u32>, request: &Value) -> Result<Value> {
+    use std::os::unix::net::UnixStream;
+    let path = find_pipe(pid)?;
+    let mut socket = UnixStream::connect(&path).with_context(|| format!("connecting to {}", path.display()))?;
+    writeln!(socket, "{request}")?;
+    let mut line = String::new();
+    BufReader::new(socket).read_line(&mut line)?;
     serde_json::from_str(&line).with_context(|| format!("bad reply: {line:?}"))
 }
 

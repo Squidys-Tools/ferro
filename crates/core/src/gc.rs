@@ -59,7 +59,7 @@ pub fn clean_store(paths: &Paths) -> Result<CleanReport> {
     let store = paths.root.join("store");
     let mut report = CleanReport::default();
     for path in files_under(&store) {
-        if crate::win::link_count(&path).is_ok_and(|n| n <= 1) {
+        if crate::sys::link_count(&path).is_ok_and(|n| n <= 1) {
             remove(&path, &mut report);
         }
     }
@@ -67,9 +67,11 @@ pub fn clean_store(paths: &Paths) -> Result<CleanReport> {
     Ok(report)
 }
 
-/// Comparable form of a path: plans mix `/` and `\` and Windows paths are case-insensitive.
+/// Comparable form of a path: plans mix `/` and `\` separators and the default file systems on both
+/// platforms are case-insensitive. Keys are built and compared only inside gc; they still route through the
+/// one platform fold helper so the separator/case rule lives in a single place.
 fn key(path: &Path) -> String {
-    path.to_string_lossy().replace('/', "\\").to_lowercase()
+    crate::sys::fold_key(&path.to_string_lossy().replace('/', "\\"))
 }
 
 pub fn clean_game_files(paths: &Paths) -> Result<CleanReport> {
