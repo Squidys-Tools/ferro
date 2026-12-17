@@ -29,7 +29,7 @@ use crate::download::ProgressFn;
 use crate::instance::{self, Instance, InstanceConfig, JavaSettings, Loader, LoaderKind, ModpackInfo, Resolution};
 use crate::java_manage::DetectionInput;
 use crate::launch::{FileCheck, LaunchPlan, Launched, Timings};
-use crate::meta::{JavaVersion, Latest, LoaderVersion, Manifest, ManifestEntry, read_json, write_json};
+use crate::meta::{JavaVersion, Latest, LoaderVersion, Manifest, ManifestEntry, VersionJson, read_json, write_json};
 use crate::modrinth::{Dependency, DependencyType, Hashes, Project, SearchHit, SearchResults, Version, VersionFile};
 use crate::mrpack::{self, ChangeAction, ModpackChange, ModpackUpdate};
 use crate::paths::Paths;
@@ -883,29 +883,68 @@ fn missing_requirements(cat: &Catalog, manifest: &ContentManifest) -> Vec<Missin
     out
 }
 
-/// Minecraft versions with no arm64 macOS story in v1 of the port: LWJGL gained official macOS arm64 natives
-/// in 3.3.1 (first used by 1.19), and Mojang publishes no arm64 `jre-legacy`/`alpha` runtimes. The v1 scope is
-/// 1.19+ native; a Rosetta x64 stack is a documented additive fast-follow — keep this refusal in sync with the
-/// real launch path when streams 2/3 land it (TODO(port stream 3)).
-#[cfg(target_os = "macos")]
-fn pre_119_refusal(minecraft: &str) -> Option<String> {
-    // `1.x` below 1.19, every pre-release-1.0 naming scheme (beta/alpha, april fools like "3D Shareware")
-    // is unsupported; the year-based 26.x numbering and 1.19+ are fine.
+/// Whether Mojang ships `natives-macos-arm64` libraries for this Minecraft version: first true for 1.19
+/// (LWJGL 3.3.x), true for the whole year-based `26.x` series, false for the beta/alpha/april-fools naming
+/// schemes. This is the *data* the demo's synthesized metadata carries; the decision about what runs on this
+/// host is never made here — `crate::version_support`'s metadata-driven gate reads the synthesized libraries
+/// exactly like real ones, so the demo exercises the same single mechanism as the production launch path.
+fn ships_macos_arm64_natives(minecraft: &str) -> bool {
     let id = minecraft.split_whitespace().next().unwrap_or(minecraft);
     let mut numeric = id.split('.');
     let major = numeric.next().and_then(|p| p.parse::<u32>().ok());
     let minor = numeric.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
-    let supported = match major {
+    match major {
         Some(1) => minor >= 19,
         Some(n) => n >= 26,
         None => false,
+    }
+}
+
+/// The vanilla version metadata the demo catalog would carry if it had full version JSONs. Synthesized to be
+/// truthful about the two facts the macOS port keys on: the Java component (`java_requirement`) and the
+/// native-library coverage — versions with arm64 LWJGL ship a `natives-macos-arm64` artifact, older ones only
+/// the x64 legacy extraction classifiers. That is what lets the real version gate, preflight check and
+/// creation refusal operate on demo instances unchanged instead of needing a demo-shaped duplicate.
+pub fn vanilla_json(minecraft: &str) -> VersionJson {
+    use crate::meta::Library;
+    let library = |name: &str, natives: bool| Library {
+        name: name.into(),
+        downloads: None,
+        url: None,
+        sha1: None,
+        size: None,
+        rules: vec![],
+        natives: natives.then(|| HashMap::from([("osx".to_string(), "natives-macos".to_string())])),
+        extract: None,
     };
-    (!supported).then(|| {
-        format!(
-            "Minecraft {minecraft} needs x86 Java and natives; the macOS arm64 port runs Minecraft 1.19 and newer \
-             (Rosetta support for older versions is planned). Windows runs this instance unchanged."
-        )
-    })
+    let libraries = if ships_macos_arm64_natives(minecraft) {
+        // 1.19+ / 26.x shape: LWJGL 3.3.x artifacts, the macOS ones in both arches like the real metadata.
+        vec![
+            library("org.lwjgl:lwjgl:3.3.3", false),
+            library("org.lwjgl:lwjgl:3.3.3:natives-macos", false),
+            library("org.lwjgl:lwjgl:3.3.3:natives-macos-arm64", false),
+            library("org.lwjgl:lwjgl-glfw:3.3.3:natives-macos-arm64", false),
+        ]
+    } else {
+        // Pre-1.19 shape: the legacy extraction scheme, x64-only — exactly why the gate refuses it.
+        vec![
+            library("org.lwjgl.lwjgl:lwjgl:2.9.1", false),
+            library("org.lwjgl.lwjgl:lwjgl-platform:2.9.1", true),
+        ]
+    };
+    VersionJson {
+        id: minecraft.to_string(),
+        inherits_from: None,
+        kind: Some("release".into()),
+        main_class: Some("ferro.demo.Game".into()),
+        minecraft_arguments: None,
+        arguments: None,
+        libraries,
+        asset_index: None,
+        downloads: None,
+        java_version: java_requirement(minecraft).ok(),
+        logging: None,
+    }
 }
 
 /// Pretends to prepare and start the game: progress events, a game log, and a hidden process that stays up for
@@ -913,10 +952,10 @@ fn pre_119_refusal(minecraft: &str) -> Option<String> {
 pub async fn launch(cat: &Catalog, instance: &Instance, server: Option<&ServerAddress>, progress: &ProgressFn) -> Result<Launched> {
     #[cfg(windows)]
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    #[cfg(target_os = "macos")]
-    if let Some(reason) = pre_119_refusal(&instance.config.minecraft) {
-        bail!("{reason}");
-    }
+    // The same launch gate the production path enforces in `launch::prepare`: the demo's stand-in process
+    // plays the game, so it is refused for exactly the versions the real game cannot start on this host —
+    // as a hard refusal (not a check), unaffected by --ignore-checks, just like production.
+    crate::version_support::check_launchable(&vanilla_json(&instance.config.minecraft), &crate::rules::Env::current())?;
     let start = Instant::now();
     for (stage, total) in [("checking files", 60u64), ("libraries", 12), ("assets", 30)] {
         for done in 0..=total {
@@ -3064,5 +3103,52 @@ mod tests {
         assert_eq!(date(0), "2026-12-01T12:00:00Z");
         assert_eq!(date(1), "2026-11-30T12:00:00Z");
         assert_eq!(date(335), "2025-12-31T12:00:00Z");
+    }
+
+    #[test]
+    fn synthesized_vanilla_metadata_carries_truthful_macos_native_coverage() {
+        use std::collections::HashSet;
+        let env = crate::rules::Env { os_name: "osx", arch: "aarch64", os_version: (26, 1, 0), features: HashSet::new() };
+        // Versions Mojang ships arm64 LWJGL natives for synthesize arm64 coverage, so the metadata-driven
+        // gate passes them; everything pre-1.19 synthesizes x64-only metadata and is refused — through
+        // `check_launchable` itself, the same mechanism the production launch path uses (host-gated).
+        for supported in ["1.21.11", "1.19.2", "1.20.4", "26.3", "26.4-snapshot-2"] {
+            assert_eq!(crate::version_support::macos_natives(&vanilla_json(supported), &env), crate::version_support::MacosNatives::Arm64, "{supported}");
+        }
+        for unsupported in ["1.18.2", "1.12.2", "1.8.9", "1.7.10", "b1.7.3", "3D Shareware v1.34", "1.14.2 Pre-Release 4"] {
+            assert_eq!(crate::version_support::macos_natives(&vanilla_json(unsupported), &env), crate::version_support::MacosNatives::X64Only, "{unsupported}");
+        }
+        // Java requirements ride along: pre-1.19 versions reference the components Mojang never published
+        // for Apple Silicon, which is why demo runtimes don't include them either.
+        assert_eq!(vanilla_json("1.21.11").java_version.unwrap().component, "java-runtime-delta");
+        assert_eq!(vanilla_json("1.8.9").java_version.unwrap().component, "jre-legacy");
+    }
+
+    /// On arm64 macOS the demo instances exercise the real version gate end to end: Old School is a
+    /// blocking pre-launch problem (not a silent pass), and pre-1.19 instance creation is refused.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn demo_instances_hit_the_real_version_gate() {
+        let root = std::env::temp_dir().join(format!("ferro-demo-gate-{}", uuid::Uuid::new_v4().simple()));
+        generate(&root, false).unwrap();
+        let core = crate::Core::new(Some(root.clone())).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+        let check = runtime.block_on(core.launch_check("old-school")).unwrap();
+        let problem = check.problems.iter().find(|p| p.id == crate::preflight::CheckId::UnsupportedVersion).expect("1.8.9 is a blocking preflight problem");
+        assert_eq!(problem.severity, crate::preflight::Severity::Blocking);
+        assert!(problem.title.contains("1.8.9"), "{problem:?}");
+        assert!(check.has_blocking());
+        // Supported versions produce no refusal.
+        let check = runtime.block_on(core.launch_check("speedrun-practice")).unwrap();
+        assert!(check.problems.iter().all(|p| p.id != crate::preflight::CheckId::UnsupportedVersion), "{:?}", check.problems);
+
+        // Creation is refused for proven-unsupported versions (the demo metadata always proves it offline)
+        // and succeeds otherwise — the same behavior a real user sees, which is the point of the demo.
+        let err = runtime.block_on(core.create_instance("GateCheck", "1.18.2", None, None)).unwrap_err();
+        assert!(err.to_string().contains("can't run natively"), "{err:#}");
+        assert!(runtime.block_on(core.create_instance("GateFine", "1.21.11", None, None)).is_ok());
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
