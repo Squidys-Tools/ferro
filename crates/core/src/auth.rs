@@ -1,5 +1,7 @@
 //! Microsoft account sign-in and the Xbox Live → XSTS → Minecraft services token chain.
-//! Accounts are stored DPAPI-encrypted, so only the current Windows user can read the tokens.
+//! Accounts are stored encrypted at rest: DPAPI on Windows (only the current user can read them), an
+//! AES-256-GCM blob keyed by the login keychain on macOS (`sys/macos/secrets.rs`). Blobs are not portable
+//! across platforms or users; the error for a copied-over foreign store says to sign in again.
 
 use std::collections::HashMap;
 use std::fmt;

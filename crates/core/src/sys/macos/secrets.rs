@@ -225,13 +225,17 @@ fn seal(cipher: Aes256Gcm, nonce: &[u8; NONCE_LEN], magic: &[u8], data: &[u8]) -
 fn open(cipher: &Aes256Gcm, magic: &[u8], blob: &[u8]) -> Result<Vec<u8>> {
     let body = &blob[magic.len()..];
     if body.len() < NONCE_LEN + 16 {
-        bail!("the account store is truncated or corrupt (encrypted blob is too short); sign in again");
+        bail!("the account store is truncated or corrupt (encrypted blob is too short); delete \"accounts.dat\" in the ferro data folder and sign in again");
     }
     let (nonce, ciphertext) = body.split_at(NONCE_LEN);
     let nonce: &[u8; NONCE_LEN] = nonce.try_into().expect("split_at(NONCE_LEN) guarantees the length");
     cipher
         .decrypt(&Nonce::from(*nonce), ciphertext)
-        .map_err(|_| anyhow::anyhow!("the account store is corrupt or was encrypted with a different key (was the keychain item replaced?); sign in again"))
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "the account store is corrupt or was encrypted with a different key (was the keychain item replaced or recreated?); delete \"accounts.dat\" in the ferro data folder and sign in again"
+            )
+        })
 }
 
 fn cipher_for(key: &[u8]) -> Aes256Gcm {
@@ -274,16 +278,17 @@ pub fn unprotect(data: &[u8], _root: &Path) -> Result<Vec<u8>> {
         let key = read_keychain_key()?;
         let Some(key) = key else {
             bail!(
-                "these accounts can't be decrypted because the keychain item \"{KEYCHAIN_SERVICE}\" is missing or was deleted; the accounts can't be recovered — sign in again"
+                "these accounts can't be decrypted because the keychain item \"{KEYCHAIN_SERVICE}\" is missing or was deleted; the accounts can't be recovered. Delete \"{}\" and sign in again",
+                _root.join("accounts.dat").display()
             );
         };
         return open(&cipher_for(&key), KEY_MAGIC, data);
     }
     if data.is_empty() {
-        bail!("the account store is empty (the file is truncated or corrupt); sign in again");
+        bail!("the account store is empty (the file is truncated or corrupt); delete \"accounts.dat\" in the ferro data folder and sign in again");
     }
     bail!(
-        "these accounts were written in a format this Mac can't read (for example a data folder copied from Windows, which uses Windows-only encryption); sign in again"
+        "these accounts were written in a format this Mac can't read (for example a data folder copied from Windows, which uses Windows-only encryption); delete \"accounts.dat\" in the ferro data folder and sign in again"
     );
 }
 
