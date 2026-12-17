@@ -13,8 +13,23 @@ package ferro_ui
 //   {"op":"wheel","text":"-3"}               wheel notches (positive = up) with the pointer over the widget
 //                                            in "name", or the window centre when omitted
 //   {"op":"hover","name":"inst:a"}           move the pointer over a widget (centre) without clicking
+//   {"op":"capture","text":"<path>"}         write the framebuffer as a PNG (macOS only)
+//   {"op":"menu","name":"quit"}              run a platform menu action (macOS menu bar; see menu_darwin.odin)
+//   {"op":"oskey","key":"q","ctrl":true}     synthesize a real OS key event (macOS only) — the platform
+//                                            dispatch pipeline decides what handles it, so menu key
+//                                            equivalents (Cmd+Q etc.) are testable end to end
 // Clicks and keys go through the same `interact` and keyboard paths as real input, so a widget covered by a dialog
 // is exactly as unreachable as it is for a person, and no pixel coordinates are involved.
+//
+// Ordering notes (validated in spike/reports/phase3-macos-polish.md): requests are strictly serialized —
+// the reply to one request goes out before the next request line is read, and `control_answer` resets the
+// stage machine to Idle, so a lookup can never land between a click's activation and its answer. A click is
+// answered mid-frame the moment `interact` hands it to the widget (so a click that opens a modal system
+// dialog cannot deadlock the client), but any follow-up request still sees the click's effect because its
+// lookup runs against the first frame rendered after it arrives, which is always a post-click frame: the
+// click itself sets ui.clicked, keeping the frame pump going. State that only arrives asynchronously from
+// the core (installs, launches, version lists) is inherently later than any reply; tests must poll `state`
+// for it rather than sleep a fixed time.
 
 import "core:encoding/json"
 import "core:fmt"
@@ -55,6 +70,10 @@ Control :: struct {
 	raw:      string,
 	items:    [dynamic]Control_Item,
 	click:    u64,
+	// Frames the current stage has waited. Activate uses it to tolerate a click target missing one frame
+	// (scrolled or mid-layout when the lookup ran) without wedging the pipe when it vanished for good;
+	// Settle uses it for a capture that hasn't been consumed yet because no drawable was available.
+	wait_age: int,
 	doubled:  bool, // a --double click set ui.double, which ends with its frame
 }
 
@@ -88,6 +107,25 @@ control_receive :: proc() {
 		control_fail("request is not valid JSON")
 		return
 	}
+	// Menu actions and OS-level key events are platform seams, not widget interactions: they need no
+	// frame and stay available while the window is hidden in game mode (Cmd+Q is the prime example —
+	// a person can quit while the game runs, so the control API must be able to as well).
+	if control.req.op == "menu" {
+		if !platform_menu_action(control.req.name) {
+			control_fail(fmt.tprintf("unknown or unsupported menu action %q on this platform", control.req.name))
+			return
+		}
+		control_ok()
+		return
+	}
+	if control.req.op == "oskey" {
+		if !platform_post_key_event(control.req.key, control.req.ctrl, control.req.shift) {
+			control_fail("OS-level key events are not available on this platform, or the key is unknown")
+			return
+		}
+		control_ok()
+		return
+	}
 	if app.game_mode {
 		control_fail("the window is hidden while the game runs")
 		return
@@ -106,6 +144,7 @@ control_answer :: proc(reply: string) {
 	control.req = {}
 	control.stage = .Idle
 	control.click = 0
+	control.wait_age = 0
 	sync.mutex_lock(&control.lock)
 	control.reply = reply
 	sync.mutex_unlock(&control.lock)
@@ -164,11 +203,36 @@ control_end_frame :: proc() {
 	case .Idle:
 		return
 	case .Activate:
-		// Still waiting: the widget was not drawn again, so the click never landed.
-		control_fail(fmt.tprintf("%s was not drawn again, so it could not be clicked", control.req.name))
+		// Still waiting: the widget was not drawn again this frame, so the click never landed. A click can
+		// legitimately miss one frame (the target scrolled or was mid-layout when the lookup ran), so only
+		// fail after a few frames — but never wait forever, or a widget that vanished for good would wedge
+		// the control pipe (replies are strictly serialized).
+		control.wait_age += 1
 		app.dirty = true
+		if control.wait_age < 4 {
+			return
+		}
+		control_fail(fmt.tprintf("%s was not drawn again, so it could not be clicked", control.req.name))
 		return
 	case .Settle:
+		if control.req.op == "capture" {
+			switch gfx_capture_status() {
+			case .Pending:
+				// No drawable this frame (occluded or mid-resize): the write lands in a later frame.
+				control.wait_age += 1
+				app.dirty = true
+				if control.wait_age < 8 {
+					return
+				}
+				control_fail("the capture never completed: the window gave no drawable to copy")
+				return
+			case .Failed:
+				control_fail(fmt.tprintf("could not write the capture to %q", control.req.text))
+				app.dirty = true
+				return
+			case .Done:
+			}
+		}
 		control_ok()
 		app.dirty = true
 		return

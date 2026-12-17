@@ -46,6 +46,7 @@ Gfx :: struct {
 	// out and written to this path as a PNG (freed after writing). Set by the control socket's
 	// "capture" op — macOS has no permissionless screen capture, but the UI can always read itself.
 	capture_path:  string,
+	capture_ok:    bool, // result of the most recent capture write (see gfx_capture_status)
 }
 
 // Loads the embedded .metallib. dispatch_data_create with a nil destructor copies the bytes, so the
@@ -384,7 +385,8 @@ gfx_frame :: proc(g: ^Gfx, clear_color: Color, sync_interval: u32 = 1) {
 				rgba[i * 4 + 2] = b
 				rgba[i * 4 + 3] = a
 			}
-			if !png_write(g.capture_path, w, h, rgba) {
+			g.capture_ok = png_write(g.capture_path, w, h, rgba)
+			if !g.capture_ok {
 				fmt.eprintfln("capture: could not write %s", g.capture_path)
 			}
 			buf->release()
@@ -393,6 +395,8 @@ gfx_frame :: proc(g: ^Gfx, clear_color: Color, sync_interval: u32 = 1) {
 			clear_dynamic_array(&g.quads)
 			return
 		}
+		// No buffer means no copy: the capture failed, it isn't still pending.
+		g.capture_ok = false
 		delete(g.capture_path)
 		g.capture_path = ""
 	}
@@ -409,7 +413,17 @@ gfx_capture_request :: proc(path: string) -> bool {
 	}
 	delete(app.gfx.capture_path)
 	app.gfx.capture_path = strings.clone(path)
+	app.gfx.capture_ok = false
 	return true
+}
+
+// Where the queued capture stands, for the control reply: still queued (no drawable yet), or the
+// outcome of the write. Before the first capture nothing is pending, so Done is the neutral answer.
+gfx_capture_status :: proc() -> Capture_Status {
+	if app.gfx.capture_path != "" {
+		return .Pending
+	}
+	return .Done if app.gfx.capture_ok else .Failed
 }
 
 // --- minimal PNG writer: zlib "stored" blocks, validated byte-identical output in spike/macos/integrated ---
