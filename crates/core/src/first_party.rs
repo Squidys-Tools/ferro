@@ -415,9 +415,47 @@ pub(crate) enum LoginPaste {
 }
 
 fn looks_like_code(text: &str) -> bool {
-    // Live authorization codes are long opaque url-ish strings; requiring length and single-token url-safe
-    // characters keeps random prose ("hello", "it didn't work") from being treated as a code.
-    text.len() >= 16 && text.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '%'))
+    // Live authorization codes are long opaque tokens (`M.C…`-shaped, with any of `-_.~+/$$!` and friends);
+    // requiring length and printable-ASCII-no-spaces keeps random prose ("hello", "it didn't work") from
+    // being treated as a code. Anything narrower corrupts real codes — captured first-party tokens contain
+    // `/`, `+` and `$$`.
+    text.len() >= 16 && text.chars().all(|c| c.is_ascii_graphic())
+}
+
+/// Percent-decodes every valid `%XX` sequence, leaving anything else (including a stray `%`) untouched.
+/// What the user copies out of the browser's address bar or off the final page is frequently the
+/// percent-*encoded* form of the code (`%2B`, `%2F`, `%24`); pasting it verbatim would double-encode in
+/// the token request's form body and corrupt the redemption. Already-decoded pastes pass through unchanged.
+fn percent_decode(text: &str) -> String {
+    if !text.contains('%') {
+        return text.to_string();
+    }
+    fn hex(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 3 <= bytes.len() && let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+            out.push(hi << 4 | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    match String::from_utf8(out) {
+        Ok(decoded) => decoded,
+        // Decoding produced non-UTF-8: the paste is not a code either way, so keep the original text and
+        // let the shape check reject it rather than corrupting a hypothetically valid paste.
+        Err(_) => text.to_string(),
+    }
 }
 
 /// Leniently parses what the user pasted after finishing browser sign-in: the full redirect URL (the code is
@@ -460,8 +498,12 @@ pub(crate) fn parse_login_paste(input: &str, expected_state: &str) -> Result<Log
             (_, None, Some(code)) if !code.is_empty() => Ok(LoginPaste::Code(code)),
             _ => Err("no sign-in code found in the pasted address; copy the full address of the final browser page".into()),
         }
+    } else if text.contains("://") {
+        // URL-shaped but carried no usable parameters: the user copied the wrong page's address. Never
+        // treat it as a bare code — URL bodies are printable ASCII too.
+        Err("no sign-in code found in the pasted address; copy the full address of the final browser page (it starts with https://login.live.com/oauth20_desktop.srf)".into())
     } else if looks_like_code(text) {
-        Ok(LoginPaste::Code(text.to_string()))
+        Ok(LoginPaste::Code(percent_decode(text)))
     } else {
         Err("no sign-in code found in the pasted text; copy the full address of the final browser page (it starts with https://login.live.com/oauth20_desktop.srf)".into())
     }
@@ -795,6 +837,22 @@ mod tests {
         assert!(parse_login_paste("hello", state).is_err());
         assert!(parse_login_paste("it didn't work for me", state).is_err());
         assert!(parse_login_paste("https://login.live.com/oauth20_desktop.srf", state).is_err(), "no parameters at all");
+    }
+
+    #[test]
+    fn bare_code_pastes_survive_real_token_shapes() {
+        let state = "session-state";
+        // Real first-party codes carry `/`, `+` and `$$` — a charset narrower than printable ASCII
+        // rejects decoded real codes outright.
+        let realistic = "M.C123_ABC-456~def/ghi+jkl$$mno!pqr";
+        assert_eq!(parse_login_paste(realistic, state).unwrap(), LoginPaste::Code(realistic.into()));
+        // What the browser's address bar hands over is frequently the percent-encoded form; pasting it
+        // verbatim would double-encode in the token request's form body and corrupt the redemption.
+        let encoded = "M.C123_ABC-456~def%2Fghi%2Bjkl%24%24mno%21pqr";
+        assert_eq!(parse_login_paste(encoded, state).unwrap(), LoginPaste::Code(realistic.into()));
+        // Invalid sequences and stray `%` stay literal rather than corrupting the paste.
+        let stray = "M.C123_ABC-456~def%zz/ghi%";
+        assert_eq!(parse_login_paste(stray, state).unwrap(), LoginPaste::Code(stray.into()));
     }
 
     struct ChainFixture {
