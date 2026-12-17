@@ -294,7 +294,8 @@ fn wait_for_mutex(handle: windows_sys::Win32::Foundation::HANDLE) -> MutexWait {
 mod tests {
     use super::*;
     use crate::paths::validate_install_dir;
-    use crate::util::{create_junction, temp_test_dir};
+    use crate::testutil::temp_test_dir;
+    use crate::util::create_junction;
 
     fn test_lock_base(name: &str) -> (PathBuf, PathBuf) {
         let root = temp_test_dir(name);

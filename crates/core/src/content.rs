@@ -1654,7 +1654,7 @@ mod tests {
         let cf = crate::curseforge::CurseForge::with_base("refused", &base);
         let dir = std::env::temp_dir().join(format!("ferro-cf-updates-{}", uuid::Uuid::new_v4().simple()));
         let inst = instance(&dir);
-        let manifest = ContentManifest { entries: vec![entry("cf.jar", "cf:10", false, &[]), entry("mr.jar", "sodium", false, &[])], ..Default::default() };
+        let manifest = ContentManifest { entries: vec![entry("cf.jar", "cf:10", false, &[]), entry("mr.jar", "sodium", false, &[])] };
         let cf_result = crate::curseforge::tests::run(curseforge_updates(&cf, &inst, &manifest));
         assert!(cf_result.is_err());
         let check = combine_update_results(vec![(Source::Modrinth, Ok(vec![update("sodium")])), (Source::Curseforge, cf_result)]).unwrap();

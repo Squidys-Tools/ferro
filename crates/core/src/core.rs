@@ -414,6 +414,16 @@ impl Core {
         }
     }
 
+    /// Vanilla version metadata for the version gate: demo roots synthesize it offline (truthful about Java
+    /// components and macOS native coverage — see `demo::vanilla_json`), real roots fetch it and fail open
+    /// when it can't be fetched, so the launch-time gate stays the authoritative refusal.
+    async fn vanilla_metadata(&self, entry: &crate::meta::ManifestEntry) -> Option<crate::meta::VersionJson> {
+        match &self.demo {
+            Some(_) => Some(demo::vanilla_json(&entry.id)),
+            None => self.meta().vanilla(entry).await.ok(),
+        }
+    }
+
     pub fn msa_client_id(&self) -> Option<String> {
         auth::resolve_client_id(self.config().msa_client_id)
     }
@@ -472,11 +482,12 @@ impl Core {
         // The macOS-arm64 launch gate applies here too: creating an instance for a version that can never
         // start on this host is refused outright when metadata proves it. The proof is best-effort — an
         // offline client that can't fetch the version JSON still creates the instance, and the launch-time
-        // gate in `prepare` remains the authoritative refusal. Demo roots are exempt: their game processes
-        // are stand-ins, and they deliberately include old versions for UI testing.
-        if self.demo.is_none()
-            && crate::version_support::gate_active()
-            && let Ok(vanilla) = self.meta().vanilla(entry).await
+        // gate in `prepare` remains the authoritative refusal. Demo roots are *not* exempt: their metadata
+        // is synthesized truthfully (see `demo::vanilla_json`), so an unsupported version is proven
+        // deterministic offline and the refusal is the same one a real user would see — the demo's value
+        // for the unsupported-version UI story depends on it.
+        if crate::version_support::gate_active()
+            && let Some(vanilla) = self.vanilla_metadata(entry).await
         {
             let env = crate::rules::Env::current();
             crate::version_support::check_launchable(&vanilla, &env)?;
@@ -750,13 +761,18 @@ impl Core {
         let instance = self.instance(id)?;
         let plan = valid_launch_plan(&instance);
         let cached_requirement = cached_java_requirement(&self.paths, self.demo.is_some(), &instance.config.minecraft);
-        // Host-compatibility gate, offline-only like every other preflight fact: evaluate it only when real
-        // cached metadata exists (demo mode exempt — its instances launch stand-in processes regardless of
-        // version). Unknown metadata skips the check; launch's hard refusal in `prepare` stays authoritative.
-        let version_refusal = if self.demo.is_some() || !crate::version_support::gate_active() {
+        // Host-compatibility gate, offline-only like every other preflight fact: evaluate it only from
+        // already-known metadata — cached real version JSONs, or the demo catalog's synthesized equivalents.
+        // Unknown metadata skips the check; launch's hard refusal in `prepare` stays authoritative.
+        let version_refusal = if !crate::version_support::gate_active() {
             None
         } else {
-            crate::meta::cached_vanilla(&self.paths, &instance.config.minecraft).and_then(|v| {
+            let metadata = if self.demo.is_some() {
+                Some(demo::vanilla_json(&instance.config.minecraft))
+            } else {
+                crate::meta::cached_vanilla(&self.paths, &instance.config.minecraft)
+            };
+            metadata.and_then(|v| {
                 let mut env = crate::rules::Env::current();
                 if instance.config.window.is_some() {
                     env.features.insert("has_custom_resolution");
@@ -1483,9 +1499,8 @@ impl Core {
             let entry = manifest.find(minecraft)?.clone();
             // Same best-effort version gate as instance creation: fail open when metadata can't be fetched,
             // never on hosts where every version is playable. The authoritative refusal is at launch.
-            if self.demo.is_none()
-                && crate::version_support::gate_active()
-                && let Ok(vanilla) = self.meta().vanilla(&entry).await
+            if crate::version_support::gate_active()
+                && let Some(vanilla) = self.vanilla_metadata(&entry).await
             {
                 let env = crate::rules::Env::current();
                 crate::version_support::check_launchable(&vanilla, &env)?;
@@ -1744,11 +1759,7 @@ mod tests {
         let core = Core::new(Some(root.clone())).unwrap();
 
         let check = core.launch_check("java").await.unwrap();
-        let missing = check
-            .problems
-            .iter()
-            .find(|p| p.id == preflight::CheckId::JavaMissing)
-            .expect("the sibling executable must not satisfy the configured one");
+        let missing = check.problems.iter().find(|p| p.id == preflight::CheckId::JavaMissing).expect("another file must not satisfy the exact configured executable");
         assert_eq!(missing.severity, preflight::Severity::Blocking);
 
         std::fs::write(home.join("bin").join(crate::java::JAVA_EXE_NAMES[0]), b"java").unwrap();

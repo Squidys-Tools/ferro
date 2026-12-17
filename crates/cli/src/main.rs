@@ -978,6 +978,9 @@ mod tests {
         }
     }
 
+    // Windows-domain display: separator normalization and verbatim-prefix stripping only apply on Windows,
+    // where `\` is a separator. On unix these spellings are literal file names and must display unchanged.
+    #[cfg(windows)]
     #[test]
     fn import_list_normalises_windows_separators_and_lists_external_links() {
         let mut candidate = import_candidate(r"C:\launchers\prism/instances/Modded");
@@ -1003,5 +1006,22 @@ mod tests {
         assert!(!lines[0].contains("prism/instances"), "{}", lines[0]);
         assert_eq!(lines[1], r"  external link (approval needed): saves\shared -> C:\shared\saves (>= 2.0 KB)");
         assert_eq!(lines[2], r"  external link (refused): drive -> C:\ (0.0 KB)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_list_displays_unix_paths_unmodified() {
+        let mut candidate = import_candidate("/Users/someone/Library/Application Support/PrismLauncher/instances/Modded");
+        candidate.external_links = vec![ImportExternalLink {
+            path: "saves/shared".into(),
+            target: PathBuf::from("/Volumes/Data/shared/saves"),
+            size: 2048,
+            size_capped: true,
+            refused: false,
+        }];
+
+        let lines = import_candidate_lines(&candidate);
+        assert!(lines[0].ends_with("/Users/someone/Library/Application Support/PrismLauncher/instances/Modded"), "{}", lines[0]);
+        assert_eq!(lines[1], "  external link (approval needed): saves/shared -> /Volumes/Data/shared/saves (>= 2.0 KB)");
     }
 }

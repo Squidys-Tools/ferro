@@ -29,7 +29,7 @@ use crate::download::ProgressFn;
 use crate::instance::{self, Instance, InstanceConfig, JavaSettings, Loader, LoaderKind, ModpackInfo, Resolution};
 use crate::java_manage::DetectionInput;
 use crate::launch::{FileCheck, LaunchPlan, Launched, Timings};
-use crate::meta::{JavaVersion, Latest, LoaderVersion, Manifest, ManifestEntry, read_json, write_json};
+use crate::meta::{JavaVersion, Latest, LoaderVersion, Manifest, ManifestEntry, VersionJson, read_json, write_json};
 use crate::modrinth::{Dependency, DependencyType, Hashes, Project, SearchHit, SearchResults, Version, VersionFile};
 use crate::mrpack::{self, ChangeAction, ModpackChange, ModpackUpdate};
 use crate::paths::Paths;
@@ -883,11 +883,79 @@ fn missing_requirements(cat: &Catalog, manifest: &ContentManifest) -> Vec<Missin
     out
 }
 
+/// Whether Mojang ships `natives-macos-arm64` libraries for this Minecraft version: first true for 1.19
+/// (LWJGL 3.3.x), true for the whole year-based `26.x` series, false for the beta/alpha/april-fools naming
+/// schemes. This is the *data* the demo's synthesized metadata carries; the decision about what runs on this
+/// host is never made here — `crate::version_support`'s metadata-driven gate reads the synthesized libraries
+/// exactly like real ones, so the demo exercises the same single mechanism as the production launch path.
+fn ships_macos_arm64_natives(minecraft: &str) -> bool {
+    let id = minecraft.split_whitespace().next().unwrap_or(minecraft);
+    let mut numeric = id.split('.');
+    let major = numeric.next().and_then(|p| p.parse::<u32>().ok());
+    let minor = numeric.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    match major {
+        Some(1) => minor >= 19,
+        Some(n) => n >= 26,
+        None => false,
+    }
+}
+
+/// The vanilla version metadata the demo catalog would carry if it had full version JSONs. Synthesized to be
+/// truthful about the two facts the macOS port keys on: the Java component (`java_requirement`) and the
+/// native-library coverage — versions with arm64 LWJGL ship a `natives-macos-arm64` artifact, older ones only
+/// the x64 legacy extraction classifiers. That is what lets the real version gate, preflight check and
+/// creation refusal operate on demo instances unchanged instead of needing a demo-shaped duplicate.
+pub fn vanilla_json(minecraft: &str) -> VersionJson {
+    use crate::meta::Library;
+    let library = |name: &str, natives: bool| Library {
+        name: name.into(),
+        downloads: None,
+        url: None,
+        sha1: None,
+        size: None,
+        rules: vec![],
+        natives: natives.then(|| HashMap::from([("osx".to_string(), "natives-macos".to_string())])),
+        extract: None,
+    };
+    let libraries = if ships_macos_arm64_natives(minecraft) {
+        // 1.19+ / 26.x shape: LWJGL 3.3.x artifacts, the macOS ones in both arches like the real metadata.
+        vec![
+            library("org.lwjgl:lwjgl:3.3.3", false),
+            library("org.lwjgl:lwjgl:3.3.3:natives-macos", false),
+            library("org.lwjgl:lwjgl:3.3.3:natives-macos-arm64", false),
+            library("org.lwjgl:lwjgl-glfw:3.3.3:natives-macos-arm64", false),
+        ]
+    } else {
+        // Pre-1.19 shape: the legacy extraction scheme, x64-only — exactly why the gate refuses it.
+        vec![
+            library("org.lwjgl.lwjgl:lwjgl:2.9.1", false),
+            library("org.lwjgl.lwjgl:lwjgl-platform:2.9.1", true),
+        ]
+    };
+    VersionJson {
+        id: minecraft.to_string(),
+        inherits_from: None,
+        kind: Some("release".into()),
+        main_class: Some("ferro.demo.Game".into()),
+        minecraft_arguments: None,
+        arguments: None,
+        libraries,
+        asset_index: None,
+        downloads: None,
+        java_version: java_requirement(minecraft).ok(),
+        logging: None,
+    }
+}
+
 /// Pretends to prepare and start the game: progress events, a game log, and a hidden process that stays up for
 /// a while. Like a real loader, it exits with code 1 (and a crash log naming them) when required mods are missing.
 pub async fn launch(cat: &Catalog, instance: &Instance, server: Option<&ServerAddress>, progress: &ProgressFn) -> Result<Launched> {
     #[cfg(windows)]
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // The same launch gate the production path enforces in `launch::prepare`: the demo's stand-in process
+    // plays the game, so it is refused for exactly the versions the real game cannot start on this host —
+    // as a hard refusal (not a check), unaffected by --ignore-checks, just like production.
+    crate::version_support::check_launchable(&vanilla_json(&instance.config.minecraft), &crate::rules::Env::current())?;
     let start = Instant::now();
     for (stage, total) in [("checking files", 60u64), ("libraries", 12), ("assets", 30)] {
         for done in 0..=total {
@@ -986,9 +1054,16 @@ fn java_bytes(seed: u64, len: usize) -> Vec<u8> {
     out
 }
 
-fn write_release(home: &Path, version: &str, vendor: &str, arch: &str) -> Result<()> {
+/// The OS a Java `release` file on this platform reports (`OS_NAME="Darwin"` on macOS) and its arch —
+/// the port is arm64-only, so the demo's macOS JDKs are all aarch64.
+fn release_os() -> (&'static str, &'static str) {
+    if cfg!(windows) { ("Windows", "x86_64") } else if cfg!(target_os = "macos") { ("Darwin", "aarch64") } else { ("Linux", "amd64") }
+}
+
+fn write_release(home: &Path, version: &str, vendor: &str) -> Result<()> {
+    let (os, arch) = release_os();
     std::fs::create_dir_all(home)?;
-    std::fs::write(home.join("release"), format!("JAVA_VERSION=\"{version}\"\nIMPLEMENTOR=\"{vendor}\"\nOS_ARCH=\"{arch}\"\nOS_NAME=\"Windows\"\n"))?;
+    std::fs::write(home.join("release"), format!("JAVA_VERSION=\"{version}\"\nIMPLEMENTOR=\"{vendor}\"\nOS_ARCH=\"{arch}\"\nOS_NAME=\"{os}\"\n"))?;
     Ok(())
 }
 
@@ -1020,7 +1095,7 @@ fn write_demo_runtime(paths: &Paths, component: &str) -> Result<()> {
     // Runtime files live in the platform's runtime home — on macOS that is inside jre.bundle/Contents/Home,
     // which the real extraction layout shares, so every path consumer sees a truthful tree.
     let home = crate::java::runtime_home(&dir);
-    write_release(&home, version, vendor, "x86_64")?;
+    write_release(&home, version, vendor)?;
     write_demo_java_exes(&home, version)?;
     let h = seed(component);
     let modules = 1_100_000 + (h % 1_400_000) as usize;
@@ -1045,67 +1120,104 @@ fn write_demo_runtime(paths: &Paths, component: &str) -> Result<()> {
 }
 
 fn write_demo_install(home: &Path, version: &str, vendor: &str) -> Result<()> {
-    write_release(home, version, vendor, "x86_64")?;
+    write_release(home, version, vendor)?;
     write_demo_java_exes(home, version)?;
     Ok(())
 }
 
+/// The runtime components the demo generates: everything Mojang offers for the platform. macOS arm64 has no
+/// `jre-legacy`/`alpha`/`beta` (no Java 8 or 16 — scan §4), which is exactly why pre-1.19 Minecraft is refused
+/// there, so generating them would fake a runtime that can never exist.
+fn demo_components() -> &'static [&'static str] {
+    if cfg!(windows) {
+        &["java-runtime-epsilon", "java-runtime-delta", "java-runtime-gamma", "java-runtime-beta", "java-runtime-alpha", "jre-legacy"]
+    } else {
+        &["java-runtime-epsilon", "java-runtime-delta", "java-runtime-gamma"]
+    }
+}
+
 fn generate_java(paths: &Paths) -> Result<()> {
-    for component in ["java-runtime-epsilon", "java-runtime-delta", "java-runtime-gamma", "java-runtime-beta", "java-runtime-alpha", "jre-legacy"] {
+    for component in demo_components() {
         write_demo_runtime(paths, component)?;
     }
-
-    for (home, version, vendor) in system_java_fixtures(paths) {
-        write_demo_install(&home, version, vendor)?;
-    }
+    // The same installs `java_detection_input` points at, in the layout each platform's real JDKs use.
+    #[cfg(windows)]
+    generate_windows_java_installs(paths)?;
+    #[cfg(not(windows))]
+    generate_macos_java_installs(paths)?;
     Ok(())
 }
 
-/// The demo machine's system Java installations as one table of truth: the fixtures are written from this,
-/// and `java_detection_input` arranges the same homes the way the platform's detection sources would find
-/// them — so what is written and what is detected can never drift apart.
-fn system_java_fixtures(paths: &Paths) -> Vec<(PathBuf, &'static str, &'static str)> {
+/// Windows fixtures: a JAVA_HOME JDK, one on PATH, two registry vendors and one in Program Files — mirroring
+/// the sources `system_detection_input` reads on Windows.
+#[cfg(windows)]
+fn generate_windows_java_installs(paths: &Paths) -> Result<()> {
     let base = paths.root.join("demo").join("system-java");
-    vec![
-        (base.join("java-home").join("microsoft-jdk-25"), "25.0.1", "Microsoft"),
-        (base.join("path").join("azul-zulu-21"), "21.0.9", "Azul Systems, Inc."),
-        (base.join("jvms").join("eclipse-adoptium").join("jdk-17"), "17.0.13", "Eclipse Adoptium"),
-        (base.join("jvms").join("oracle").join("jdk-11"), "11.0.29", "Oracle Corporation"),
-        (base.join("program-files").join("BellSoft").join("LibericaJDK-8"), "1.8.0_482", "BellSoft"),
-    ]
+    write_demo_install(&base.join("java-home").join("microsoft-jdk-25"), "25.0.1", "Microsoft")?;
+    write_demo_install(&base.join("path").join("azul-zulu-21"), "21.0.9", "Azul Systems, Inc.")?;
+    write_demo_install(&base.join("registry").join("eclipse-adoptium").join("jdk-17"), "17.0.13", "Eclipse Adoptium")?;
+    write_demo_install(&base.join("registry").join("oracle").join("jdk-11"), "11.0.29", "Oracle JavaSoft")?;
+    write_demo_install(&base.join("program-files").join("BellSoft").join("LibericaJDK-8"), "1.8.0_482", "BellSoft")?;
+    Ok(())
 }
 
-/// Candidates inside the demo root, arranged exactly like the machine sources detection reads on a real root.
-/// Windows models its registry vendors; macOS models `/usr/libexec/java_home` and the JavaVirtualMachines
-/// directory — both land in `sourced_homes` there, so the demo feeds the same field.
+/// macOS fixtures: JAVA_HOME and PATH are plain homes, but everything else lives in `*.jdk/Contents/Home`
+/// bundles where the real system scan looks — the machine's `/Library/Java/JavaVirtualMachines`, the user's
+/// own, and Homebrew's `Cellar/openjdk/<version>/libexec`. (Oracle ships no arm64 macOS JDK 11 — Corretto 11
+/// plays the Java 11 role instead; Zulu 8 is the realistic arm64 Java 8.)
+#[cfg(not(windows))]
+fn generate_macos_java_installs(paths: &Paths) -> Result<()> {
+    let base = paths.root.join("demo").join("system-java");
+    let bundle = |under: PathBuf| under.join("Contents").join("Home");
+    write_demo_install(&base.join("java-home").join("microsoft-jdk-25"), "25.0.1", "Microsoft")?;
+    write_demo_install(&base.join("path").join("azul-zulu-21"), "21.0.9", "Azul Systems, Inc.")?;
+    write_demo_install(&bundle(base.join("library-jvms").join("temurin-17.jdk")), "17.0.13", "Eclipse Adoptium")?;
+    write_demo_install(&bundle(base.join("library-jvms").join("zulu-8.jdk")), "1.8.0_482", "Azul Systems, Inc.")?;
+    write_demo_install(&bundle(base.join("user-jvms").join("amazon-corretto-11.jdk")), "11.0.29", "Amazon.com Inc.")?;
+    write_demo_install(&bundle(base.join("homebrew").join("libexec").join("openjdk.jdk")), "23.0.2", "Homebrew")?;
+    Ok(())
+}
+
+/// Candidates inside the demo root, arranged exactly like the machine sources detection reads on a real root:
+/// the demo root never scans the host's real Java folders, only these.
 pub fn java_detection_input(paths: &Paths) -> DetectionInput {
-    let fixtures = system_java_fixtures(paths);
-    let mut iter = fixtures.into_iter();
-    let (microsoft, zulu, adoptium, oracle, liberica) = (
-        iter.next().expect("five fixtures").0,
-        iter.next().expect("five fixtures").0,
-        iter.next().expect("five fixtures").0,
-        iter.next().expect("five fixtures").0,
-        iter.next().expect("five fixtures").0,
-    );
-    let (registry_homes, sourced_homes) = if cfg!(windows) {
-        (
-            vec![(adoptium, "Eclipse Adoptium".into()), (oracle, "Oracle JavaSoft".into())],
-            vec![],
-        )
-    } else {
-        (
-            vec![],
-            vec![(adoptium, "JavaVirtualMachines".into()), (oracle, "java_home".into())],
-        )
-    };
-    DetectionInput {
-        java_home: Some(microsoft),
-        path_entries: vec![zulu.join("bin")],
-        registry_homes,
-        sourced_homes,
-        common_roots: vec![liberica.parent().expect("the Liberica fixture nests under the vendor dir").to_path_buf()],
-        explicit: vec![],
+    let base = paths.root.join("demo").join("system-java");
+    #[cfg(windows)]
+    {
+        DetectionInput {
+            java_home: Some(base.join("java-home").join("microsoft-jdk-25")),
+            path_entries: vec![base.join("path").join("azul-zulu-21").join("bin")],
+            registry_homes: vec![
+                (base.join("registry").join("eclipse-adoptium").join("jdk-17"), "Eclipse Adoptium".into()),
+                (base.join("registry").join("oracle").join("jdk-11"), "Oracle JavaSoft".into()),
+            ],
+            jvm_roots: vec![],
+            sourced_homes: vec![],
+            common_roots: vec![base.join("program-files").join("BellSoft")],
+            explicit: vec![],
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        DetectionInput {
+            java_home: Some(base.join("java-home").join("microsoft-jdk-25")),
+            path_entries: vec![base.join("path").join("azul-zulu-21").join("bin")],
+            registry_homes: vec![],
+            jvm_roots: vec![
+                (base.join("library-jvms"), "JavaVirtualMachines".into()),
+                (base.join("user-jvms"), "JavaVirtualMachines".into()),
+                (base.join("homebrew").join("libexec"), "Homebrew".into()),
+            ],
+            // `/usr/libexec/java_home -V` reports registered JVMs as already-resolved homes in production;
+            // the demo models it with the same installs spelled differently, so canonicalizing dedup is
+            // what collapses each pair into one install.
+            sourced_homes: vec![
+                (base.join("library-jvms").join("temurin-17.jdk").join("Contents").join("Home"), "java_home".into()),
+                (base.join("user-jvms").join("amazon-corretto-11.jdk").join("Contents").join("Home"), "java_home".into()),
+            ],
+            common_roots: vec![],
+            explicit: vec![],
+        }
     }
 }
 
@@ -1191,6 +1303,11 @@ pub fn generate(root: &Path, force: bool) -> Result<Summary> {
     generate_skins(&paths, &store.accounts)?;
     generate_themes(&paths)?;
     generate_cleanup_debris(&paths)?;
+    // The fake-install/update-release fixtures model the Windows distribution (loose exes, uninstall.exe,
+    // `*-windows-x64.zip`). Launcher self-update is deferred on macOS and the eventual `.app`-zip shape isn't
+    // implemented anywhere yet, so generating Windows-shaped fixtures there would make the demo lie: a macOS
+    // demo root shows updates as unavailable/deferred instead.
+    #[cfg(windows)]
     generate_launcher_update(&paths)?;
     Ok(Summary { root, instances, projects: cat.projects.len(), accounts: names.len() })
 }
@@ -2092,10 +2209,17 @@ fn extras(paths: &Paths, cat: &Catalog, instance: &Instance, played: bool) -> Re
             }
         }
         "Custom Java" => {
+            // The demo's Java-17 install in the shape the host platform's detection arranges: the registry
+            // tree on Windows, the machine-wide JavaVirtualMachines bundle on macOS.
+            let custom_java = if cfg!(windows) {
+                paths.root.join("demo").join("system-java").join("registry").join("eclipse-adoptium").join("jdk-17").join("bin").join("javaw.exe")
+            } else {
+                paths.root.join("demo").join("system-java").join("library-jvms").join("temurin-17.jdk").join("Contents").join("Home").join("bin").join("java")
+            };
             instance.config.java = JavaSettings {
                 // Deliberately too old for Minecraft 26.3 (which asks for Java 25), so pre-launch checks have a
                 // deterministic custom-Java case. The picker still offers the newer Microsoft and Azul installs.
-                path: Some(paths.root.join("demo").join("system-java").join("jvms").join("eclipse-adoptium").join("jdk-17").join("bin").join(crate::java::JAVA_EXE_NAMES[0])),
+                path: Some(custom_java),
                 memory_min_mb: 2048,
                 memory_max_mb: 8192,
                 extra_args: vec!["-XX:+UseZGC".into(), "-XX:+ZGenerational".into()],
@@ -2262,7 +2386,7 @@ fn game_log(instance: &Instance, manifest: &ContentManifest, start: u64) -> Vec<
         format!("[{}] [Render thread/INFO]: Environment: authHost='https://authserver.mojang.com', accountsHost='https://api.mojang.com', sessionHost='https://sessionserver.mojang.com', servicesHost='https://api.minecraftservices.com', name='PROD'", t(2)),
         format!("[{}] [Render thread/INFO]: Setting user: DemoPlayer", t(2)),
         format!("[{}] [Render thread/INFO]: Backend library: LWJGL version 3.3.3+5", t(3)),
-        format!("[{}] [Render thread/DEBUG]: GL_VENDOR: NVIDIA Corporation, GL_RENDERER: NVIDIA GeForce RTX 4070/PCIe/SSE2", t(3)),
+        format!("[{}] [Render thread/DEBUG]: GL_VENDOR: {}, GL_RENDERER: {}", t(3), if cfg!(windows) { "NVIDIA Corporation" } else { "Apple" }, if cfg!(windows) { "NVIDIA GeForce RTX 4070/PCIe/SSE2" } else { "Apple M4" }),
         format!("[{}] [Render thread/WARN]: Missing sound for event: minecraft:item.goat_horn.play", t(5)),
         format!("[{}] [Render thread/INFO]: Reloading ResourceManager: vanilla, file/Soft Vanilla.zip", t(6)),
         format!("[{}] [Render thread/WARN]: Shader rendertype_entity_translucent_emissive could not find sampler named Sampler2", t(8)),
@@ -2380,10 +2504,13 @@ fn crash_report(instance: &Instance, kind: &str) -> Vec<String> {
         ]),
         _ => {}
     }
+    // The crash report's host flavor follows the machine the demo is generated on; everything else in the
+    // fixture is loader-shaped and identical on both platforms.
+    let os_line = if cfg!(windows) { "Operating System: Windows 11 (amd64) version 10.0" } else if cfg!(target_os = "macos") { "Operating System: Mac OS X (aarch64) version 26.1" } else { "Operating System: Linux (amd64) version 6.12" };
     out.extend([
         "-- System Details --".into(),
         format!("\tMinecraft Version: {}", instance.config.minecraft),
-        "\tOperating System: Windows 11 (amd64) version 10.0".into(),
+        format!("\t{os_line}"),
         "\tJava Version: 25, Microsoft".into(),
         format!("\tMemory: 512 MB / {} MB up to {} MB", instance.config.java.memory_max_mb / 2, instance.config.java.memory_max_mb),
     ]);
@@ -2582,6 +2709,10 @@ pub const DEMO_UNSIGNED_NIGHTLY: &str = "0.2.1-nightly.20261209.1";
 /// Launcher self-update without a real install or the network: `demo/fake-install` plays the installed launcher
 /// (stub payload files plus a setup manifest), and `demo/releases.json` lists one newer release whose zip and
 /// `SHA256SUMS` sit in `demo/releases/`. "Restart to update" swaps the fake install and relaunches the real UI.
+///
+/// Windows-only for now: see the call site in `generate`. When macOS self-update lands (`.app` zip per
+/// `spike/reports/phase1-build-macos.md`), generate macOS-shaped fixtures here instead of dropping the gate.
+#[cfg(windows)]
 fn generate_launcher_update(paths: &Paths) -> Result<()> {
     use std::io::Write;
     let install = paths.root.join(crate::updater::DEMO_INSTALL);
@@ -2639,11 +2770,12 @@ fn generate_launcher_update(paths: &Paths) -> Result<()> {
 }
 
 fn generate_cleanup_debris(paths: &Paths) -> Result<()> {
+    let orphan_java = crate::java::runtime_exe(&paths.runtimes().join("orphan-runtime"));
     let files = [
         (paths.root.join("store").join("zz").join("orphan-mod.jar"), b"orphaned demo store file".as_slice()),
         (paths.libraries().join("demo").join("orphan-library.jar"), b"orphaned demo library".as_slice()),
         (paths.root.join("versions").join("demo-unused").join("demo-unused.jar"), b"orphaned demo client".as_slice()),
-        (crate::java::runtime_exe(&paths.runtimes().join("orphan-runtime")), b"orphaned demo runtime".as_slice()),
+        (orphan_java, b"orphaned demo runtime".as_slice()),
     ];
     for (path, bytes) in files {
         std::fs::create_dir_all(path.parent().expect("debris path has a parent"))?;
@@ -2806,24 +2938,38 @@ mod tests {
         assert!(hog.problems.iter().any(|p| p.id == crate::preflight::CheckId::MemoryAboveRam));
         assert!(runtime.block_on(core.launch_check("empty-instance")).unwrap().problems.is_empty(), "a healthy instance launches without a dialog");
 
-        // Java management is fully exercised offline: every Mojang runtime and five system-style installs.
-        for component in ["java-runtime-epsilon", "java-runtime-delta", "java-runtime-gamma", "java-runtime-beta", "java-runtime-alpha", "jre-legacy"] {
-            assert!(crate::java::runtime_home(&root.join("runtimes").join(component)).join("release").exists(), "{component}");
+        // Java management is fully exercised offline: every Mojang runtime the platform offers, and the
+        // system-style installs in the layout that platform's real JDKs use.
+        for component in demo_components() {
+            let home = crate::java::runtime_home(&root.join("runtimes").join(component));
+            assert!(home.join("release").exists(), "{component}");
+            let java = crate::java::runtime_exe(&root.join("runtimes").join(component));
+            assert!(java.is_file(), "{component} java at {}", java.display());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert!(java.metadata().unwrap().permissions().mode() & 0o111 != 0, "demo runtime java carries the exec bit, like a real downloaded runtime");
+            }
         }
+        // Mojang publishes no jre-legacy/alpha/beta for macOS arm64, so the demo generates none there.
+        assert_eq!(root.join("runtimes/jre-legacy").exists(), cfg!(windows), "legacy runtimes exist exactly on Windows");
         let detected = crate::java_manage::detect(java_detection_input(&paths));
         assert!(detected.len() >= 5, "{detected:?}");
         assert!(detected.iter().any(|j| j.major == 25 && j.source == "JAVA_HOME"));
-        assert!(detected.iter().any(|j| j.major == 8));
+        assert!(detected.iter().any(|j| j.major == 8), "a Java 8 JDK (Zulu 8 on macOS, Liberica on Windows): {detected:?}");
         assert_eq!(java_requirement("1.8.9").unwrap().major_version, 8);
         assert_eq!(java_requirement("26.4-snapshot-2").unwrap().component, "java-runtime-epsilon");
-        // The first cleanup removes the debris plus the two demo runtimes no instance uses (7 files each), nothing else.
+        // The first cleanup removes the 4 debris files, plus on Windows the two demo runtimes no instance uses
+        // (7 files each). macOS only generates the runtimes its instances actually reference.
         let mut freed = crate::gc::clean_store(&paths).unwrap();
         freed += crate::gc::clean_game_files(&paths).unwrap();
-        assert_eq!(freed.files, 4 + 2 * 7);
+        assert_eq!(freed.files, if cfg!(windows) { 4 + 2 * 7 } else { 4 });
         assert!(!root.join("store/zz/orphan-mod.jar").exists());
         assert!(!root.join("runtimes/orphan-runtime").exists());
-        assert!(!root.join("runtimes/java-runtime-alpha").exists() && !root.join("runtimes/java-runtime-beta").exists());
-        assert!(crate::java::runtime_exe(&root.join("runtimes/java-runtime-epsilon")).exists());
+        assert!(root.join("runtimes/java-runtime-epsilon").exists(), "a referenced runtime survives cleanup");
+        if cfg!(windows) {
+            assert!(!root.join("runtimes/java-runtime-alpha").exists() && !root.join("runtimes/java-runtime-beta").exists());
+        }
 
         // Generated pack instances start one pack version behind; updating replaces pack files but not user files.
         let kitchen = instances.iter().find(|i| i.config.name == "Kitchen Sink").unwrap();
@@ -2957,5 +3103,52 @@ mod tests {
         assert_eq!(date(0), "2026-12-01T12:00:00Z");
         assert_eq!(date(1), "2026-11-30T12:00:00Z");
         assert_eq!(date(335), "2025-12-31T12:00:00Z");
+    }
+
+    #[test]
+    fn synthesized_vanilla_metadata_carries_truthful_macos_native_coverage() {
+        use std::collections::HashSet;
+        let env = crate::rules::Env { os_name: "osx", arch: "aarch64", os_version: (26, 1, 0), features: HashSet::new() };
+        // Versions Mojang ships arm64 LWJGL natives for synthesize arm64 coverage, so the metadata-driven
+        // gate passes them; everything pre-1.19 synthesizes x64-only metadata and is refused — through
+        // `check_launchable` itself, the same mechanism the production launch path uses (host-gated).
+        for supported in ["1.21.11", "1.19.2", "1.20.4", "26.3", "26.4-snapshot-2"] {
+            assert_eq!(crate::version_support::macos_natives(&vanilla_json(supported), &env), crate::version_support::MacosNatives::Arm64, "{supported}");
+        }
+        for unsupported in ["1.18.2", "1.12.2", "1.8.9", "1.7.10", "b1.7.3", "3D Shareware v1.34", "1.14.2 Pre-Release 4"] {
+            assert_eq!(crate::version_support::macos_natives(&vanilla_json(unsupported), &env), crate::version_support::MacosNatives::X64Only, "{unsupported}");
+        }
+        // Java requirements ride along: pre-1.19 versions reference the components Mojang never published
+        // for Apple Silicon, which is why demo runtimes don't include them either.
+        assert_eq!(vanilla_json("1.21.11").java_version.unwrap().component, "java-runtime-delta");
+        assert_eq!(vanilla_json("1.8.9").java_version.unwrap().component, "jre-legacy");
+    }
+
+    /// On arm64 macOS the demo instances exercise the real version gate end to end: Old School is a
+    /// blocking pre-launch problem (not a silent pass), and pre-1.19 instance creation is refused.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn demo_instances_hit_the_real_version_gate() {
+        let root = std::env::temp_dir().join(format!("ferro-demo-gate-{}", uuid::Uuid::new_v4().simple()));
+        generate(&root, false).unwrap();
+        let core = crate::Core::new(Some(root.clone())).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+        let check = runtime.block_on(core.launch_check("old-school")).unwrap();
+        let problem = check.problems.iter().find(|p| p.id == crate::preflight::CheckId::UnsupportedVersion).expect("1.8.9 is a blocking preflight problem");
+        assert_eq!(problem.severity, crate::preflight::Severity::Blocking);
+        assert!(problem.title.contains("1.8.9"), "{problem:?}");
+        assert!(check.has_blocking());
+        // Supported versions produce no refusal.
+        let check = runtime.block_on(core.launch_check("speedrun-practice")).unwrap();
+        assert!(check.problems.iter().all(|p| p.id != crate::preflight::CheckId::UnsupportedVersion), "{:?}", check.problems);
+
+        // Creation is refused for proven-unsupported versions (the demo metadata always proves it offline)
+        // and succeeds otherwise — the same behavior a real user sees, which is the point of the demo.
+        let err = runtime.block_on(core.create_instance("GateCheck", "1.18.2", None, None)).unwrap_err();
+        assert!(err.to_string().contains("can't run natively"), "{err:#}");
+        assert!(runtime.block_on(core.create_instance("GateFine", "1.21.11", None, None)).is_ok());
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

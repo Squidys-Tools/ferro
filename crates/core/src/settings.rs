@@ -84,6 +84,8 @@ pub fn apply_local(mut config: InstanceConfig, changes: &InstanceChanges, total_
                 // The probe spawns the java binary, so it only runs when the path actually changes;
                 // otherwise every settings save would pay a JVM startup. Hand-edited configs that store a
                 // dead path are still caught by the pre-launch checks, which is the existing safety net.
+                // validate_custom_java checks the name, existence, the javaw sibling pair on Windows and
+                // probes the binary, so no separate executable check is needed here.
                 let unchanged = java.path.as_ref().is_some_and(|current| current == &p);
                 if unchanged {
                     Some(p)

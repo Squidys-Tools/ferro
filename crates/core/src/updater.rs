@@ -143,7 +143,14 @@ impl Core {
     pub fn update_install(&self) -> std::result::Result<Install, String> {
         if self.is_demo() {
             let dir = self.paths.root.join(DEMO_INSTALL);
-            return if dir.is_dir() { Ok(Install { dir, kind: InstallKind::Demo }) } else { Err("This demo root has no fake install; regenerate it with `ferro demo --force`.".into()) };
+            if dir.is_dir() {
+                return Ok(Install { dir, kind: InstallKind::Demo });
+            }
+            return if cfg!(windows) {
+                Err("This demo root has no fake install; regenerate it with `ferro demo --force`.".into())
+            } else {
+                Err("Launcher self-update is deferred on this platform, so this demo root has no fake install (demo update fixtures are Windows-only).".into())
+            };
         }
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         su::detect_install(exe.parent().ok_or("the launcher has no folder")?)
@@ -382,7 +389,15 @@ impl Core {
 
     async fn fetch_update_releases(&self) -> Result<(Vec<Release>, Source)> {
         if self.is_demo() {
-            let text = std::fs::read_to_string(self.paths.root.join(DEMO_RELEASES)).context("reading the demo release list")?;
+            let path = self.paths.root.join(DEMO_RELEASES);
+            // Demo update fixtures are Windows-only (self-update is deferred on macOS, and its eventual
+            // `.app`-zip shape doesn't exist yet): elsewhere the demo simply has no releases to offer,
+            // which keeps automatic checks quiet instead of erroring every interval.
+            #[cfg(not(windows))]
+            if !path.is_file() {
+                return Ok((vec![], Source::Demo));
+            }
+            let text = std::fs::read_to_string(&path).context("reading the demo release list")?;
             return Ok((su::parse_releases(&text)?, Source::Demo));
         }
         let (url, test_override) = su::releases_url();
@@ -693,6 +708,8 @@ fn staged_still_ready(core: &Core, previous: &UpdateStatus) -> bool {
 mod tests {
     use super::*;
 
+    // The demo's update fixtures are Windows-only, so every test that exercises them is too.
+    #[cfg(windows)]
     #[test]
     fn demo_root_checks_stages_and_applies_offline() {
         let (root, core, rt) = demo_core("demo-update");
@@ -750,6 +767,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[cfg(windows)]
     fn demo_core(name: &str) -> (PathBuf, Arc<Core>, tokio::runtime::Runtime) {
         let root = std::env::temp_dir().join(format!("ferro-{name}-{}", uuid::Uuid::new_v4().simple()));
         crate::demo::generate(&root, false).unwrap();
@@ -758,11 +776,31 @@ mod tests {
         (root, core, rt)
     }
 
+    #[cfg(windows)]
     fn check(core: &Core, rt: &tokio::runtime::Runtime) -> UpdateStatus {
         rt.block_on(core.check_launcher_update(Arc::new(|_| {}))).unwrap()
     }
 
+    /// Non-Windows demo roots have no update fixtures at all: self-update is unsupported there, and the
+    /// missing release list reads as "nothing to offer" rather than an error, so checks stay quiet.
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_demo_roots_have_no_update_fixtures() {
+        let root = std::env::temp_dir().join(format!("ferro-demo-update-deferred-{}", uuid::Uuid::new_v4().simple()));
+        crate::demo::generate(&root, false).unwrap();
+        assert!(!root.join(DEMO_INSTALL).exists() && !root.join(DEMO_RELEASES).exists(), "no fake install or release list");
+        let core = Core::new(Some(root.clone())).unwrap();
+        let err = core.update_install().unwrap_err();
+        assert!(err.contains("deferred"), "{err}");
+        assert!(!core.update_status().supported);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let status = rt.block_on(core.check_launcher_update(Arc::new(|_| {}))).unwrap();
+        assert_eq!(status.phase, UpdatePhase::UpToDate, "{status:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Review finding 4: a staged nightly must not be installed after switching to Stable.
+    #[cfg(windows)]
     #[test]
     fn channel_switch_discards_a_staged_version_it_would_not_offer() {
         let (root, core, rt) = demo_core("channel");
@@ -795,6 +833,7 @@ mod tests {
     }
 
     /// Review finding 5: offline with an update ready, every automatic check used to raise an error toast.
+    #[cfg(windows)]
     #[test]
     fn failed_checks_back_off_and_stay_quiet_while_ready() {
         let (root, core, rt) = demo_core("offline");
@@ -817,6 +856,7 @@ mod tests {
     }
 
     /// Review finding 2: an update whose SHA256SUMS signature doesn't verify is never staged.
+    #[cfg(windows)]
     #[test]
     fn bad_signature_is_refused_before_staging() {
         let (root, core, rt) = demo_core("badsig");
@@ -831,6 +871,7 @@ mod tests {
     }
 
     /// Follow-up: the status sent at the end of the first check said "last checked never".
+    #[cfg(windows)]
     #[test]
     fn the_check_result_carries_its_own_last_check() {
         let (root, core, rt) = demo_core("lastcheck");
@@ -843,6 +884,7 @@ mod tests {
     }
 
     /// Follow-up: after a rollback the same broken version was offered as ready again.
+    #[cfg(windows)]
     #[test]
     fn a_version_that_failed_to_start_is_not_offered_again() {
         let (root, core, rt) = demo_core("failed");
@@ -884,7 +926,9 @@ mod tests {
 
     #[test]
     fn launches_are_refused_while_restarting() {
-        let (root, core, _rt) = demo_core("restarting");
+        // A plain root: the restarting phase is independent of any demo fixtures.
+        let root = std::env::temp_dir().join(format!("ferro-restarting-{}", uuid::Uuid::new_v4().simple()));
+        let core = Core::new(Some(root.clone())).unwrap();
         core.set_update(|s| s.phase = UpdatePhase::Restarting);
         assert!(core.refuse_while_restarting().is_err());
         core.set_update(|s| s.phase = UpdatePhase::Idle);

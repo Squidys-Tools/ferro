@@ -168,63 +168,13 @@ pub fn link_count(path: &std::path::Path) -> std::io::Result<u32> {
 // ---------------------------------------------------------------------------------------------------------------
 // Secrets
 //
-// Windows uses DPAPI; the real macOS backend is Keychain-backed encryption, a deferred port stream (stream 4).
-// The production failure mode is an explicit error rather than storing secrets in plaintext.
-//
-// For development and tests there is a compile-time-only dev backend, mirroring `auth::dev_offline_override`:
-// enabled in debug builds (or when `FERRO_DEV_SECRETS=1` at compile time), never in release builds, and never to
-// be enabled by nightly/release workflows. It is a reversible encoding, not encryption: its only purpose is to
-// let the account-store round trip run while exercising dev and demo flows whose tokens are worthless. A blob
-// written by Windows DPAPI (or by a future Keychain backend) does not carry the dev prefix, so `unprotect`
-// fails it loudly instead of producing garbage.
+// The account store is encrypted at rest (AES-256-GCM) with a random key kept in the login keychain. The
+// implementation, the reasons the keychain is driven through the `security` command-line tool rather than the
+// direct SecItem API, and the demo-root exception all live in `sys/macos/secrets.rs`.
 
-/// Compile-time-only escape hatch for development builds. Release builds must not ship this enabled.
-pub(crate) fn dev_secrets_override() -> bool {
-    cfg!(debug_assertions) || matches!(option_env!("FERRO_DEV_SECRETS"), Some("1"))
-}
+mod secrets;
 
-const DEV_PREFIX: &[u8] = b"ferro-dev-secret-v1\0";
-
-/// Symmetric position-dependent XOR: obfuscation, not encryption. The point is the format is distinguishable
-/// from a real backend's blob and never mistaken for plaintext.
-fn dev_xor(data: &[u8]) -> Vec<u8> {
-    data.iter()
-        .enumerate()
-        .map(|(index, byte)| {
-            let mut key = 0xcbf2_9ce4_8422_2325u64 ^ (index as u64).wrapping_mul(0x100_0000_01b3);
-            key ^= key >> 32;
-            byte ^ (key & 0xff) as u8
-        })
-        .collect()
-}
-
-fn dev_encode(data: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(DEV_PREFIX.len() + data.len());
-    bytes.extend_from_slice(DEV_PREFIX);
-    bytes.extend_from_slice(&dev_xor(data));
-    bytes
-}
-
-fn dev_decode(data: &[u8]) -> Result<Vec<u8>> {
-    if !data.starts_with(DEV_PREFIX) {
-        bail!("these accounts were encrypted with Windows DPAPI or a Keychain backend this build can't read; sign in again");
-    }
-    Ok(dev_xor(&data[DEV_PREFIX.len()..]))
-}
-
-pub fn protect(data: &[u8]) -> Result<Vec<u8>> {
-    if dev_secrets_override() {
-        return Ok(dev_encode(data));
-    }
-    bail!("macOS keychain-backed secret storage isn't implemented yet (port stream 4)")
-}
-
-pub fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
-    if dev_secrets_override() {
-        return dev_decode(data);
-    }
-    bail!("these accounts were encrypted with Windows DPAPI or macOS Keychain support is missing; sign in again (port stream 4)")
-}
+pub use secrets::{protect, unprotect};
 
 // ---------------------------------------------------------------------------------------------------------------
 // OS and hardware strings
