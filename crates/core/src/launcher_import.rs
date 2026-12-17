@@ -3293,7 +3293,10 @@ impl std::error::Error for InstanceInUse {}
 /// file locks use — would *not* see these on every unix, so the probe must be `fcntl F_GETLK`: it reports
 /// the first conflicting lock's type, or `F_UNLCK` when nothing conflicts. Unknown answers fail open,
 /// mirroring the "unknown facts skip their check" rule in preflight: a probe failure must not block imports.
+// `l_type`/`l_whence` are `c_short` in the POSIX spec, but libc typedefs differ across unices (on macOS the
+// constants are already `i16`, making the cast a same-type no-op clippy flags; on other unices it is required).
 #[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
 fn posix_file_locked(path: &Path) -> bool {
     use std::os::unix::io::AsRawFd;
     let Ok(file) = std::fs::File::open(path) else { return false };
@@ -5784,7 +5787,7 @@ mod tests {
         if !is_os_alias(Path::new("/var")) {
             return; // not macOS-like: the test's premise doesn't hold
         }
-        let uncanonical = PathBuf::from(std::env::temp_dir());
+        let uncanonical = std::env::temp_dir();
         assert!(uncanonical.starts_with("/var/") || !uncanonical.starts_with("/private/"), "test premise: $TMPDIR is alias-spelled, got {uncanonical:?}");
         let dir = uncanonical.join(format!("ferro-alias-test-{}", uuid::Uuid::new_v4().simple()));
         let source = dir.join("source");
@@ -5856,6 +5859,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[ignore = "lock-holder child; only runs as a spawned subprocess"]
+    #[allow(clippy::unnecessary_cast)] // see posix_file_locked: the i16 cast is required on some unices
     fn posix_session_lock_holder() {
         use std::os::unix::io::AsRawFd;
         let (Some(path), Some(ready)) = (std::env::var_os("FERRO_SESSION_LOCK"), std::env::var_os("FERRO_SESSION_LOCK_READY")) else { return };

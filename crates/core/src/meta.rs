@@ -551,7 +551,7 @@ mod tests {
     #[test]
     fn loader_versions_sort_newest_first() {
         let mut v = vec!["0.20.0-beta.9", "0.24.0", "0.25.0-beta.10", "0.25.0-beta.3", "0.23.1", "0.25.0"];
-        v.sort_by(|a, b| version_order(b).cmp(&version_order(a)));
+        v.sort_by_key(|v| std::cmp::Reverse(version_order(v)));
         assert_eq!(v, ["0.25.0", "0.25.0-beta.10", "0.25.0-beta.3", "0.24.0", "0.23.1", "0.20.0-beta.9"]);
     }
 

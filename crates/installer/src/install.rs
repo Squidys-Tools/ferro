@@ -1499,7 +1499,8 @@ fn uninstall_now_impl(
 mod tests {
     use super::*;
     use crate::install_lock::with_lock_base_override_for_tests;
-    use crate::util::{create_junction, temp_test_dir};
+    use crate::testutil::temp_test_dir;
+    use crate::util::create_junction;
 
     fn entry(path: &str, data: &str) -> PayloadEntry {
         PayloadEntry {

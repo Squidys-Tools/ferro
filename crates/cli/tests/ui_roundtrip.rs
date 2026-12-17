@@ -79,12 +79,12 @@ fn harness_round_trips_the_protocol() {
     assert_eq!(reply["page"], "instance");
 
     // One connection serves many request/reply pairs, in order.
-    writeln!(stream, "{}", r#"{"op":"click","name":"button:Launch","double":false}"#).unwrap();
+    writeln!(stream, r#"{{"op":"click","name":"button:Launch","double":false}}"#).unwrap();
     line.clear();
     reader.read_line(&mut line).unwrap();
     let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(reply["ok"], true);
-    writeln!(stream, "{}", r#"{"op":"explode"}"#).unwrap();
+    writeln!(stream, r#"{{"op":"explode"}}"#).unwrap();
     line.clear();
     reader.read_line(&mut line).unwrap();
     let reply: serde_json::Value = serde_json::from_str(&line).unwrap();

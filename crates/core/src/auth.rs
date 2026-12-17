@@ -1457,15 +1457,18 @@ mod tests {
         assert!(page.contains("Sign-in finished"), "{page}");
         let token = finish_browser_success(task).await;
         assert_eq!(token.refresh_token, "browser-ms-refresh");
-        let requests = token_requests.lock().expect("token requests");
-        assert_eq!(requests.len(), 1);
-        let parsed = reqwest::Url::parse(&format!("http://loopback/?{}", requests[0])).expect("form");
-        let form: HashMap<_, _> = parsed.query_pairs().into_owned().collect();
-        assert_eq!(form["grant_type"], "authorization_code");
-        assert_eq!(form["code"], "auth-code");
-        assert_eq!(form["code_verifier"].len(), 43);
+        let request_count = {
+            let requests = token_requests.lock().expect("token requests");
+            assert_eq!(requests.len(), 1);
+            let parsed = reqwest::Url::parse(&format!("http://loopback/?{}", requests[0])).expect("form");
+            let form: HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+            assert_eq!(form["grant_type"], "authorization_code");
+            assert_eq!(form["code"], "auth-code");
+            assert_eq!(form["code_verifier"].len(), 43);
+            requests.len()
+        };
+        assert_eq!(request_count, 1);
         assert!(server.requests().iter().any(|r| r.path == "/token"));
-        drop(requests);
         assert_loopback_closed(&redirect).await;
     }
 
@@ -1635,7 +1638,7 @@ mod tests {
         store.upsert(offline("Dev"));
         store.save(&paths).unwrap();
 
-        std::fs::set_permissions(paths.accounts(), std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(paths.accounts(), std::fs::Permissions::from_mode(0o0)).unwrap();
         assert!(AccountStore::load(&paths).is_err(), "a transient read failure must propagate rather than masquerade as no accounts");
         std::fs::set_permissions(paths.accounts(), std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(AccountStore::load(&paths).unwrap().accounts.len(), 1, "the original store was not overwritten");
