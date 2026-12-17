@@ -10,11 +10,15 @@ package ferro_ui
 //   {"op":"focus","name":"field:Search instances"}
 //   {"op":"type","text":"hello"}             text for the focused field, like WM_CHAR
 //   {"op":"key","key":"tab","ctrl":false,"shift":false}
+//   {"op":"wheel","text":"-3"}               wheel notches (positive = up) with the pointer over the widget
+//                                            in "name", or the window centre when omitted
+//   {"op":"hover","name":"inst:a"}           move the pointer over a widget (centre) without clicking
 // Clicks and keys go through the same `interact` and keyboard paths as real input, so a widget covered by a dialog
 // is exactly as unreachable as it is for a person, and no pixel coordinates are involved.
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 
@@ -220,8 +224,39 @@ control_end_frame :: proc() {
 		}
 		control.stage = .Settle
 		app.dirty = true
+	case "hover":
+		// Moves the pointer over a widget without pressing: the platform layer's mouse-move input,
+		// so hover-only affordances (screenshot actions, card tints) can be driven by name.
+		item, found := control_find(req.name)
+		if !found {
+			control_fail(fmt.tprintf("no widget named %q on screen (see `ferro ui widgets`)", req.name))
+			return
+		}
+		ui.mouse = {item.r.x + item.r.w / 2, item.r.y + item.r.h / 2}
+		control.stage = .Settle
+		app.dirty = true
+	case "wheel":
+		// Turns the wheel over a widget (or wherever the pointer already is when no name is given):
+		// the same per-frame input state the platform layer fills, so scroll areas react exactly as
+		// they do to a real wheel. On Windows scripts/ui-shot.ps1 -Wheel covers this with real input.
+		if req.name != "" {
+			item, found := control_find(req.name)
+			if !found {
+				control_fail(fmt.tprintf("no widget named %q on screen (see `ferro ui widgets`)", req.name))
+				return
+			}
+			ui.mouse = {item.r.x + item.r.w / 2, item.r.y + item.r.h / 2}
+		}
+		notches, scan_ok := strconv.parse_f64(strings.trim_space(req.text))
+		if !scan_ok {
+			control_fail(`wheel needs a "text" field with the number of notches (positive = up)`)
+			return
+		}
+		ui.wheel += f32(notches)
+		control.stage = .Settle
+		app.dirty = true
 	case:
-		control_fail(fmt.tprintf("unknown op %q (widgets, state, click, focus, type, key, capture)", req.op))
+		control_fail(fmt.tprintf("unknown op %q (widgets, state, click, focus, type, key, capture, hover, wheel)", req.op))
 	}
 }
 

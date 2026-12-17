@@ -76,10 +76,14 @@ fn socket_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
-/// Pids of every control socket in `dir`, sorted. Stale sockets (process exited without unlinking) are not
-/// filtered here: connecting to one fails fast with ECONNREFUSED, which the caller surfaces as "no window".
+/// Pids of every control socket in `dir`, sorted. Stale sockets (the process exited without unlinking)
+/// are the normal unix-socket failure mode — the filesystem entry outlives the listener, unlike a Windows
+/// named pipe — so each candidate is probed with a real connection: a refused connect is a dead listener
+/// by definition (pid reuse cannot resurrect a unix socket), the file is unlinked so it stops confusing
+/// the scan, and the pid is left out of the result.
 #[cfg(unix)]
 fn scan_socket_pids(dir: &Path) -> Vec<u32> {
+    use std::os::unix::net::UnixStream;
     let mut pids: Vec<u32> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -90,6 +94,19 @@ fn scan_socket_pids(dir: &Path) -> Vec<u32> {
         })
         .collect();
     pids.sort_unstable();
+    pids.retain(|pid| {
+        let path = dir.join(format!("{PIPE_PREFIX}{pid}.sock"));
+        match UnixStream::connect(&path) {
+            Ok(_) => true, // live listener; the probe connection is dropped unused
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                // Nobody is listening: a ferro-ui that died without control_stop. Reaping is safe —
+                // only the owning pid ever binds this exact path, and it is provably not alive.
+                let _ = std::fs::remove_file(&path);
+                false
+            }
+            Err(_) => true, // permission or transient errors are not proof of death; keep the entry
+        }
+    });
     pids
 }
 
@@ -220,6 +237,26 @@ mod tests {
         }
         assert_eq!(scan_socket_pids(&dir), vec![1234, 4242, 7777]);
         drop(listeners);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_socket_pids_reaps_stale_sockets() {
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("ferro-reap-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A live listener survives the scan.
+        let live = UnixListener::bind(dir.join("ferro-ui-1111.sock")).unwrap();
+        // A dead one — bound, then the listener dropped, exactly what a crashed ferro-ui leaves
+        // behind — is unlinked by the scan and stops being reported.
+        let stale_path = dir.join("ferro-ui-2222.sock");
+        drop(UnixListener::bind(&stale_path).unwrap());
+        assert!(stale_path.exists());
+        assert_eq!(scan_socket_pids(&dir), vec![1111]);
+        assert!(!stale_path.exists(), "the scan reaps the stale socket file");
+        assert!(dir.join("ferro-ui-1111.sock").exists());
+        drop(live);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
