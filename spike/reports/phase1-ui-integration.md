@@ -1,5 +1,8 @@
 # Phase 1/2 report — UI integration: spike validation, platform split, macOS port
 
+> **Archive note (added when upstreaming):** the multi-megabyte framebuffer captures this report names (`ui-*.png`, `cap-*.png`, `phase3-evidence/`) were validation ephemera and are stripped from the repository copy; the measurements and verdicts in the tables are the durable record. The small zoom/pixel-faithfulness images survive alongside this file.
+
+
 Stream: **UI integration** (the largest Wave-2 stream). Date: 2026-12-16.
 Machine: macOS 26.6.2 arm64 VM, Odin dev-2026-12, Metal via `vendor:darwin/Metal`.
 Owned fileset: `ui/**` only, plus new files under `spike/`. Branch `macos-port`;

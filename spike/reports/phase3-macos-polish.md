@@ -1,5 +1,8 @@
 # Phase 3 — macOS platform polish: menu bar, quit semantics, control-socket correctness
 
+> **Archive note (added when upstreaming):** the multi-megabyte framebuffer captures this report names (`ui-*.png`, `cap-*.png`, `phase3-evidence/`) were validation ephemera and are stripped from the repository copy; the measurements and verdicts in the tables are the durable record. The small zoom/pixel-faithfulness images survive alongside this file.
+
+
 Scope: punch-list items 2 and 3 of `phase1-ui-integration.md` §7 (app menu bar; the
 control-socket "race"), plus the quit-path correctness they expose. Everything was
 validated live against the offline demo root with the control socket and the

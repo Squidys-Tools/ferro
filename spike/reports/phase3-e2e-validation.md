@@ -1,5 +1,8 @@
 # Phase 3: end-to-end validation of the macOS port
 
+> **Archive note (added when upstreaming):** the multi-megabyte framebuffer captures this report names (`ui-*.png`, `cap-*.png`, `phase3-evidence/`) were validation ephemera and are stripped from the repository copy; the measurements and verdicts in the tables are the durable record. The small zoom/pixel-faithfulness images survive alongside this file.
+
+
 Validation pass over the integrated macOS port (post Phase-1 integration), run against the release zip a
 user would download plus the build-tree CLI, all on a fresh demo root. Every gate is green:
 `cargo test -p ferro-core` 416 passed / 0 failed / 5 ignored, `cargo test -p ferro-cli` 5/5 including the
