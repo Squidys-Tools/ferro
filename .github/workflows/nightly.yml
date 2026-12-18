@@ -190,6 +190,15 @@ jobs:
         with:
           ref: ${{ needs.resolve.outputs.sha }}
 
+      - name: Xcode 26
+        run: |
+          # Same workaround as macos-ci.yml: the default Xcode 16.4 linker rejects Odin's vendored
+          # fat static archives (page-unaligned slices), the Xcode 26 linker accepts them.
+          xcode="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort | tail -n 1)"
+          if [ -z "$xcode" ]; then echo "no Xcode 26.x found on the runner" >&2; exit 1; fi
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          xcodebuild -version
+
       - name: Rust toolchain (aarch64-apple-darwin)
         run: |
           rustup toolchain install stable-aarch64-apple-darwin --profile minimal --component clippy

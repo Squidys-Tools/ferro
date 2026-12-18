@@ -517,20 +517,23 @@ fn expand_os_aliases(path: &Path) -> PathBuf {
     out
 }
 
-/// Whether an ancestor path component counts as user-controlled indirection for reparse detection. On Windows
-/// every symlink/junction counts. On unix, platform-shipped root aliases do not (see `is_os_alias`).
+/// Whether a known link counts as user-controlled indirection. On Windows every symlink/junction counts.
+/// On unix, platform-shipped root aliases do not (see `is_os_alias`). Kept as separate cfg'd helpers
+/// rather than cfg'd blocks inside one function: with the unix block compiled out, the Windows shape
+/// degenerates into a bool-literal branch that clippy's `needless_bool` fires on.
+#[cfg(unix)]
+fn link_is_user_indirection(link: &Path) -> bool {
+    !is_os_alias(link)
+}
+
+#[cfg(windows)]
+fn link_is_user_indirection(_link: &Path) -> bool {
+    true
+}
+
+/// Whether an ancestor path component counts as user-controlled indirection for reparse detection.
 fn counts_as_reparse_ancestor(ancestor: &Path) -> bool {
-    if !is_link(ancestor) {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        !is_os_alias(ancestor)
-    }
-    #[cfg(windows)]
-    {
-        true
-    }
+    is_link(ancestor) && link_is_user_indirection(ancestor)
 }
 
 /// Reparse detection intentionally compares the user-visible spelling with the final located target. This is the

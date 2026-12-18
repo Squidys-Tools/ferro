@@ -35,6 +35,17 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Xcode 26
+        run: |
+          # The macos-15 image defaults to Xcode 16.4, whose ld refuses fat static archives with
+          # page-unaligned slices (Odin's vendored vendor/stb/lib/darwin/*.a: "ld: slice is not
+          # page aligned"). The Xcode 26 linker accepts them — verified by linking the exact
+          # release bits locally — and Xcode 26.x is installed on the image.
+          xcode="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort | tail -n 1)"
+          if [ -z "$xcode" ]; then echo "no Xcode 26.x found on the runner" >&2; exit 1; fi
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          xcodebuild -version
+
       - name: Rust toolchain (aarch64-apple-darwin)
         run: |
           rustup toolchain install stable-aarch64-apple-darwin --profile minimal --component clippy
