@@ -192,8 +192,8 @@ jobs:
 
       - name: Xcode 26
         run: |
-          # Same workaround as macos-ci.yml: the default Xcode 16.4 linker rejects Odin's vendored
-          # fat static archives (page-unaligned slices), the Xcode 26 linker accepts them.
+          # Same rationale as macos-ci.yml: newest Xcode 26.x on the image for toolchain parity
+          # with local development. The archive fix itself is the thinning loop in the Odin step.
           xcode="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort | tail -n 1)"
           if [ -z "$xcode" ]; then echo "no Xcode 26.x found on the runner" >&2; exit 1; fi
           sudo xcode-select -s "$xcode/Contents/Developer"
@@ -217,6 +217,18 @@ jobs:
           if [ -z "$odin_bin" ]; then echo "odin binary not found in $ODIN_RELEASE" >&2; exit 1; fi
           chmod +x "$odin_bin"
           dirname "$odin_bin" >> "$GITHUB_PATH"
+          # Same workaround as macos-ci.yml: Odin's vendored fat static archives have page-unaligned
+          # slices that the CI linker rejects ("ld: slice is not page aligned"); ferro is arm64-only,
+          # so thin them all to the arm64 slice. Verified end to end against the release bits locally.
+          odin_root="$(dirname "$odin_bin")"
+          while IFS= read -r -d '' archive; do
+            info="$(lipo -info "$archive" 2>/dev/null || true)"
+            case "$info" in
+              *"are:"*arm64*)
+                lipo -thin arm64 "$archive" -output "$archive.thin" && mv "$archive.thin" "$archive" || { echo "failed to thin $archive" >&2; exit 1; }
+                ;;
+            esac
+          done < <(find "$odin_root/vendor" -name '*.a' -print0 2>/dev/null)
         env:
           GH_TOKEN: ${{ github.token }}
 

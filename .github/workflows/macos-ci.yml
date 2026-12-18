@@ -37,10 +37,10 @@ jobs:
 
       - name: Xcode 26
         run: |
-          # The macos-15 image defaults to Xcode 16.4, whose ld refuses fat static archives with
-          # page-unaligned slices (Odin's vendored vendor/stb/lib/darwin/*.a: "ld: slice is not
-          # page aligned"). The Xcode 26 linker accepts them — verified by linking the exact
-          # release bits locally — and Xcode 26.x is installed on the image.
+          # Use the newest Xcode 26.x on the image (the default is an older 16.x): matches the
+          # local development toolchain and keeps the offline Metal shader compilation on the
+          # current toolchain. NOTE: this alone does NOT fix linking Odin's vendored fat
+          # archives — see the thinning loop in the Odin step.
           xcode="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort | tail -n 1)"
           if [ -z "$xcode" ]; then echo "no Xcode 26.x found on the runner" >&2; exit 1; fi
           sudo xcode-select -s "$xcode/Contents/Developer"
@@ -62,6 +62,22 @@ jobs:
           if [ -z "$odin_bin" ]; then echo "odin binary not found in $ODIN_RELEASE" >&2; exit 1; fi
           chmod +x "$odin_bin"
           dirname "$odin_bin" >> "$GITHUB_PATH"
+          # Odin's release tarballs ship vendored static libraries as FAT archives (x86_64+arm64)
+          # whose slices are only 8-byte aligned. The CI linkers reject them with
+          # "ld: slice is not page aligned" — even under Xcode 26.3, though a Homebrew odin and a
+          # local Xcode 26.6 link them fine, so the strictness is toolchain-specific and not worth
+          # depending on. ferro is arm64-only, so thin every fat vendored archive to its arm64
+          # slice: with no slices there is nothing for ld to reject. Verified end to end locally:
+          # the release odin with thinned archives builds ui/ to a symbol-identical ferro-ui.
+          odin_root="$(dirname "$odin_bin")"
+          while IFS= read -r -d '' archive; do
+            info="$(lipo -info "$archive" 2>/dev/null || true)"
+            case "$info" in
+              *"are:"*arm64*)
+                lipo -thin arm64 "$archive" -output "$archive.thin" && mv "$archive.thin" "$archive" || { echo "failed to thin $archive" >&2; exit 1; }
+                ;;
+            esac
+          done < <(find "$odin_root/vendor" -name '*.a' -print0 2>/dev/null)
         env:
           GH_TOKEN: ${{ github.token }}
 
