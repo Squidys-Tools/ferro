@@ -5,6 +5,7 @@ package ferro_ui
 // the timer registry, which on Windows live in main_windows.odin but are services rather than
 // windowing on macOS (timers are main-loop deadlines, not messages).
 
+import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
@@ -39,6 +40,9 @@ Timer_Entry :: struct {
 mac_timers: map[u64]Timer_Entry
 
 ui_timer_set :: proc(id: u64, ms: u32) {
+	// The registry is process-global, so its backing store must outlive any one caller's context
+	// (Odin's test runner reclaims a test's allocator when that test finishes).
+	if mac_timers == nil {mac_timers = make(map[u64]Timer_Entry, runtime.heap_allocator())}
 	mac_timers[id] = Timer_Entry{ms, time.tick_add(time.tick_now(), time.Duration(ms) * time.Millisecond)}
 }
 
