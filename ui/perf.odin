@@ -4,7 +4,7 @@ package ferro_ui
 
 import "core:fmt"
 import "core:os"
-import win "core:sys/windows"
+import "core:time"
 
 perf_path: string
 perf_seen_config: bool
@@ -20,11 +20,10 @@ perf_init :: proc() {
 	}
 }
 
-// System time as a FILETIME (100 ns ticks); perf marks and the update restart time use the same clock.
+// System time as a FILETIME (100 ns ticks since 1601); perf marks and the update restart time use the
+// same clock. Unix epoch is 11644473600 seconds after the FILETIME epoch, in 100 ns units.
 filetime_now :: proc() -> u64 {
-	ft: win.FILETIME
-	win.GetSystemTimePreciseAsFileTime(&ft)
-	return u64(ft.dwLowDateTime) | u64(ft.dwHighDateTime) << 32
+	return u64(time.time_to_unix_nano(time.now()) / 100) + 116444736000000000
 }
 
 perf_event :: proc(name: string) {

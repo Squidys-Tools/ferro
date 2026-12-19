@@ -68,8 +68,8 @@ const TRASH: &str = ".trash";
 
 
 fn is_java_executable(path: &std::path::Path) -> bool {
-    let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-    name == "java.exe" || name == "javaw.exe"
+    let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    crate::java::is_java_exe_name(&name)
 }
 
 fn valid_launch_plan(instance: &Instance) -> Option<launch::LaunchPlan> {
@@ -87,7 +87,7 @@ fn cached_java_requirement(paths: &Paths, demo: bool, minecraft: &str) -> Option
 }
 
 fn runtime_component(paths: &Paths, java: &std::path::Path) -> Option<String> {
-    let runtime = java.parent()?.parent()?;
+    let runtime = crate::java::runtime_root_of_exe(java)?;
     (runtime.parent() == Some(paths.runtimes().as_path()))
         .then(|| runtime.file_name().map(|n| n.to_string_lossy().into_owned()))
         .flatten()
@@ -307,7 +307,7 @@ impl Core {
             config: std::sync::Mutex::new(config),
             accounts_lock: Default::default(),
             auth_endpoints,
-            browser_opener: Arc::new(crate::win::open_url),
+            browser_opener: Arc::new(crate::sys::open_url),
             login_cancel: Default::default(),
             content_lock: Default::default(),
             servers_lock: Default::default(),
@@ -414,6 +414,16 @@ impl Core {
         }
     }
 
+    /// Vanilla version metadata for the version gate: demo roots synthesize it offline (truthful about Java
+    /// components and macOS native coverage — see `demo::vanilla_json`), real roots fetch it and fail open
+    /// when it can't be fetched, so the launch-time gate stays the authoritative refusal.
+    async fn vanilla_metadata(&self, entry: &crate::meta::ManifestEntry) -> Option<crate::meta::VersionJson> {
+        match &self.demo {
+            Some(_) => Some(demo::vanilla_json(&entry.id)),
+            None => self.meta().vanilla(entry).await.ok(),
+        }
+    }
+
     pub fn msa_client_id(&self) -> Option<String> {
         auth::resolve_client_id(self.config().msa_client_id)
     }
@@ -467,7 +477,21 @@ impl Core {
             version_component("loader", version)?;
         }
         let manifest = self.manifest().await?;
-        let minecraft = manifest.find(minecraft)?.id.clone();
+        let entry = manifest.find(minecraft)?;
+        let minecraft = entry.id.clone();
+        // The macOS-arm64 launch gate applies here too: creating an instance for a version that can never
+        // start on this host is refused outright when metadata proves it. The proof is best-effort — an
+        // offline client that can't fetch the version JSON still creates the instance, and the launch-time
+        // gate in `prepare` remains the authoritative refusal. Demo roots are *not* exempt: their metadata
+        // is synthesized truthfully (see `demo::vanilla_json`), so an unsupported version is proven
+        // deterministic offline and the refusal is the same one a real user would see — the demo's value
+        // for the unsupported-version UI story depends on it.
+        if crate::version_support::gate_active()
+            && let Some(vanilla) = self.vanilla_metadata(entry).await
+        {
+            let env = crate::rules::Env::current();
+            crate::version_support::check_launchable(&vanilla, &env)?;
+        }
         let loader = match loader {
             None => Loader::Vanilla,
             Some(kind) => {
@@ -737,6 +761,25 @@ impl Core {
         let instance = self.instance(id)?;
         let plan = valid_launch_plan(&instance);
         let cached_requirement = cached_java_requirement(&self.paths, self.demo.is_some(), &instance.config.minecraft);
+        // Host-compatibility gate, offline-only like every other preflight fact: evaluate it only from
+        // already-known metadata — cached real version JSONs, or the demo catalog's synthesized equivalents.
+        // Unknown metadata skips the check; launch's hard refusal in `prepare` stays authoritative.
+        let version_refusal = if !crate::version_support::gate_active() {
+            None
+        } else {
+            let metadata = if self.demo.is_some() {
+                Some(demo::vanilla_json(&instance.config.minecraft))
+            } else {
+                crate::meta::cached_vanilla(&self.paths, &instance.config.minecraft)
+            };
+            metadata.and_then(|v| {
+                let mut env = crate::rules::Env::current();
+                if instance.config.window.is_some() {
+                    env.features.insert("has_custom_resolution");
+                }
+                crate::version_support::refusal_if_blocked(&v, &env)
+            })
+        };
         let required_java_major = plan.as_ref().map(|p| p.java_major).or(cached_requirement.as_ref().map(|r| r.major_version));
         let java = match &instance.config.java.path {
             Some(path) => {
@@ -759,7 +802,7 @@ impl Core {
                 let exe = plan
                     .as_ref()
                     .map(|p| p.java.clone())
-                    .or_else(|| cached_requirement.as_ref().map(|r| self.paths.runtimes().join(&r.component).join("bin").join("javaw.exe")));
+                    .or_else(|| cached_requirement.as_ref().map(|r| crate::java::runtime_exe(&self.paths.runtimes().join(&r.component))));
                 let (installed, major) = match exe.as_ref() {
                     Some(exe) => {
                         let install = java_manage::inspect_java(exe, "Mojang runtime");
@@ -803,6 +846,7 @@ impl Core {
             mods,
             free_disk_bytes: self.free_disk_bytes(),
             project_names,
+            version_refusal,
         };
         Ok(preflight::evaluate(&facts))
     }
@@ -1277,7 +1321,7 @@ impl Core {
     }
 
     fn physical_memory_mb(&self) -> Option<u32> {
-        if self.demo.is_some() { Some(demo::TOTAL_MEMORY_MB) } else { crate::win::physical_memory_mb() }
+        if self.demo.is_some() { Some(demo::TOTAL_MEMORY_MB) } else { crate::sys::physical_memory_mb() }
     }
 
     /// RAM ceiling used by settings forms and import clamping. The fallback exists only for those clamps;
@@ -1287,7 +1331,7 @@ impl Core {
     }
 
     fn free_disk_bytes(&self) -> Option<u64> {
-        if self.demo.is_some() { Some(demo::FREE_DISK_BYTES) } else { crate::win::free_disk_bytes(&self.paths.root) }
+        if self.demo.is_some() { Some(demo::FREE_DISK_BYTES) } else { crate::sys::free_disk_bytes(&self.paths.root) }
     }
 
     pub fn logs(&self, id: &str) -> Result<Vec<logs::LogSource>> {
@@ -1451,7 +1495,17 @@ impl Core {
         let mut config = instance.config.clone();
         if let Some(minecraft) = &changes.minecraft {
             version_component("Minecraft", minecraft)?;
-            config.minecraft = self.manifest().await?.find(minecraft)?.id.clone();
+            let manifest = self.manifest().await?;
+            let entry = manifest.find(minecraft)?.clone();
+            // Same best-effort version gate as instance creation: fail open when metadata can't be fetched,
+            // never on hosts where every version is playable. The authoritative refusal is at launch.
+            if crate::version_support::gate_active()
+                && let Some(vanilla) = self.vanilla_metadata(&entry).await
+            {
+                let env = crate::rules::Env::current();
+                crate::version_support::check_launchable(&vanilla, &env)?;
+            }
+            config.minecraft = entry.id;
         }
         if let Some(version) = changes.loader.as_ref().and_then(|c| c.version.as_deref()) {
             version_component("loader", version)?;
@@ -1535,12 +1589,7 @@ mod tests {
     }
 
     fn stop_launched(mut launched: Launched) {
-        let pid = launched.child.id().to_string();
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid, "/T", "/F"])
-            .status();
-        let _ = launched.child.kill();
-        let _ = launched.child.wait();
+        crate::testutil::kill_launched(&mut launched.child);
     }
 
 
@@ -1560,12 +1609,22 @@ mod tests {
         instance
     }
 
-    fn write_fake_java(home: &std::path::Path, version: &str, javaw: bool) {
+    /// Writes a fake Java home in the shape this platform's real installations have. `with_preferred_exe`
+    /// controls whether the *preferred* executable (`javaw.exe` on Windows, `java` elsewhere) exists;
+    /// Windows always gets the console `java.exe` sibling too, so tests can distinguish the two.
+    fn write_fake_java(home: &std::path::Path, version: &str, with_preferred_exe: bool) {
         let bin = home.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("java.exe"), b"java").unwrap();
-        if javaw {
-            std::fs::write(bin.join("javaw.exe"), b"javaw").unwrap();
+        #[cfg(windows)]
+        {
+            std::fs::write(bin.join("java.exe"), b"java").unwrap();
+            if with_preferred_exe {
+                std::fs::write(bin.join("javaw.exe"), b"javaw").unwrap();
+            }
+        }
+        #[cfg(not(windows))]
+        if with_preferred_exe {
+            std::fs::write(bin.join("java"), b"java").unwrap();
         }
         std::fs::write(home.join("release"), format!("JAVA_VERSION=\"{version}\"\nIMPLEMENTOR=\"test\"\nOS_ARCH=\"x86_64\"\n")).unwrap();
     }
@@ -1591,12 +1650,12 @@ mod tests {
         let mut instance = preflight_test_instance(&root, "planned");
         let home = root.join("java17");
         write_fake_java(&home, "17.0.13", true);
-        let javaw = home.join("bin").join("javaw.exe");
-        instance.config.java.path = Some(javaw.clone());
+        let exe = crate::java::home_exe(&home);
+        instance.config.java.path = Some(exe.clone());
         instance.save().unwrap();
         let plan = launch::LaunchPlan {
             key: launch::plan_key(&instance),
-            java: javaw,
+            java: exe,
             java_major: 25,
             main_class: "test.Main".into(),
             jvm_args: vec![],
@@ -1695,15 +1754,15 @@ mod tests {
         let mut instance = preflight_test_instance(&root, "java");
         let home = root.join("java-home");
         write_fake_java(&home, "21.0.9", false);
-        instance.config.java.path = Some(home.join("bin").join("javaw.exe"));
+        instance.config.java.path = Some(crate::java::home_exe(&home));
         instance.save().unwrap();
         let core = Core::new(Some(root.clone())).unwrap();
 
         let check = core.launch_check("java").await.unwrap();
-        let missing = check.problems.iter().find(|p| p.id == preflight::CheckId::JavaMissing).expect("java.exe must not satisfy a configured javaw.exe");
+        let missing = check.problems.iter().find(|p| p.id == preflight::CheckId::JavaMissing).expect("another file must not satisfy the exact configured executable");
         assert_eq!(missing.severity, preflight::Severity::Blocking);
 
-        std::fs::write(home.join("bin").join("javaw.exe"), b"javaw").unwrap();
+        std::fs::write(home.join("bin").join(crate::java::JAVA_EXE_NAMES[0]), b"java").unwrap();
         let check = core.launch_check("java").await.unwrap();
         assert!(check.problems.iter().all(|p| p.id != preflight::CheckId::JavaMissing), "{:?}", check.problems);
 
@@ -1738,12 +1797,7 @@ mod tests {
         let instance = instance::find(&core.paths, "kitchen-sink").unwrap();
         let rel = "config/user-added.toml";
         let (backup, journal, original) = plant_pending_rollback(&instance, rel);
-        use std::os::windows::fs::OpenOptionsExt;
-        let locked = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .open(instance.game_dir().join(rel))
-            .unwrap();
+        let locked = crate::testutil::HeldFile::hold(&instance.game_dir().join(rel));
 
         let err = core
             .apply_modpack_update("kitchen-sink", &update.new_version_id, &Watch::none(), &silent)
@@ -1820,12 +1874,7 @@ mod tests {
         let instance = instance::find(&core.paths, "kitchen-sink").unwrap();
         let rel = "config/user-added.toml";
         let (backup, journal, original) = plant_pending_rollback(&instance, rel);
-        use std::os::windows::fs::OpenOptionsExt;
-        let locked = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .open(instance.game_dir().join(rel))
-            .unwrap();
+        let locked = crate::testutil::HeldFile::hold(&instance.game_dir().join(rel));
 
         let result = core
             .launch("kitchen-sink", None, None, Verify::Size, false, &silent)
@@ -1899,12 +1948,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        let pid = launched.child.id().to_string();
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid, "/T", "/F"])
-            .status();
-        let _ = launched.child.kill();
-        let _ = launched.child.wait();
+        crate::testutil::kill_launched(&mut launched.child);
         std::fs::remove_dir_all(root).unwrap();
     }
 

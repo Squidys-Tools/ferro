@@ -1,7 +1,7 @@
 //! Pre-launch checks: problems a launcher can know about before the game crashes or runs badly.
 //!
 //! `evaluate` is deliberately pure: the gatherer in `Core::launch_check` reads instance files, Java `release`
-//! files and Windows counters once, and every decision is tested here without touching the filesystem.
+//! files and OS counters once, and every decision is tested here without touching the filesystem.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -37,6 +37,8 @@ pub enum CheckId {
     MissingModDependency,
     ModLoaderMismatch,
     LowDiskSpace,
+    /// The version itself cannot start on this host (macOS arm64: pre-arm64-natives Minecraft).
+    UnsupportedVersion,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -61,7 +63,7 @@ pub struct Problem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JavaSource {
-    /// The exact `java.exe`/`javaw.exe` launch will spawn. `present` means that exact file exists.
+    /// The exact java executable launch will spawn. `present` means that exact file exists.
     Custom { path: PathBuf, present: bool },
     /// The Mojang runtime the Minecraft version asks for. A missing one is fine: launch downloads it.
     Managed { component: String, installed: bool },
@@ -134,15 +136,18 @@ pub struct LaunchFacts {
     pub java: JavaFacts,
     pub memory_min_mb: u32,
     pub memory_max_mb: u32,
-    /// Physical RAM reported by Windows; `None` means memory comparisons are unknown and skipped.
+    /// Physical RAM reported by the OS; `None` means memory comparisons are unknown and skipped.
     pub total_memory_mb: Option<u32>,
     pub instance_loader: Loader,
     pub minecraft: String,
     pub mods: Vec<ModFacts>,
-    /// Free bytes available to this user on the data-root volume; `None` when Windows couldn't tell us.
+    /// Free bytes available to this user on the data-root volume; `None` when the OS couldn't tell us.
     pub free_disk_bytes: Option<u64>,
     /// Display names known offline for project ids (installed entries and the demo catalog).
     pub project_names: BTreeMap<String, String>,
+    /// `Some` when cached metadata proves the version cannot start on this host at all — unknown metadata
+    /// means `None`, which skips the check like every other unknown fact (launch itself still refuses).
+    pub version_refusal: Option<crate::version_support::VersionRefusal>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -236,6 +241,17 @@ fn loader_name(instance_loader: &Loader) -> &'static str {
 pub fn evaluate(facts: &LaunchFacts) -> LaunchCheck {
     let mut problems = Vec::new();
 
+    // Host incompatibility comes first: every other check is pointless when the game can never start.
+    if let Some(refusal) = &facts.version_refusal {
+        problems.push(Problem {
+            id: CheckId::UnsupportedVersion,
+            severity: Severity::Blocking,
+            title: refusal.title.clone(),
+            detail: refusal.detail.clone(),
+            action: None,
+        });
+    }
+
     match &facts.java.source {
         JavaSource::Custom { path, present } => {
             if !present {
@@ -243,7 +259,7 @@ pub fn evaluate(facts: &LaunchFacts) -> LaunchCheck {
                     id: CheckId::JavaMissing,
                     severity: Severity::Blocking,
                     title: "The selected Java isn't there".into(),
-                    detail: format!("{} is not an existing java.exe or javaw.exe file.", path.display()),
+                    detail: format!("{} is not an existing java executable file.", path.display()),
                     action: Some(PreflightAction::PickJava),
                 });
             } else if let (Some(major), Some(required)) = (facts.java.major, facts.required_java_major)
@@ -301,7 +317,7 @@ pub fn evaluate(facts: &LaunchFacts) -> LaunchCheck {
                 severity: Severity::Warning,
                 title: "The game can use most of this PC's memory".into(),
                 detail: format!(
-                    "Maximum memory is {} MB, over three quarters of the {} MB installed. Windows and other apps may become slow.",
+                    "Maximum memory is {} MB, over three quarters of the {} MB installed. The rest of the system may become slow.",
                     facts.memory_max_mb, total_memory_mb
                 ),
                 action: Some(PreflightAction::OpenSettings),
@@ -401,6 +417,7 @@ mod tests {
             mods: vec![],
             free_disk_bytes: Some(8 * 1024 * 1024 * 1024),
             project_names: BTreeMap::new(),
+            version_refusal: None,
         }
     }
 
@@ -654,6 +671,20 @@ mod tests {
         assert_eq!(problem(&f, CheckId::LowDiskSpace).unwrap().severity, Severity::Warning);
         f.free_disk_bytes = None;
         assert!(problem(&f, CheckId::LowDiskSpace).is_none());
+    }
+
+    #[test]
+    fn a_version_the_host_cannot_run_is_blocking() {
+        let mut f = facts();
+        assert!(evaluate(&f).problems.iter().all(|p| p.id != CheckId::UnsupportedVersion), "no refusal means no problem");
+        f.version_refusal = Some(crate::version_support::VersionRefusal {
+            minecraft: "1.18.2".into(),
+            title: "Minecraft 1.18.2 can't run natively on this Mac".into(),
+            detail: "detail".into(),
+        });
+        let p = problem(&f, CheckId::UnsupportedVersion).unwrap();
+        assert_eq!(p.severity, Severity::Blocking);
+        assert!(p.action.is_none(), "there is no in-launcher fix for host incompatibility");
     }
 
     #[test]

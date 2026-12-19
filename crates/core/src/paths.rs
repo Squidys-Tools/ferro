@@ -22,8 +22,20 @@ impl Paths {
             && dir.join("portable.txt").exists() {
                 return Ok(Self { root: dir.join("data") });
             }
-        let appdata = std::env::var_os("APPDATA").context("APPDATA is not set")?;
-        Ok(Self { root: PathBuf::from(appdata).join("ferro") })
+        #[cfg(windows)]
+        {
+            let appdata = std::env::var_os("APPDATA").context("APPDATA is not set")?;
+            Ok(Self { root: PathBuf::from(appdata).join("ferro") })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let home = std::env::var_os("HOME").context("HOME is not set")?;
+            Ok(Self { root: PathBuf::from(home).join("Library").join("Application Support").join("ferro") })
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            anyhow::bail!("no default data directory is known on this platform; pass --root or set FERRO_HOME");
+        }
     }
 
     pub fn meta(&self) -> PathBuf {

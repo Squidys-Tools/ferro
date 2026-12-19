@@ -1,5 +1,7 @@
 //! Microsoft account sign-in and the Xbox Live → XSTS → Minecraft services token chain.
-//! Accounts are stored DPAPI-encrypted, so only the current Windows user can read the tokens.
+//! Accounts are stored encrypted at rest: DPAPI on Windows (only the current user can read them), an
+//! AES-256-GCM blob keyed by the login keychain on macOS (`sys/macos/secrets.rs`). Blobs are not portable
+//! across platforms or users; the error for a copied-over foreign store says to sign in again.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -175,20 +177,17 @@ pub struct AccountStore {
 /// Exclusive cross-process lock on the account store. Microsoft refresh tokens rotate, so two ferro processes
 /// must never redeem the same stored token at once; the lock file itself contains no account data.
 pub(crate) struct AccountStoreLock {
-    _file: std::fs::File,
+    _file: crate::filelock::FileLock,
 }
 
 pub(crate) async fn lock_account_store(paths: &Paths) -> Result<AccountStoreLock> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const ERROR_ACCESS_DENIED: i32 = 5;
-    const ERROR_SHARING_VIOLATION: i32 = 32;
     std::fs::create_dir_all(&paths.root).context("creating the account folder")?;
     let path = paths.root.join("accounts.lock");
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
-        match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(&path) {
-            Ok(file) => return Ok(AccountStoreLock { _file: file }),
-            Err(e) if matches!(e.raw_os_error(), Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)) => {
+        match crate::filelock::try_lock_file(&path) {
+            Ok(Some(lock)) => return Ok(AccountStoreLock { _file: lock }),
+            Ok(None) => {
                 if std::time::Instant::now() >= deadline {
                     return Err(anyhow!("another ferro window or command is updating accounts; try again in a moment"));
                 }
@@ -206,13 +205,13 @@ impl AccountStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e).context("reading the account store"),
         };
-        let plain = crate::win::unprotect(&bytes)?;
+        let plain = crate::sys::unprotect(&bytes, &paths.root)?;
         Ok(serde_json::from_slice(&plain)?)
     }
 
     pub fn save(&self, paths: &Paths) -> Result<()> {
         std::fs::create_dir_all(&paths.root)?;
-        let bytes = crate::win::protect(&serde_json::to_vec(self)?)?;
+        let bytes = crate::sys::protect(&serde_json::to_vec(self)?, &paths.root)?;
         crate::fs::write_atomic(&paths.accounts(), &bytes)?;
         Ok(())
     }
@@ -1460,15 +1459,18 @@ mod tests {
         assert!(page.contains("Sign-in finished"), "{page}");
         let token = finish_browser_success(task).await;
         assert_eq!(token.refresh_token, "browser-ms-refresh");
-        let requests = token_requests.lock().expect("token requests");
-        assert_eq!(requests.len(), 1);
-        let parsed = reqwest::Url::parse(&format!("http://loopback/?{}", requests[0])).expect("form");
-        let form: HashMap<_, _> = parsed.query_pairs().into_owned().collect();
-        assert_eq!(form["grant_type"], "authorization_code");
-        assert_eq!(form["code"], "auth-code");
-        assert_eq!(form["code_verifier"].len(), 43);
+        let request_count = {
+            let requests = token_requests.lock().expect("token requests");
+            assert_eq!(requests.len(), 1);
+            let parsed = reqwest::Url::parse(&format!("http://loopback/?{}", requests[0])).expect("form");
+            let form: HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+            assert_eq!(form["grant_type"], "authorization_code");
+            assert_eq!(form["code"], "auth-code");
+            assert_eq!(form["code_verifier"].len(), 43);
+            requests.len()
+        };
+        assert_eq!(request_count, 1);
         assert!(server.requests().iter().any(|r| r.path == "/token"));
-        drop(requests);
         assert_loopback_closed(&redirect).await;
     }
 
@@ -1607,6 +1609,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(windows)]
     #[test]
     fn account_store_read_errors_do_not_look_like_an_empty_store() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -1620,6 +1623,26 @@ mod tests {
         let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(paths.accounts()).unwrap();
         assert!(AccountStore::load(&paths).is_err(), "a transient read failure must propagate rather than masquerade as no accounts");
         drop(held);
+        assert_eq!(AccountStore::load(&paths).unwrap().accounts.len(), 1, "the original store was not overwritten");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// POSIX twin of the Windows share-mode version: an unreadable store file stands in for the transient read
+    /// failure Windows expresses as a sharing violation.
+    #[cfg(unix)]
+    #[test]
+    fn account_store_read_errors_do_not_look_like_an_empty_store() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("ferro-account-read-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = crate::paths::Paths { root: root.clone() };
+        let mut store = AccountStore::default();
+        store.upsert(offline("Dev"));
+        store.save(&paths).unwrap();
+
+        std::fs::set_permissions(paths.accounts(), std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(AccountStore::load(&paths).is_err(), "a transient read failure must propagate rather than masquerade as no accounts");
+        std::fs::set_permissions(paths.accounts(), std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(AccountStore::load(&paths).unwrap().accounts.len(), 1, "the original store was not overwritten");
         std::fs::remove_dir_all(root).unwrap();
     }

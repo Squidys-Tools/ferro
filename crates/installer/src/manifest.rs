@@ -63,7 +63,7 @@ pub fn obsolete_files(old: &[String], new: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::temp_test_dir;
+    use crate::testutil::temp_test_dir;
 
     #[test]
     fn upgrade_plan_removes_only_files_no_longer_shipped() {

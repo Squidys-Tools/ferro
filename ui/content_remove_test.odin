@@ -3,7 +3,6 @@ package ferro_ui
 import "core:strings"
 import "core:sync"
 import "core:testing"
-import win "core:sys/windows"
 
 reset_content_remove_test_state :: proc() {
 	close_dialog()
@@ -113,7 +112,7 @@ test_remove_content_escape_cancels_and_enter_confirms :: proc(t: ^testing.T) {
 
 	request_content_removal("survival-plus", content_remove_test_entry())
 	ui.focus = id("button:Remove")
-	append(&ui.keys, Key_Event{win.VK_RETURN, false, false, false})
+	append(&ui.keys, Key_Event{VK_RETURN, false, false, false})
 	draw_dialog(800, 600)
 
 	testing.expect_value(t, app.dialog.kind, Dialog_Kind.None)

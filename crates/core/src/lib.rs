@@ -9,6 +9,7 @@ pub mod demo;
 pub mod diagnostics;
 pub mod download;
 pub mod duplicate;
+mod filelock;
 mod fs;
 pub mod gc;
 pub mod icons;
@@ -36,9 +37,10 @@ pub mod skins;
 pub mod source;
 pub mod update_key;
 pub mod updater;
+pub mod version_support;
+mod sys;
 #[cfg(test)]
 mod testutil;
-mod win;
 
 pub use crate::core::Core;
 

@@ -220,7 +220,7 @@ pub(crate) fn save(instance: &Instance, manifest: &ContentManifest) -> Result<()
 }
 
 fn file_key(name: &str) -> String {
-    crate::fs::windows_uppercase(name)
+    crate::sys::fold_key(name)
 }
 
 const DISABLED_KEY: &str = ".DISABLED";
@@ -1439,12 +1439,20 @@ mod tests {
 
     #[test]
     fn file_key_matches_windows_ordinal_ignore_case() {
-        use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
-
+        #[cfg(windows)]
         fn equal_ordinal_ignore_case(a: &str, b: &str) -> bool {
+            use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
             let a: Vec<u16> = a.encode_utf16().collect();
             let b: Vec<u16> = b.encode_utf16().collect();
             unsafe { CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) == CSTR_EQUAL }
+        }
+
+        /// The Windows ordinal table is the comparison oracle there; off Windows the pure-Rust approximation in
+        /// `sys::imp` is the implementation itself, so the oracle is the documented simple-folding expectations:
+        /// ASCII and Latin-1 fold, multi-character expansions (ß) do not.
+        #[cfg(not(windows))]
+        fn equal_ordinal_ignore_case(a: &str, b: &str) -> bool {
+            !a.contains('\u{1e9e}') && !a.contains('\u{df}') && a.to_lowercase() == b.to_lowercase()
         }
 
         for (a, b) in [
@@ -1515,16 +1523,33 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    // Windows + Linux only: APFS validates file names as UTF-8 at the VFS layer, so the invalid-byte name this
+    // test needs cannot be created on macOS at all (the write fails with EILSEQ). The reconciliation logic is
+    // still correct there — defense in depth for network/external volumes — it just has nothing to skip.
+    #[cfg(not(target_os = "macos"))]
+    // Not on macOS: APFS validates file names as UTF-8 at the VFS layer, so the invalid-byte name this test
+    // needs cannot be created there at all (`write` fails with EILSEQ — the scenario the reconciler defends
+    // against is unrepresentable on that filesystem).
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn non_unicode_file_names_are_skipped_by_reconciliation() {
-        use std::os::windows::ffi::OsStringExt;
-
         let dir = std::env::temp_dir().join(format!("ferro-content-surrogate-{}", uuid::Uuid::new_v4().simple()));
         let inst = instance(&dir);
         let mods = inst.game_dir().join("mods");
         std::fs::create_dir_all(&mods).unwrap();
         std::fs::write(mods.join("ok.jar"), b"ok").unwrap();
-        let bad = std::ffi::OsString::from_wide(&[0xd800, 0x002e, 0x006a, 0x0061, 0x0072]);
+        // A name that is not valid Unicode: an unpaired surrogate in UTF-16 on Windows, invalid UTF-8 bytes on
+        // POSIX. Both are legal file names the reconciler must skip rather than mangling or failing on.
+        #[cfg(windows)]
+        let bad = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[0xd800, 0x002e, 0x006a, 0x0061, 0x0072])
+        };
+        #[cfg(unix)]
+        let bad = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(vec![0xff, 0xfe, 0x2e, 0x6a, 0x61, 0x72])
+        };
         std::fs::write(mods.join(PathBuf::from(bad)), b"not unicode").unwrap();
 
         for manifest in [sync_local(&inst).unwrap(), reconcile_for_preflight(&inst).unwrap()] {
@@ -1629,7 +1654,7 @@ mod tests {
         let cf = crate::curseforge::CurseForge::with_base("refused", &base);
         let dir = std::env::temp_dir().join(format!("ferro-cf-updates-{}", uuid::Uuid::new_v4().simple()));
         let inst = instance(&dir);
-        let manifest = ContentManifest { entries: vec![entry("cf.jar", "cf:10", false, &[]), entry("mr.jar", "sodium", false, &[])], ..Default::default() };
+        let manifest = ContentManifest { entries: vec![entry("cf.jar", "cf:10", false, &[]), entry("mr.jar", "sodium", false, &[])] };
         let cf_result = crate::curseforge::tests::run(curseforge_updates(&cf, &inst, &manifest));
         assert!(cf_result.is_err());
         let check = combine_update_results(vec![(Source::Modrinth, Ok(vec![update("sodium")])), (Source::Curseforge, cf_result)]).unwrap();

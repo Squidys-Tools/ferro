@@ -139,7 +139,7 @@ pub(crate) fn validate_versions(config: &InstanceConfig) -> Result<()> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct JavaSettings {
-    /// Use this `javaw.exe` instead of the Mojang runtime the version asks for.
+    /// Use this java executable instead of the Mojang runtime the version asks for.
     pub path: Option<PathBuf>,
     pub memory_min_mb: u32,
     pub memory_max_mb: u32,
@@ -179,14 +179,14 @@ struct RunningGame {
 
 /// Records which process a launch started. The creation time keeps the record from matching a reused pid later.
 pub fn note_launch(instance: &Instance, pid: u32) -> Result<()> {
-    let Some(creation_time) = crate::win::process_creation_time(pid) else { return Ok(()) };
+    let Some(creation_time) = crate::sys::process_creation_time(pid) else { return Ok(()) };
     crate::meta::write_json(&instance.dir.join(RUNNING_FILE), &RunningGame { pid, creation_time })
 }
 
 /// Whether the process recorded by `note_launch` is still the same live process.
 pub fn game_is_running(instance: &Instance) -> bool {
     let Ok(running) = crate::meta::read_json::<RunningGame>(&instance.dir.join(RUNNING_FILE)) else { return false };
-    crate::win::process_creation_time(running.pid) == Some(running.creation_time)
+    crate::sys::process_creation_time(running.pid) == Some(running.creation_time)
 }
 
 impl Instance {

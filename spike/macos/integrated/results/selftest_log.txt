@@ -1,0 +1,83 @@
+[    64.63ms] fonts baked: atlas 1024px
+[   100.70ms] render skipped (viewDidChangeBackingProperties): occluded or miniaturized
+[   103.42ms] metal initialized, atlas uploaded
+[   134.49ms] entering manual runloop
+[   169.74ms] render skipped (dirty): occluded or miniaturized
+[   193.63ms] occlusionState changed: visible=true
+[   193.80ms] WAKE #1 (doorbell consumed)
+[   195.00ms] frame #1 (reason: dirty, 960x640pt @1.0x)
+[   637.28ms] core: pushing burst of 5
+[   637.54ms] WAKE #2 (doorbell consumed)
+[   637.56ms]   drained: burst event 1/5
+[   637.57ms]   drained: burst event 2/5
+[   637.57ms]   drained: burst event 3/5
+[   637.58ms]   drained: burst event 4/5
+[   637.58ms]   drained: burst event 5/5
+[   638.24ms] frame #2 (reason: dirty, 960x640pt @1.0x)
+[  1648.44ms] WAKE #3 (doorbell consumed)
+[  1648.53ms]   drained: spaced event 1/3
+[  1649.12ms] frame #3 (reason: dirty, 960x640pt @1.0x)
+[  1962.27ms] WAKE #4 (doorbell consumed)
+[  1962.55ms]   drained: spaced event 2/3
+[  1963.72ms] frame #4 (reason: dirty, 960x640pt @1.0x)
+[  2265.99ms] WAKE #5 (doorbell consumed)
+[  2266.06ms]   drained: spaced event 3/3
+[  2266.53ms] frame #5 (reason: dirty, 960x640pt @1.0x)
+[  2576.22ms] core: going silent
+[  4135.70ms] selftest: content click at (400,300)
+[  4137.25ms] frame #6 (reason: dirty, 960x640pt @1.0x)
+[  4156.59ms] frame #7 (reason: dirty, 960x640pt @1.0x)
+[  4158.05ms] frame #8 (reason: dirty, 960x640pt @1.0x)
+[  4642.95ms] selftest: keys
+[  4643.90ms] keyDown keyCode=0x00 vk=0x00 char='a' ctrl=false (cmd=false) repeat=false
+[  4644.47ms] frame #9 (reason: dirty, 960x640pt @1.0x)
+[  4655.33ms] keyDown keyCode=0x7d vk=0x28 char='\x00' ctrl=false (cmd=false) repeat=false
+[  4655.81ms] frame #10 (reason: dirty, 960x640pt @1.0x)
+[  4657.13ms] keyDown keyCode=0x7d vk=0x28 char='\x00' ctrl=false (cmd=false) repeat=false
+[  4657.40ms] frame #11 (reason: dirty, 960x640pt @1.0x)
+[  4657.73ms] keyDown keyCode=0x7d vk=0x28 char='\x00' ctrl=false (cmd=false) repeat=false
+[  4675.03ms] frame #12 (reason: dirty, 960x640pt @1.0x)
+[  4684.01ms] keyDown keyCode=0x08 vk=0x00 char='c' ctrl=true (cmd=true) repeat=false
+[  4684.08ms] frame: Cmd+C seen as ctrl+c — translation correct
+[  4694.15ms] frame #13 (reason: dirty, 960x640pt @1.0x)
+[  4695.40ms] keyDown keyCode=0x33 vk=0x08 char='\x00' ctrl=false (cmd=false) repeat=false
+[  4708.50ms] frame #14 (reason: dirty, 960x640pt @1.0x)
+[  5336.02ms] selftest: scroll events
+[  5336.13ms] scroll precise=true delta=(0.000,-7.000) accum=(0.00,-7.00)
+[  5336.15ms] scroll precise=true delta=(0.000,-13.000) accum=(0.00,-20.00)
+[  5336.15ms] scroll precise=true delta=(0.000,21.000) accum=(0.00,1.00)
+[  6137.94ms] selftest: resize probe start (frames=14)
+[  6145.54ms] frame #15 (reason: windowDidResize, 964x642pt @1.0x)
+[  6153.39ms] frame #16 (reason: windowDidResize, 968x644pt @1.0x)
+[  6175.49ms] frame #17 (reason: windowDidResize, 972x646pt @1.0x)
+[  6192.24ms] frame #18 (reason: windowDidResize, 976x648pt @1.0x)
+[  6211.92ms] frame #19 (reason: windowDidResize, 980x650pt @1.0x)
+[  6228.36ms] frame #20 (reason: windowDidResize, 984x652pt @1.0x)
+[  6244.64ms] frame #21 (reason: windowDidResize, 988x654pt @1.0x)
+[  6261.60ms] frame #22 (reason: windowDidResize, 992x656pt @1.0x)
+[  6278.19ms] frame #23 (reason: windowDidResize, 996x658pt @1.0x)
+[  6295.46ms] frame #24 (reason: windowDidResize, 1000x660pt @1.0x)
+[  6308.92ms] frame #25 (reason: windowDidResize, 1004x662pt @1.0x)
+[  6326.41ms] frame #26 (reason: windowDidResize, 1008x664pt @1.0x)
+[  6342.36ms] frame #27 (reason: windowDidResize, 1012x666pt @1.0x)
+[  6358.30ms] frame #28 (reason: windowDidResize, 1016x668pt @1.0x)
+[  6358.94ms] selftest: resize probe end (frames=28)
+[  7636.19ms] selftest: miniaturize
+[  8199.75ms] windowDidMiniaturize
+[  8201.40ms] occlusionState changed: visible=false
+[  8334.81ms] selftest: core event while miniaturized
+[  8334.97ms] WAKE #6 (doorbell consumed)
+[  8334.98ms]   drained: event while miniaturized
+[  8334.99ms] render skipped (dirty): occluded or miniaturized
+[  9337.93ms] selftest: deminiaturize
+[  9883.35ms] windowDidDeminiaturize
+[  9884.36ms] occlusionState changed: visible=true
+[  9884.45ms] WAKE #7 (doorbell consumed)
+[  9885.09ms] frame #29 (reason: dirty, 1016x668pt @1.0x)
+[ 10442.89ms] capture: wrote /tmp/integrated_frame.png (1016x668 px)
+[ 10442.93ms] STATS iterations=26 wakes=7 frames=29 resize_renders=14 skipped=3 clicks=1 unexpected_drawrects=0
+[ 10937.90ms] selftest: clicking close button at (993,26)
+[ 10939.66ms] frame #30 (reason: dirty, 1016x668pt @1.0x)
+[ 10957.32ms] chrome: close
+[ 10959.67ms] windowWillClose — quitting
+[ 10964.57ms] shutdown: 27 iterations, 7 wakes, 30 frames, 0 unexpected drawRects

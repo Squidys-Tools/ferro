@@ -7,7 +7,6 @@ package ferro_ui
 import "core:fmt"
 import "core:strings"
 import "core:time"
-import win "core:sys/windows"
 
 Page :: enum {
 	Home,
@@ -101,7 +100,7 @@ set_status :: proc(text: string, warning := false) {
 	app.status_warning = warning
 	app.status_at = time.tick_now()
 	// Wake up once more to hide the toast again.
-	win.SetTimer(app.hwnd, 1, STATUS_SECONDS * 1000 + 50, nil)
+	ui_timer_set(TOAST_TIMER, STATUS_SECONDS * 1000 + 50)
 }
 
 // Drops can install several files in one gesture; each result gets its own toast instead of overwriting the last.
@@ -263,7 +262,7 @@ top_bar :: proc(W, pad: f32) {
 	// Window buttons
 	bw, bh := 46 * s, h
 	bx := W - bw * 3
-	zoomed := bool(win.IsZoomed(app.hwnd))
+	zoomed := platform_window_zoomed()
 	buttons := [3]Icon{.Minimize, .Restore if zoomed else .Maximize, .Close}
 	for icon, i in buttons {
 		r := Rect{bx + f32(i) * bw, 0, bw, bh}
@@ -279,10 +278,10 @@ top_bar :: proc(W, pad: f32) {
 		glyph(g, icon, r.x + r.w / 2, r.y + r.h / 2, color, small = true)
 		if clicked {
 			#partial switch icon {
-			case .Minimize: win.ShowWindow(app.hwnd, win.SW_MINIMIZE)
-			case .Maximize: win.ShowWindow(app.hwnd, win.SW_MAXIMIZE)
-			case .Restore: win.ShowWindow(app.hwnd, win.SW_RESTORE)
-			case .Close: win.PostMessageW(app.hwnd, win.WM_CLOSE, 0, 0)
+			case .Minimize: platform_window_command(.Minimize)
+			case .Maximize: platform_window_command(.Maximize)
+			case .Restore: platform_window_command(.Restore)
+			case .Close: platform_window_command(.Close)
 			}
 		}
 	}
@@ -492,7 +491,7 @@ set_check_updates :: proc(on: bool) {
 
 open_path :: proc(path: string) {
 	if path != "" {
-		win.ShellExecuteW(nil, win.L("open"), win.utf8_to_wstring(path, context.temp_allocator), nil, nil, win.SW_SHOWNORMAL)
+		platform_open_path(path)
 	}
 }
 

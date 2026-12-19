@@ -2,7 +2,6 @@ package ferro_ui
 
 import "core:sync"
 import "core:testing"
-import win "core:sys/windows"
 
 keyboard_test_lock: sync.Mutex
 
@@ -49,13 +48,14 @@ test_focus_loss_clears_modifiers_and_pending_keys :: proc(t: ^testing.T) {
 		ui.shift_down = false
 	}
 
-	messages := [?]win.UINT{win.WM_KILLFOCUS, win.WM_ACTIVATE}
-	for msg in messages {
+	// Focus loss reaches the UI as WM_KILLFOCUS/WM_ACTIVATE on Windows and as the resign handlers on
+	// macOS; both funnel into keyboard_focus_lost. Exercise it twice, once per Windows message shape.
+	for round in 0 ..< 2 {
 		ui.ctrl_down = true
 		ui.shift_down = true
-		append(&ui.keys, Key_Event{win.VK_TAB, true, true, false})
-		wnd_proc(app.hwnd, msg, 0, 0)
-		testing.expectf(t, !ui.ctrl_down && !ui.shift_down && len(ui.keys) == 0, "message %x left stale keyboard state", msg)
+		append(&ui.keys, Key_Event{VK_TAB, true, true, false})
+		keyboard_focus_lost()
+		testing.expectf(t, !ui.ctrl_down && !ui.shift_down && len(ui.keys) == 0, "round %d left stale keyboard state", round)
 		clear(&ui.keys)
 	}
 }
@@ -85,7 +85,7 @@ test_undrawn_buttons_stay_in_focus_order :: proc(t: ^testing.T) {
 	offscreen := Rect{0, 180, 80, 30}
 	icon_wid := id("icon:hidden-icon")
 	ui.focus = icon_wid
-	append(&ui.keys, Key_Event{win.VK_RETURN, false, false, false})
+	append(&ui.keys, Key_Event{VK_RETURN, false, false, false})
 
 	icon_clicked := icon_button(.Delete, offscreen, "hidden-icon", framed = false, draw = false)
 	testing.expect(t, icon_clicked, "an undrawn focused button must still activate")

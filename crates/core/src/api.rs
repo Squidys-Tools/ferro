@@ -1358,8 +1358,7 @@ mod tests {
         let request = host.send(r#"{"op":"launch","instance":"crash-test","ignore_checks":true}"#);
         let event = wait_for(&host, request);
         assert_eq!(event["type"], "launched", "{event}");
-        let pid = event["pid"].as_u64().unwrap().to_string();
-        let _ = std::process::Command::new("taskkill").args(["/PID", &pid, "/T", "/F"]).status();
+        crate::testutil::kill_process_tree(event["pid"].as_u64().unwrap() as u32);
         let _ = std::fs::remove_dir_all(root);
     }
 }

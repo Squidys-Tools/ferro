@@ -5,7 +5,6 @@ package ferro_ui
 import "core:hash"
 import "core:math"
 import "core:strings"
-import win "core:sys/windows"
 import "core:unicode/utf8"
 
 Rect :: struct {
@@ -374,7 +373,9 @@ toggle :: proc(key: string, on: bool, r: Rect, draw := true) -> bool {
 	return result
 }
 
-// Single-line text input. Returns true when Enter is pressed while focused.
+// Single-line text input. Returns true when Enter is pressed while focused. Ctrl+V pastes the
+// clipboard as if typed (the append-only editing model means paste is just more input); the macOS
+// Edit menu's Paste item injects exactly this keystroke.
 text_field :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, field: ^Text_Field, placeholder: string, r: Rect) -> (submitted: bool) {
 	wid := id(concat({"field:", placeholder}))
 	_, hovered, _ := interact(wid, r)
@@ -384,6 +385,17 @@ text_field :: proc(g: ^Gfx, fonts: ^Fonts, t: ^Theme, field: ^Text_Field, placeh
 	}
 	focused := ui.focus == wid
 	if focused {
+		for &k in ui.keys {
+			if !k.consumed && k.ctrl && k.vk == 'V' {
+				k.consumed = true
+				if clip, ok := read_clipboard_text(); ok {
+					// One line in, one line out: line breaks are dropped, the rest is typed text.
+					for ch in clip {
+						if ch >= ' ' {append(&ui.typed, ch)}
+					}
+				}
+			}
+		}
 		for ch in ui.typed {
 			switch ch {
 			case '\b':
@@ -470,10 +482,10 @@ slider :: proc(g: ^Gfx, t: ^Theme, key: string, value, lo, hi, step: int, r: Rec
 	v := clamp(value, lo, hi)
 	if ui.focus == wid {
 		delta := 0
-		if take_key(win.VK_LEFT) {delta -= step}
-		if take_key(win.VK_DOWN) {delta -= step}
-		if take_key(win.VK_RIGHT) {delta += step}
-		if take_key(win.VK_UP) {delta += step}
+		if take_key(VK_LEFT) {delta -= step}
+		if take_key(VK_DOWN) {delta -= step}
+		if take_key(VK_RIGHT) {delta += step}
+		if take_key(VK_UP) {delta += step}
 		if delta != 0 {
 			v = clamp(v + delta, lo, hi)
 			ui.clicked = true

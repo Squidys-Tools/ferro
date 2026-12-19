@@ -650,7 +650,7 @@ impl Redactor {
             }
         }
         let mut usernames = Vec::new();
-        if let Some(win_user) = crate::win::current_username() {
+        if let Some(win_user) = crate::sys::current_username() {
             usernames.push(win_user);
         }
         for var in ["USERNAME", "USER", "COMPUTERNAME"] {
@@ -5935,8 +5935,9 @@ fn normalized_keyless_secret_hit(input: &str) -> bool {
 // ---------------------------------------------------------------------------------------------------------------
 // Collection
 
-fn windows_version_string() -> String {
-    let (major, minor, build) = crate::win::os_version();
+#[cfg(windows)]
+fn os_version_string() -> String {
+    let (major, minor, build) = crate::sys::os_version();
     let label = if major == 10 && build >= 22000 {
         "Windows 11"
     } else if major == 10 {
@@ -5948,6 +5949,18 @@ fn windows_version_string() -> String {
         label.to_string()
     } else {
         format!("{label} ({major}.{minor}.{build})")
+    }
+}
+
+/// macOS versions have no marketing-name split worth reproducing in diagnostics (and the 26.x renumbering
+/// makes the old "10.x" era mapping moot), so the plain `kern.osproductversion` triple is the string.
+#[cfg(target_os = "macos")]
+fn os_version_string() -> String {
+    let (major, minor, patch) = crate::sys::os_version();
+    if major == 0 {
+        "macOS".to_string()
+    } else {
+        format!("macOS {major}.{minor}.{patch}")
     }
 }
 
@@ -6171,18 +6184,18 @@ fn collect_with_redactor(
     extra_errors: &[String],
     redactor: &Redactor,
 ) -> DiagnosticsReport {
-    let cpu = crate::win::cpu_name().unwrap_or_else(|| "Unknown".to_string());
+    let cpu = crate::sys::cpu_name().unwrap_or_else(|| "Unknown".to_string());
     let cpu_cores = std::thread::available_parallelism().map_or(0, |n| n.get());
     let system = SystemInfo {
         launcher_name: LAUNCHER_NAME.to_string(),
         launcher_version: LAUNCHER_VERSION.to_string(),
         demo,
-        os: redactor.redact(&windows_version_string()),
+        os: redactor.redact(&os_version_string()),
         arch: std::env::consts::ARCH.to_string(),
         cpu: redactor.redact(&cpu),
         cpu_cores,
-        memory_mb: crate::win::physical_memory_mb(),
-        gpus: crate::win::gpu_names().into_iter().map(|g| redactor.redact(&g)).collect(),
+        memory_mb: crate::sys::physical_memory_mb(),
+        gpus: crate::sys::gpu_names().into_iter().map(|g| redactor.redact(&g)).collect(),
     };
 
     let java_runtimes = java

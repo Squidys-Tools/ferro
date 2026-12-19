@@ -32,6 +32,7 @@ pub const UPDATE_DIR: &str = ".ferro-update";
 /// Files every release payload must contain at its root.
 pub const REQUIRED_FILES: [&str; 3] = ["ferro-ui.exe", "ferro.dll", "ferro.exe"];
 const INSTALL_MANIFEST: &str = ".ferro-install.json";
+#[cfg(windows)]
 const UNINSTALL_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Ferro";
 /// Where a release asset download may start.
 const ASSET_PREFIXES: &[(&str, &str)] = &[
@@ -558,6 +559,7 @@ pub fn discard_staged(install: &Install) {
 /// the staged ferro.dll, checks its version, exits without a window). This proves the download runs before it is
 /// offered, and it moves the on-access virus scan of the new files (seconds on a cold file) from the Restart click to
 /// the background download; a file stays scanned when the swap later renames it.
+#[cfg(windows)]
 pub fn probe_staged(install: &Install, version: &str) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -587,6 +589,13 @@ pub fn probe_staged(install: &Install, version: &str) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// macOS self-update is deferred: probing staged binaries is part of the deferred surface. Failing loudly here
+/// keeps a hypothetical stage attempt from being treated as verified.
+#[cfg(not(windows))]
+pub fn probe_staged(_install: &Install, _version: &str) -> Result<()> {
+    bail!("launcher self-update isn't supported on this platform yet")
 }
 
 /// Runs `cli` (a `ferro.exe`) with `--version` and checks it reports `version`; `which` names it in errors.
@@ -743,22 +752,19 @@ fn obsolete_files(install: &Install, new_files: &[String]) -> Vec<String> {
 /// Staging, swapping, rolling back, confirming and cleaning up all hold it, so two ferro processes (a second
 /// window, the CLI) never work on the same install at once. Released when dropped or when the process dies.
 pub struct UpdateLock {
-    _file: std::fs::File,
+    _file: crate::filelock::FileLock,
 }
 
 /// Takes the update lock, waiting up to `wait` for another process to release it.
 pub fn lock(install: &Install, wait: Duration) -> Result<UpdateLock> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const ERROR_ACCESS_DENIED: i32 = 5;
-    const ERROR_SHARING_VIOLATION: i32 = 32;
     let dir = install.update_dir();
     std::fs::create_dir_all(&dir).context("creating the update folder")?;
     let path = dir.join("lock");
     let deadline = std::time::Instant::now() + wait;
     loop {
-        match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(&path) {
-            Ok(file) => return Ok(UpdateLock { _file: file }),
-            Err(e) if matches!(e.raw_os_error(), Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)) => {
+        match crate::filelock::try_lock_file(&path) {
+            Ok(Some(file)) => return Ok(UpdateLock { _file: file }),
+            Ok(None) => {
                 if std::time::Instant::now() >= deadline {
                     bail!("another ferro window or command is working on the launcher update; try again in a moment");
                 }
@@ -779,11 +785,11 @@ pub struct Owner {
 impl Owner {
     pub fn current() -> Self {
         let pid = std::process::id();
-        Self { pid, created: crate::win::process_creation_time(pid).unwrap_or(0) }
+        Self { pid, created: crate::sys::process_creation_time(pid).unwrap_or(0) }
     }
 
     pub fn alive(&self) -> bool {
-        crate::win::process_running(self.pid, self.created)
+        crate::sys::process_running(self.pid, self.created)
     }
 }
 
@@ -1078,6 +1084,7 @@ fn old_files(install: &Install, journal: &SwapJournal) -> Vec<PathBuf> {
 // Add/Remove Programs
 
 /// Keeps the HKCU uninstall entry's DisplayVersion right, but only when the entry points at this install.
+#[cfg(windows)]
 pub fn set_display_version(install: &Install, version: &str) -> Result<()> {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegGetValueW, RegSetKeyValueW};
     if install.kind != InstallKind::Installer {
@@ -1111,17 +1118,35 @@ pub fn set_display_version(install: &Install, version: &str) -> Result<()> {
     Ok(())
 }
 
+/// There is no uninstall-registry entry on macOS; nothing to keep in sync.
+#[cfg(not(windows))]
+pub fn set_display_version(_install: &Install, _version: &str) -> Result<()> {
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Relaunch handshake
 
 /// A named event the relaunched process sets once it has drawn its first frame.
+#[cfg(windows)]
 pub struct Handoff {
     pub token: String,
     event: windows_sys::Win32::Foundation::HANDLE,
 }
 
+/// POSIX counterpart of the named event: a witness file the relaunched process creates next to the handoff
+/// state file (both processes derive its location from `ENV_STATE`). There is no cross-process event object on
+/// POSIX; an atomic create in a directory only the user's ferro processes write to carries the same information:
+/// the child ran its first frame while the token matches.
+#[cfg(not(windows))]
+pub struct Handoff {
+    pub token: String,
+}
+
+#[cfg(windows)]
 unsafe impl Send for Handoff {}
 
+#[cfg(windows)]
 impl Handoff {
     pub fn new() -> Result<Self> {
         use windows_sys::Win32::System::Threading::CreateEventW;
@@ -1153,26 +1178,71 @@ impl Handoff {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Handoff {
     fn drop(&mut self) {
         unsafe { windows_sys::Win32::Foundation::CloseHandle(self.event) };
     }
 }
 
+#[cfg(not(windows))]
+impl Handoff {
+    pub fn new() -> Result<Self> {
+        Ok(Self { token: uuid::Uuid::new_v4().simple().to_string() })
+    }
+
+    /// The witness file's path, derived from the state path the relaunch passes the child. Falls back to the
+    /// system temp directory when the env var is missing (a relaunch that never started carries no signal, so
+    /// the timeout path handles it the same way the Windows wait does).
+    fn witness(&self) -> std::path::PathBuf {
+        let base = std::env::var_os(ENV_STATE)
+            .map(std::path::PathBuf::from)
+            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+            .unwrap_or_else(std::env::temp_dir);
+        base.join(format!("update-confirm-{}", self.token))
+    }
+
+    /// Waits for the witness file, the child exiting, or the timeout. POSIX has no waitable handle pair, so this
+    /// polls both conditions on a short interval.
+    pub fn wait(&self, child: &mut std::process::Child, timeout: Duration) -> Result<()> {
+        let deadline = std::time::Instant::now() + timeout;
+        let witness = self.witness();
+        loop {
+            if witness.exists() {
+                return Ok(());
+            }
+            if let Some(status) = child.try_wait().context("watching the new version")? {
+                bail!(
+                    "the new version exited during startup{}",
+                    status.code().map(|c| format!(" (code {c})")).unwrap_or_default()
+                );
+            }
+            if std::time::Instant::now() >= deadline {
+                bail!("the new version didn't finish starting within {} seconds", timeout.as_secs());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(windows)]
 fn event_name(token: &str) -> Vec<u16> {
     wide(&format!("Local\\ferro-update-{token}"))
 }
 
 /// A wait timeout in milliseconds, kept below `INFINITE`.
+#[cfg(windows)]
 fn wait_ms(timeout: Duration) -> u32 {
     timeout.as_millis().min(u32::MAX as u128 - 1) as u32
 }
 
 /// Called by the relaunched process: tells the old one it can exit.
+#[cfg(windows)]
 pub fn signal_handoff(token: &str) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
@@ -1188,7 +1258,21 @@ pub fn signal_handoff(token: &str) -> bool {
     }
 }
 
+/// Called by the relaunched process: creates the witness file the old one is polling for. The path is derived
+/// the same way as in `Handoff::wait`; a missing state env var means there is nobody to signal.
+#[cfg(not(windows))]
+pub fn signal_handoff(token: &str) -> bool {
+    let Some(base) = std::env::var_os(ENV_STATE).map(std::path::PathBuf::from).and_then(|p| p.parent().map(|p| p.to_path_buf())) else {
+        return false;
+    };
+    let witness = base.join(format!("update-confirm-{token}"));
+    // create_new: the first writer wins and a stale same-token file can't masquerade as a fresh confirmation
+    // (tokens are random uuids, so reuse is already impossible; this also keeps the write atomic).
+    std::fs::OpenOptions::new().write(true).create_new(true).open(&witness).is_ok()
+}
+
 /// Waits (bounded) for a process to exit, so its locked `.old-*` files can be deleted.
+#[cfg(windows)]
 pub fn wait_for_exit(pid: u32, timeout: Duration) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
@@ -1199,6 +1283,20 @@ pub fn wait_for_exit(pid: u32, timeout: Duration) {
         }
         WaitForSingleObject(process, wait_ms(timeout));
         CloseHandle(process);
+    }
+}
+
+/// Waits (bounded) for a process to exit. There is no waitable process handle on POSIX without ptrace games, so
+/// this polls `kill(pid, 0)`; the timeout granularity is the 25 ms poll.
+#[cfg(unix)]
+pub fn wait_for_exit(pid: u32, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let alive = unsafe { libc::kill(pid as i32, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        if !alive || std::time::Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -1695,11 +1793,16 @@ mod tests {
     #[test]
     fn failed_rename_rolls_back_everything() {
         let (root, dir, install, staged) = setup("locked", InstallKind::Portable);
-        // ferro.exe sorts after ferro.dll and ferro-ui.exe; holding it open without delete sharing blocks its rename.
+        // ferro.exe sorts after ferro.dll and ferro-ui.exe, so blocking its rename exercises the rollback with some
+        // files already swapped. The obstruction is platform-shaped (see `testutil::HeldFile`): Windows holds the
+        // file open without delete sharing; macOS marks it user-immutable, which blocks the rename the same way.
+        #[cfg(windows)]
         let locked = {
             use std::os::windows::fs::OpenOptionsExt;
             std::fs::OpenOptions::new().read(true).share_mode(1).open(dir.join("ferro.exe")).unwrap()
         };
+        #[cfg(unix)]
+        let locked = crate::testutil::HeldFile::hold(&dir.join("ferro.exe"));
         let err = do_swap(&install, &staged, "300", me(), None).unwrap_err();
         assert!(format!("{err:#}").contains("nothing was changed"), "{err:#}");
         drop(locked);

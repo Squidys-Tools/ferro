@@ -209,7 +209,7 @@ fn error_code(code: WIN32_ERROR) -> std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::temp_test_dir;
+    use crate::testutil::temp_test_dir;
 
     fn verbatim_path(path: &Path) -> PathBuf {
         let text = path.as_os_str().to_string_lossy();

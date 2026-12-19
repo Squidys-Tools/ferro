@@ -1,11 +1,11 @@
 package ferro_ui
 
-// Bridge to the Rust core (ferro.dll). Commands go out as JSON, events come back as JSON.
+// Bridge to the Rust core (ferro.dll / libferro.dylib, CORE_LIBRARY per platform).
+// Commands go out as JSON, events come back as JSON.
 
 import "core:dynlib"
 import "core:encoding/json"
 import "core:strings"
-import win "core:sys/windows"
 
 Ferro_API :: struct {
 	create:      proc "c" (root: cstring, err: ^cstring) -> rawptr,
@@ -13,7 +13,7 @@ Ferro_API :: struct {
 	send:        proc "c" (k: rawptr, json: cstring) -> u64,
 	poll:        proc "c" (k: rawptr) -> cstring,
 	free_string: proc "c" (s: cstring),
-	wait_handle: proc "c" (k: rawptr) -> win.HANDLE,
+	wait_handle: proc "c" (k: rawptr) -> rawptr, // Win32 event handle on Windows, pipe read-end fd (cast) on macOS
 	version:     proc "c" () -> cstring,
 	__handle:    dynlib.Library,
 }
@@ -21,12 +21,12 @@ Ferro_API :: struct {
 Core :: struct {
 	api:    Ferro_API,
 	handle: rawptr,
-	wait:   win.HANDLE,
+	wait:   rawptr,
 }
 
 core_open :: proc(c: ^Core) -> (err: string, ok: bool) {
-	if _, loaded := dynlib.initialize_symbols(&c.api, "ferro.dll", "ferro_"); !loaded {
-		return "could not load ferro.dll (build it with `cargo build --release -p ferro-ffi`)", false
+	if _, loaded := dynlib.initialize_symbols(&c.api, CORE_LIBRARY, "ferro_"); !loaded {
+		return concat({"could not load ", CORE_LIBRARY, " (build it with `cargo build --release -p ferro-ffi`)"}), false
 	}
 	cerr: cstring
 	c.handle = c.api.create(nil, &cerr)

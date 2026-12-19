@@ -5,11 +5,14 @@
 
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Component, Path, PathBuf, Prefix};
+use std::path::{Component, Path, PathBuf};
+#[cfg(windows)]
+use std::path::Prefix;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
 
 use crate::content::{self, ContentEntry, ContentKind, link_from_store, store_path};
@@ -358,8 +361,11 @@ fn config_relative_path(value: &str) -> Option<PathBuf> {
     if value.is_empty() {
         return None;
     }
+    // The value is config data written by Windows launchers: backslashes are separators and drive/UNC spellings
+    // must be refused on every host, so separators are normalized before parsing (see `mrpack::safe_relative`).
+    let normalized = value.replace('\\', "/");
     let mut out = PathBuf::new();
-    for component in Path::new(value).components() {
+    for component in Path::new(&normalized).components() {
         match component {
             Component::Normal(part) => {
                 let part = part.to_str()?;
@@ -479,13 +485,68 @@ fn locate_final(path: &Path) -> Location {
     Location { path, key }
 }
 
+/// True when `link` is a symlink the platform itself ships: directly below `/` and owned by root. macOS
+/// aliases `/var` → `/private/var`, `/etc` → `/private/etc` and `/tmp` → `/private/tmp`; modern Linux
+/// distributions merge `/bin`/`/sbin`/`lib` into `/usr` the same way. These are the platform's own canonical
+/// spellings, not user-controlled indirection: treating them as reparse points would mark every path spelled
+/// through `$TMPDIR` (`/var/folders/…`) as a link, which is both wrong and noisy. A user cannot create or
+/// replace root-owned entries in `/` without already having root, so ownership is the distinguishing test.
+/// Deeper symlinks still count as reparse points even when root-owned (an installer-created link is exactly
+/// the indirection the policy exists to surface).
+#[cfg(unix)]
+fn is_os_alias(link: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let is_root_child = link.parent().is_some_and(|parent| parent == Path::new("/"));
+    is_root_child && std::fs::symlink_metadata(link).is_ok_and(|m| m.file_type().is_symlink() && m.uid() == 0)
+}
+
+/// The path with any OS-alias components replaced by their canonical targets, resolving aliases outermost-
+/// first so `/var/x` becomes `/private/var/x`. Only direct children of `/` are expanded; everything else —
+/// including user symlinks — is preserved, because this spelling feeds the reparse comparison.
+#[cfg(unix)]
+fn expand_os_aliases(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        out.push(component.as_os_str());
+        if is_os_alias(&out)
+            && let Ok(target) = std::fs::canonicalize(&out)
+        {
+            out = target;
+        }
+    }
+    out
+}
+
+/// Whether a known link counts as user-controlled indirection. On Windows every symlink/junction counts.
+/// On unix, platform-shipped root aliases do not (see `is_os_alias`). Kept as separate cfg'd helpers
+/// rather than cfg'd blocks inside one function: with the unix block compiled out, the Windows shape
+/// degenerates into a bool-literal branch that clippy's `needless_bool` fires on.
+#[cfg(unix)]
+fn link_is_user_indirection(link: &Path) -> bool {
+    !is_os_alias(link)
+}
+
+#[cfg(windows)]
+fn link_is_user_indirection(_link: &Path) -> bool {
+    true
+}
+
+/// Whether an ancestor path component counts as user-controlled indirection for reparse detection.
+fn counts_as_reparse_ancestor(ancestor: &Path) -> bool {
+    is_link(ancestor) && link_is_user_indirection(ancestor)
+}
+
 /// Reparse detection intentionally compares the user-visible spelling with the final located target. This is the
 /// one place where spelling is semantic: resolving the input would erase the junction/symlink being detected and
 /// weaken the import security policy. `long_path_name` expands only spelling aliases, so `locate_final` preserves
-/// the reparse spelling while normalising identity casing and separators.
+/// the reparse spelling while normalising identity casing and separators. POSIX addition: platform-shipped root
+/// aliases (`/var` → `/private/var`) are spelling, not indirection — they are expanded on both sides of the
+/// comparison so an ordinary `$TMPDIR` path is not reported as going through a link.
 fn uses_reparse_path(path: &Path, target: &Location) -> bool {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    if absolute.ancestors().any(is_link) {
+    #[cfg(unix)]
+    let absolute = expand_os_aliases(&absolute);
+    if absolute.ancestors().any(counts_as_reparse_ancestor) {
         return true;
     }
     let spelling = crate::fs::long_path_name(&absolute).unwrap_or(absolute);
@@ -508,7 +569,14 @@ pub fn display_path(path: &Path) -> String {
     } else {
         text.into_owned()
     };
-    stripped.replace('/', "\\")
+    #[cfg(windows)]
+    {
+        stripped.replace('/', "\\")
+    }
+    #[cfg(unix)]
+    {
+        stripped
+    }
 }
 
 /// The logical name of a game root in `ImportExternalLink::path`: `.minecraft` for MultiMC/Prism, the profile or
@@ -521,12 +589,13 @@ fn game_root_logical(game: &Path) -> String {
 /// lowercase expansion. The key stays UTF-16 so names with unpaired surrogates (valid on NTFS) keep distinct keys.
 /// `\\?\C:\` and `\\?\UNC\server` are spellings of `C:\` and `\\server`, so those prefixes are dropped. Other verbatim
 /// prefixes such as `\\?\Volume{GUID}\` are the volume's only name and stay, so the key still parses as a prefix.
+#[cfg(windows)]
 fn path_key(path: &Path) -> PathBuf {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     let backslash = u16::from(b'\\');
     let mut key: Vec<u16> =
         path.as_os_str().encode_wide().map(|unit| if unit == u16::from(b'/') { backslash } else { unit }).collect();
-    crate::fs::windows_uppercase_units(&mut key);
+    crate::sys::windows_uppercase_units(&mut key);
     let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
     let verbatim_unc: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
     if key.starts_with(&verbatim_unc) {
@@ -539,6 +608,17 @@ fn path_key(path: &Path) -> PathBuf {
         key.drain(..verbatim.len());
     }
     PathBuf::from(std::ffi::OsString::from_wide(&key))
+}
+
+/// POSIX path identity: the platform case-fold key over the raw byte form. There are no verbatim or UNC
+/// prefixes. Names that are not valid UTF-8 fold per valid span with invalid bytes passed through unchanged
+/// (see `sys::fold_key_bytes`), so distinct byte strings keep distinct keys instead of collapsing into one
+/// lossy replacement-character key. On macOS the non-UTF-8 case is armor only: APFS rejects such names.
+#[cfg(unix)]
+fn path_key(path: &Path) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let folded = crate::sys::fold_key_bytes(path.as_os_str().as_bytes());
+    PathBuf::from(std::ffi::OsString::from_vec(folded))
 }
 
 fn same_path(a: &Location, b: &Location) -> bool {
@@ -559,6 +639,7 @@ fn path_overlaps(a: &Location, b: &Location) -> bool {
     path_within(a, b) || path_within(b, a)
 }
 
+#[cfg(windows)]
 fn volume_key(path: &Location) -> String {
     let Some(Component::Prefix(prefix)) = path.key().components().next() else {
         return path.key().to_string_lossy().into_owned();
@@ -566,9 +647,36 @@ fn volume_key(path: &Location) -> String {
     match prefix.kind() {
         Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => format!("disk:{}", (letter as char).to_ascii_lowercase()),
         Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
-            format!("unc:{}\\{}", crate::fs::windows_uppercase(&server.to_string_lossy()), crate::fs::windows_uppercase(&share.to_string_lossy()))
+            format!("unc:{}\\{}", crate::sys::windows_uppercase(&server.to_string_lossy()), crate::sys::windows_uppercase(&share.to_string_lossy()))
         }
         other => format!("prefix:{other:?}"),
+    }
+}
+
+/// Volume identity for hard-link and free-space decisions. POSIX has no drive letters; the honest test is the
+/// filesystem id (`st_dev`) of the deepest existing ancestor of the located (already canonical) path. Two
+/// caveats, both erring toward the safe direction: a mount point inside the not-yet-existing tail would make
+/// the real device differ (then the keys compare *equal* while the volumes differ — hard links fail and fall
+/// back to copying, and free-space validation double-checks one volume instead of splitting, never the
+/// reverse); and a path with no existing ancestor falls back to the root device.
+#[cfg(unix)]
+fn volume_key(path: &Location) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let mut probe = path.path().to_path_buf();
+    loop {
+        if let Ok(metadata) = std::fs::metadata(&probe) {
+            #[cfg(target_os = "macos")]
+            {
+                return format!("dev:{}:{}", libc::major(metadata.dev() as libc::dev_t), libc::minor(metadata.dev() as libc::dev_t));
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                return format!("dev:{}", metadata.dev());
+            }
+        }
+        if !probe.pop() {
+            return "dev:?".to_string();
+        }
     }
 }
 
@@ -592,19 +700,34 @@ fn free_space_near(path: &Path) -> Result<u64> {
     crate::fs::free_disk_space(&probe).with_context(|| format!("checking free disk space near {}", display_path(&probe)))
 }
 
+/// True only for a volume's own root. Windows: a prefix followed by the root directory (`C:\`, `\\?\C:\`,
+/// `\\server\share\`). POSIX: exactly `/` — the only shape with nothing but the root component.
 fn is_volume_root(path: &Location) -> bool {
     let mut prefix = false;
     let mut root = false;
     for component in path.key().components() {
         match component {
             Component::Prefix(_) if !prefix && !root => prefix = true,
-            Component::RootDir if prefix && !root => root = true,
+            Component::RootDir if !root => root = true,
             _ => return false,
         }
     }
-    prefix && root
+    // Windows needs the prefix (a bare `\` is an incomplete root); POSIX has no prefixes, so the root alone
+    // is the volume root. The cfg-free formulation: `prefix` is simply never true on unix.
+    if cfg!(windows) { prefix && root } else { !prefix && root }
 }
 
+/// The shared shape of the sensitive-root tables: dedup by located key.
+fn dedupe_locations(paths: Vec<PathBuf>) -> Vec<Location> {
+    let mut seen = HashSet::new();
+    paths
+        .into_iter()
+        .map(|p| locate(&p))
+        .filter(|p| seen.insert(p.key().to_path_buf()))
+        .collect()
+}
+
+#[cfg(windows)]
 fn user_root_paths() -> Vec<Location> {
     let mut roots = vec![PathBuf::from(r"C:\Users")];
     if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
@@ -613,14 +736,25 @@ fn user_root_paths() -> Vec<Location> {
         }
         roots.push(profile);
     }
-    let mut seen = HashSet::new();
-    roots
-        .into_iter()
-        .map(|p| locate(&p))
-        .filter(|p| seen.insert(p.key().to_path_buf()))
-        .collect()
+    dedupe_locations(roots)
 }
 
+/// macOS equivalent of the Windows user-root table: `/Users` (the multi-user root) and the user's own home
+/// directory. These must never be copied wholesale into an instance and never become follow boundaries.
+/// (macOS has no `USERPROFILE`; `$HOME` is the one spelling.)
+#[cfg(unix)]
+fn user_root_paths() -> Vec<Location> {
+    let mut roots = vec![PathBuf::from("/Users")];
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        if let Some(parent) = home.parent() {
+            roots.push(parent.to_path_buf());
+        }
+        roots.push(home);
+    }
+    dedupe_locations(roots)
+}
+
+#[cfg(windows)]
 fn system_root_paths() -> Vec<Location> {
     let mut roots = Vec::new();
     for (var, fallback) in [
@@ -631,12 +765,19 @@ fn system_root_paths() -> Vec<Location> {
     ] {
         roots.push(std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(fallback)));
     }
-    let mut seen = HashSet::new();
-    roots
-        .into_iter()
-        .map(|p| locate(&p))
-        .filter(|p| seen.insert(p.key().to_path_buf()))
-        .collect()
+    dedupe_locations(roots)
+}
+
+/// macOS equivalent of the Windows system-directory table: OS-owned trees plus `/Applications` (the closest
+/// analog of Program Files — user-managed, but copying it wholesale into an instance is never legitimate).
+/// `/private` covers `/private/etc`, `/private/var` and `/private/tmp` at once; the `/etc`, `/var` and `/tmp`
+/// spellings resolve into it, so one entry is enough. Exact-match semantics like on Windows: a target *inside*
+/// these trees is not refused by this table (the boundary rules and launcher-state rules govern those).
+#[cfg(unix)]
+fn system_root_paths() -> Vec<Location> {
+    dedupe_locations(
+        ["/System", "/Library", "/private", "/usr", "/bin", "/sbin", "/Applications", "/opt"].iter().map(PathBuf::from).collect(),
+    )
 }
 
 /// Returns true when `boundary` is equal to or an ancestor of a root that must never become an automatic-follow
@@ -662,20 +803,28 @@ fn forbidden_boundary_ancestor(boundary: &Location, ferro_root: Option<&Location
 /// `destination` is absent during detection because the ferro instance has not been created yet.
 fn forbidden_target_reason(target: &Location, ferro_root: Option<&Location>, destination: Option<&Location>, demo_root: Option<&Location>) -> Option<String> {
     if is_volume_root(target) {
+        #[cfg(windows)]
         return Some("a drive or share root".into());
+        #[cfg(unix)]
+        return Some("the filesystem root".into());
     }
-    let windows_users = locate(Path::new(r"C:\Users"));
+    #[cfg(windows)]
+    let (multi_user, multi_user_reason, user_reason, system_reason) =
+        (locate(Path::new(r"C:\Users")), "the Windows Users directory", "the Windows user profile root", "a Windows system directory");
+    #[cfg(unix)]
+    let (multi_user, multi_user_reason, user_reason, system_reason) =
+        (locate(Path::new("/Users")), "the shared Users directory", "the user home directory", "an operating system directory");
     for root in user_root_paths() {
         if same_path(target, &root) {
-            if same_path(&root, &windows_users) {
-                return Some("the Windows Users directory".into());
+            if same_path(&root, &multi_user) {
+                return Some(multi_user_reason.into());
             }
-            return Some("the Windows user profile root".into());
+            return Some(user_reason.into());
         }
     }
     for root in system_root_paths() {
         if same_path(target, &root) {
-            return Some("a Windows system directory".into());
+            return Some(system_reason.into());
         }
     }
     // Demo launcher fixtures live inside the demo ferro root so the offline demo can be self-contained. That one
@@ -1868,26 +2017,51 @@ fn default_locations(demo_root: Option<&Path>) -> DefaultLocations {
     if cfg!(test) {
         return Default::default();
     }
-    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
-    let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
-    let mut mmc = Vec::new();
-    let mut cf = Vec::new();
-    let mut official = Vec::new();
-    let mut modrinth = Vec::new();
-    if let Some(appdata) = &appdata {
-        mmc.push((appdata.join("PrismLauncher/instances"), ImportSource::Prism));
-        mmc.push((appdata.join("MultiMC/instances"), ImportSource::Multimc));
-        cf.push(appdata.join("CurseForge/minecraft/Instances"));
-        official.push(appdata.join(".minecraft"));
-        modrinth.push(appdata.join("ModrinthApp/profiles"));
-        modrinth.push(appdata.join("com.modrinth.theseus/profiles"));
+    #[cfg(windows)]
+    {
+        let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+        let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        let mut mmc = Vec::new();
+        let mut cf = Vec::new();
+        let mut official = Vec::new();
+        let mut modrinth = Vec::new();
+        if let Some(appdata) = &appdata {
+            mmc.push((appdata.join("PrismLauncher/instances"), ImportSource::Prism));
+            mmc.push((appdata.join("MultiMC/instances"), ImportSource::Multimc));
+            cf.push(appdata.join("CurseForge/minecraft/Instances"));
+            official.push(appdata.join(".minecraft"));
+            modrinth.push(appdata.join("ModrinthApp/profiles"));
+            modrinth.push(appdata.join("com.modrinth.theseus/profiles"));
+        }
+        if let Some(profile) = &profile {
+            mmc.push((profile.join("MultiMC/instances"), ImportSource::Multimc));
+            cf.push(profile.join("curseforge/minecraft/Instances"));
+        }
+        mmc.push((PathBuf::from("C:/MultiMC/instances"), ImportSource::Multimc));
+        (mmc, cf, official, modrinth)
     }
-    if let Some(profile) = &profile {
-        mmc.push((profile.join("MultiMC/instances"), ImportSource::Multimc));
-        cf.push(profile.join("curseforge/minecraft/Instances"));
+    // macOS application-support locations, mirroring the Windows table. There is no `%APPDATA%` equivalent;
+    // everything keys off `$HOME`. MultiMC's macOS build keeps its data inside the .app bundle next to the
+    // executable, so it has no well-known location here (custom scan covers it); Prism follows the XDG-ish
+    // `~/Library/Application Support` convention, the official launcher uses `~/Library/Application
+    // Support/minecraft`, and the CurseForge/Modrinth apps use their bundle-id or product folders.
+    #[cfg(unix)]
+    {
+        let mut mmc = Vec::new();
+        let mut cf = Vec::new();
+        let mut official = Vec::new();
+        let mut modrinth = Vec::new();
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let support = home.join("Library/Application Support");
+            mmc.push((support.join("PrismLauncher/instances"), ImportSource::Prism));
+            cf.push(support.join("CurseForge/minecraft/Instances"));
+            cf.push(support.join("curseforge/minecraft/Instances"));
+            official.push(support.join("minecraft"));
+            modrinth.push(support.join("ModrinthApp/profiles"));
+            modrinth.push(support.join("com.modrinth.theseus/profiles"));
+        }
+        (mmc, cf, official, modrinth)
     }
-    mmc.push((PathBuf::from("C:/MultiMC/instances"), ImportSource::Multimc));
-    (mmc, cf, official, modrinth)
 }
 
 fn scan_direct_instance(path: &Path, source: ImportSource, ferro_root: Option<&Location>, demo_root: Option<&Location>, parse: ParseWithContext, out: &mut Vec<ImportCandidate>) {
@@ -2167,7 +2341,7 @@ fn browser_data_skip_warning(path: &Path) -> String {
 }
 
 fn logical_link_key(path: &str) -> String {
-    crate::fs::windows_uppercase(&path.replace('\\', "/"))
+    crate::sys::windows_uppercase(&path.replace('\\', "/"))
 }
 
 /// An approval fingerprint: the logical link path and the target's identity key, kept lossless.
@@ -2416,6 +2590,7 @@ struct VerifiedSource {
     len: u64,
 }
 
+#[cfg(windows)]
 fn open_verified_source(
     path: &Path,
     allowed_root: &Location,
@@ -2430,6 +2605,53 @@ fn open_verified_source(
         )));
     }
     if attributes.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(CopyFileError::Policy(format!(
+            "{} changed into a folder after scanning; skipped it",
+            label.display()
+        )));
+    }
+    // The handle's final path is already authoritative. Resolving it again would be a second namespace lookup that
+    // need not reach the object this handle has open.
+    let final_path = locate_final(&crate::fs::final_path_by_handle(&file)?);
+    if !path_within(&final_path, allowed_root) {
+        return Err(CopyFileError::Policy(format!(
+            "{} now resolves outside its approved source; skipped it",
+            label.display()
+        )));
+    }
+    if relative_path_within(&final_path, allowed_root).is_some_and(|rel| path_has_browser_or_account_state_component(&rel)) {
+        return Err(CopyFileError::Policy(format!(
+            "{} resolves to launcher or browser state; skipped it",
+            label.display()
+        )));
+    }
+    let len = file.metadata()?.len();
+    Ok(VerifiedSource { file, len })
+}
+
+/// POSIX version of the verified-open: `open_file_no_reparse` fails with `ELOOP` when the final component is a
+/// symlink, which is the same "changed into a link" policy refusal the Windows reparse-point flag expresses. The
+/// directory test is `fstat` on the already-open descriptor, and the final path comes from the handle (`F_GETPATH`),
+/// so no step re-resolves the namespace. One POSIX difference: a hard-linked file can resolve to a sibling name
+/// outside the scanned tree even though the entry itself never moved; that fails closed as "outside its approved
+/// source", which is the safe direction for an import copy.
+#[cfg(unix)]
+fn open_verified_source(
+    path: &Path,
+    allowed_root: &Location,
+    label: &Path,
+) -> std::result::Result<VerifiedSource, CopyFileError> {
+    let file = match crate::fs::open_file_no_reparse(path) {
+        Ok(file) => file,
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(CopyFileError::Policy(format!(
+                "{} changed into a link after scanning; skipped it",
+                label.display()
+            )));
+        }
+        Err(error) => return Err(CopyFileError::Io(error)),
+    };
+    if file.metadata()?.is_dir() {
         return Err(CopyFileError::Policy(format!(
             "{} changed into a folder after scanning; skipped it",
             label.display()
@@ -3047,18 +3269,80 @@ fn rollback_dir(trash: &Path, id: &str, dir: &Path, attempts: u32, delay: Durati
 /// is left). Files that existed before the import, or that something else linked meanwhile, stay.
 fn remove_orphaned_store_files(created: &[PathBuf]) {
     for store in created {
-        if crate::win::link_count(store).is_ok_and(|links| links == 1) {
+        if crate::sys::link_count(store).is_ok_and(|links| links == 1) {
             let _ = std::fs::remove_file(store);
         }
     }
 }
 
+/// Marker error: the import was refused because a probe found the source instance is in use. unix-only
+/// because Windows never needs it — there the copy itself fails with a sharing violation.
+#[cfg(unix)]
+#[derive(Debug)]
+struct InstanceInUse;
+
+#[cfg(unix)]
+impl std::fmt::Display for InstanceInUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a world session lock is held by another process")
+    }
+}
+
+#[cfg(unix)]
+impl std::error::Error for InstanceInUse {}
+
+/// True when another process holds a POSIX byte-range lock on `path`. This is the lock protocol java's
+/// `FileChannel.lock()` (and therefore Minecraft's `session.lock`) uses. Note `flock` — what ferro's own
+/// file locks use — would *not* see these on every unix, so the probe must be `fcntl F_GETLK`: it reports
+/// the first conflicting lock's type, or `F_UNLCK` when nothing conflicts. Unknown answers fail open,
+/// mirroring the "unknown facts skip their check" rule in preflight: a probe failure must not block imports.
+// `l_type`/`l_whence` are `c_short` in the POSIX spec, but libc typedefs differ across unices (on macOS the
+// constants are already `i16`, making the cast a same-type no-op clippy flags; on other unices it is required).
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn posix_file_locked(path: &Path) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+    fl.l_type = libc::F_WRLCK as i16;
+    fl.l_whence = libc::SEEK_SET as i16;
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut fl) } != 0 {
+        return false;
+    }
+    fl.l_type != libc::F_UNLCK as i16
+}
+
+/// The running-instance probe for unix. POSIX copies never fail with sharing violations, so without this a
+/// world would be copied while the game is actively writing it. Minecraft holds a POSIX byte-range lock on
+/// each loaded world's `session.lock` (plus the root one in some layouts); probing exactly those files costs
+/// one open per world instead of doubling the opens of the copy itself, and they are the only files the game
+/// locks. (Launchers like Prism/MultiMC never locked files even on Windows — the sharer was always the game.)
+#[cfg(unix)]
+fn game_instance_running(game_dir: &Path) -> bool {
+    let mut candidates = vec![game_dir.join("session.lock")];
+    if let Ok(entries) = std::fs::read_dir(game_dir.join("saves")) {
+        for entry in entries.flatten() {
+            candidates.push(entry.path().join("session.lock"));
+        }
+    }
+    candidates.iter().any(|candidate| posix_file_locked(candidate))
+}
+
 fn is_sharing_violation(error: &anyhow::Error) -> bool {
     // ERROR_SHARING_VIOLATION (32) and ERROR_LOCK_VIOLATION (33): the source launcher or the game holds the file.
-    error
-        .chain()
-        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
-        .any(|io| matches!(io.raw_os_error(), Some(32 | 33)))
+    // (Matched only on Windows; these raw codes mean EPIPE/ERANGE on unix, where sharing violations do not
+    // exist — the `InstanceInUse` probe marker plays this role instead.)
+    #[cfg(windows)]
+    {
+        error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .any(|io| matches!(io.raw_os_error(), Some(32 | 33)))
+    }
+    #[cfg(unix)]
+    {
+        error.chain().any(|cause| cause.is::<InstanceInUse>())
+    }
 }
 
 fn friendly_import_error(error: anyhow::Error, sel: &ImportCandidate) -> anyhow::Error {
@@ -3076,6 +3360,17 @@ pub fn prepare_import(paths: &Paths, sel: &ImportCandidate, progress: &ProgressF
 
 fn prepare_import_inner(paths: &Paths, sel: &ImportCandidate, progress: &ProgressFn) -> Result<(Instance, Vec<String>)> {
     let mut parsed = parse_candidate(paths, sel, true)?;
+    // Refuse copying a live game directory before anything is created. unix-only: on Windows the copy itself
+    // fails with a sharing violation, which `friendly_import_error` phrases the same way.
+    #[cfg(unix)]
+    if let Some(game_dir) = &parsed.game_dir
+        && game_instance_running(game_dir)
+    {
+        return Err(anyhow::Error::new(InstanceInUse).context(format!(
+            "the game folder {} has a world in use",
+            display_path(game_dir)
+        )));
+    }
     remeasure_capped_approved_links(paths, &mut parsed, sel, progress);
     // Zip parsing already accounts for temporary extraction plus the destination copy; checking the destination
     // again here would count the same copy twice. Folder imports still need their final-copy check.
@@ -3086,7 +3381,7 @@ fn prepare_import_inner(paths: &Paths, sel: &ImportCandidate, progress: &Progres
     let _cleanup = parsed.cleanup;
     let mut config = parsed.config;
     let mut warnings = parsed.warnings;
-    sanitise_imported_memory(&mut config, &mut warnings, crate::win::total_memory_mb());
+    sanitise_imported_memory(&mut config, &mut warnings, crate::sys::total_memory_mb());
     warn_uninstallable_loader(&config, &mut warnings);
     let fallback = import_id_fallback(sel);
     let instance = instance::create_with_id_fallback(paths, config, fallback.as_deref())?;
@@ -3225,6 +3520,9 @@ mod tests {
     fn temp(name: &str) -> TestDir {
         let dir = std::env::temp_dir().join(format!("ferro-import-test-{name}-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
+        // Note these roots intentionally keep the plain `$TMPDIR` spelling (`/var/folders/…` on macOS, where
+        // `/var` is an OS-owned alias): the production reparse detection now treats such aliases as spelling,
+        // so the tests exercise exactly what a user-scanned path looks like.
         TestDir(dir)
     }
 
@@ -3259,13 +3557,36 @@ mod tests {
         assert_eq!(std::fs::read_to_string(instance.game_dir().join("options.txt")).unwrap(), "fov:80\n");
     }
 
+    /// The platform's reparse object: a junction on Windows, a symlink on POSIX. The import scanner treats both
+    /// as the same class of indirection, so either exercises the link policy.
+    #[cfg(windows)]
     fn junction(link: &Path, target: &Path) {
         let status = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).status().unwrap();
         assert!(status.success());
     }
 
+    #[cfg(unix)]
+    fn junction(link: &Path, target: &Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    /// Removes the link object itself (not its target): `remove_dir` for a Windows junction, `remove_file` for a
+    /// POSIX symlink, which is not a directory for unlink purposes.
+    fn remove_link(link: &Path) {
+        #[cfg(windows)]
+        std::fs::remove_dir(link).unwrap();
+        #[cfg(unix)]
+        std::fs::remove_file(link).unwrap();
+    }
+
+    #[cfg(windows)]
     fn file_link(link: &Path, target: &Path) {
         std::os::windows::fs::symlink_file(target, link).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn file_link(link: &Path, target: &Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
     }
 
     fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
@@ -3367,6 +3688,8 @@ mod tests {
         assert!(manifest.entries.iter().all(|e| !e.sha1.is_empty() && store_path(&paths, &e.sha1).exists()));
     }
 
+    // Windows-domain policy: import accepts a source root in short path form has no meaning on a platform without these path shapes.
+    #[cfg(windows)]
     #[test]
     fn import_accepts_a_source_root_in_short_path_form() {
         let dir = temp("short-root");
@@ -3401,6 +3724,7 @@ mod tests {
         assert_eq!(canonical_or_absolute(&through_link), final_link);
         assert_eq!(locate(&through_link), locate(&final_link));
 
+        #[cfg(windows)]
         if let Ok(short) = crate::fs::short_path_name(&real) {
             let through_short = short.join("missing");
             let final_short = canonical_real.join("missing");
@@ -4016,6 +4340,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(second.game_dir().join("saves/World/level.dat")).unwrap(), "world");
     }
 
+    // Windows-domain policy: drive roots don't exist on unix; the unix variant
+    // (`filesystem_root_links_are_refused_even_with_opt_in`) covers the `/` refusal.
+    #[cfg(windows)]
     #[test]
     fn drive_root_links_are_refused_even_with_opt_in() {
         let dir = temp("drive-root-link");
@@ -4274,9 +4601,14 @@ mod tests {
         assert!(!test_launcher_state(dir.join("unrelated/shared-game"), &known_roots));
 
         assert!(test_launcher_root_allowed(&dir));
-        assert!(!test_launcher_root_allowed(Path::new(r"C:\")));
-        if let Some(profile) = std::env::var_os("USERPROFILE") {
-            assert!(!test_launcher_root_allowed(Path::new(&profile)));
+        // Windows-domain policy: drive and profile roots. The POSIX equivalents (`/`, `$HOME`) are launcher-import
+        // stream 7 work; these paths mean nothing as roots on unix.
+        #[cfg(windows)]
+        {
+            assert!(!test_launcher_root_allowed(Path::new(r"C:\")));
+            if let Some(profile) = std::env::var_os("USERPROFILE") {
+                assert!(!test_launcher_root_allowed(Path::new(&profile)));
+            }
         }
     }
 
@@ -4708,10 +5040,21 @@ mod tests {
         let dir = temp("unsafe-boundaries");
         let ferro = dir.join("ferro");
         let destination = dir.join("destination");
-        assert!(test_forbidden_boundary(Path::new(r"C:\\"), None, None));
-        assert!(test_forbidden_boundary(Path::new(r"C:\Users"), None, None));
-        if let Some(profile) = std::env::var_os("USERPROFILE") {
-            assert!(test_forbidden_boundary(Path::new(&profile), None, None));
+        #[cfg(windows)]
+        {
+            assert!(test_forbidden_boundary(Path::new(r"C:\\"), None, None));
+            assert!(test_forbidden_boundary(Path::new(r"C:\Users"), None, None));
+            if let Some(profile) = std::env::var_os("USERPROFILE") {
+                assert!(test_forbidden_boundary(Path::new(&profile), None, None));
+            }
+        }
+        #[cfg(unix)]
+        {
+            assert!(test_forbidden_boundary(Path::new("/"), None, None));
+            assert!(test_forbidden_boundary(Path::new("/Users"), None, None));
+            if let Some(home) = std::env::var_os("HOME") {
+                assert!(test_forbidden_boundary(Path::new(&home), None, None));
+            }
         }
         assert!(test_forbidden_boundary(&dir, Some(&ferro), None));
         assert!(test_forbidden_boundary(&ferro, Some(&ferro), None));
@@ -4743,7 +5086,7 @@ mod tests {
         let mut found = detect(std::slice::from_ref(&source), None, &paths.root).unwrap();
         let mut selected = found.remove(0);
         selected.approve_detected_external_links();
-        std::fs::remove_dir(&docs).unwrap();
+        remove_link(&docs);
         junction(&docs, &second);
         junction(&source.join(".minecraft").join("added"), &first);
         let (instance, warnings) = prepare_import(&paths, &selected, &quiet_progress()).unwrap();
@@ -4977,6 +5320,8 @@ mod tests {
         assert!(measured.size <= 3, "{measured:?}");
     }
 
+    // Windows-domain policy: path keys use windows simple case folding has no meaning on a platform without these path shapes.
+    #[cfg(windows)]
     #[test]
     fn path_keys_use_windows_simple_case_folding() {
         assert_eq!(path_key(Path::new(r"C:\Game")), path_key(Path::new(r"c:\game")));
@@ -4986,6 +5331,8 @@ mod tests {
         assert_eq!(path_key(Path::new("C:/Game/Mods")), path_key(Path::new(r"C:\GAME\MODS")));
     }
 
+    // Windows-domain policy: path keys keep unpaired surrogates distinct has no meaning on a platform without these path shapes.
+    #[cfg(windows)]
     #[test]
     fn path_keys_keep_unpaired_surrogates_distinct() {
         use std::os::windows::ffi::OsStringExt;
@@ -4999,6 +5346,8 @@ mod tests {
         assert!(!path_within(&locate_final(&name(0xD801).join("mods")), &root));
     }
 
+    // Windows-domain policy: volume guid paths keep their volume prefix has no meaning on a platform without these path shapes.
+    #[cfg(windows)]
     #[test]
     fn volume_guid_paths_keep_their_volume_prefix() {
         let root = locate_final(Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\"));
@@ -5026,6 +5375,8 @@ mod tests {
         );
     }
 
+    // Windows-domain policy: windows system roots are refused external targets has no meaning on a platform without these path shapes.
+    #[cfg(windows)]
     #[test]
     fn windows_system_roots_are_refused_external_targets() {
         for root in system_root_paths() {
@@ -5204,6 +5555,8 @@ mod tests {
         assert!(ctx.boundary_roots.is_empty(), "{:?}", ctx.boundary_roots);
     }
 
+    // Windows-domain policy: the unix variant (`game_root_symlink_to_the_filesystem_root_is_refused`) covers `/`.
+    #[cfg(windows)]
     #[test]
     fn game_root_junction_to_a_drive_root_is_refused() {
         let dir = temp("game-root-drive");
@@ -5258,14 +5611,21 @@ mod tests {
 
     #[test]
     fn rollback_retries_then_deletes_in_place_and_names_leftovers() {
-        use std::os::windows::fs::OpenOptionsExt;
         let dir = temp("rollback-retry");
         let trash = dir.join(".trash");
         let partial = dir.join("partial");
         std::fs::create_dir_all(partial.join("sub")).unwrap();
         std::fs::write(partial.join("sub/held.txt"), "x").unwrap();
-        // No sharing at all: both the rename of the folder and deleting the file fail while this handle is open.
-        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(partial.join("sub/held.txt")).unwrap();
+        // The obstruction is platform-shaped but blocks the same two operations (renaming the folder aside and
+        // deleting it in place): Windows holds a file inside open with no sharing at all; POSIX has no share
+        // modes, so the folder itself is marked user-immutable instead.
+        #[cfg(windows)]
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(partial.join("sub/held.txt")).unwrap()
+        };
+        #[cfg(unix)]
+        let held = crate::testutil::HeldFile::hold(&partial);
         let err = rollback_dir(&trash, "partial", &partial, 2, Duration::from_millis(10)).unwrap_err();
         let message = format!("{err:#}");
         assert!(message.contains(&display_path(&partial)) && message.contains("delete that folder manually"), "{message}");
@@ -5275,6 +5635,10 @@ mod tests {
         rollback_dir(&trash, "partial", &partial, 2, Duration::from_millis(10)).unwrap();
     }
 
+    // Windows flavor of the running-instance test: the friendly "close it" error keys on
+    // ERROR_SHARING_VIOLATION surfacing mid-copy. unix never produces sharing violations, so its variant
+    // (further down) exercises the `session.lock` POSIX-lock probe instead; both expect the same message.
+    #[cfg(windows)]
     #[test]
     fn importing_a_running_instance_says_to_close_it() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -5294,11 +5658,220 @@ mod tests {
         assert!(!paths.instances().join("running").exists());
     }
 
+    // Windows-domain policy: user facing paths hide the verbatim prefix has no meaning on a platform without these path shapes.
+    #[cfg(windows)]
     #[test]
     fn user_facing_paths_hide_the_verbatim_prefix() {
         assert_eq!(display_path(Path::new(r"\\?\C:\Games\mc")), r"C:\Games\mc");
         assert_eq!(display_path(Path::new(r"\\?\UNC\server\share\mc")), r"\\server\share\mc");
         assert_eq!(display_path(Path::new(r"D:\plain")), r"D:\plain");
         assert_eq!(display_path(Path::new(r"D:\mixed/separators\mc")), r"D:\mixed\separators\mc");
+    }
+
+    // -------------------------------------------------------------------------------------------------------
+    // unix variants of the Windows-domain policy tests above (port stream 7)
+
+    #[cfg(unix)]
+    #[test]
+    fn path_keys_use_normalization_aware_case_folding() {
+        // Same name, different case: one key, because APFS is case-insensitive (and the key must stay correct
+        // even on case-sensitive volumes, where folding only ever merges names the user means as the same
+        // launcher data — never files both present at once, since the scan resolves what is really there).
+        assert_eq!(path_key(Path::new("/Game/Mods")), path_key(Path::new("/game/mods")));
+        // NFC vs NFD spellings of the same name are the same file on APFS.
+        let nfc = "/tmp/\u{00fc}nion"; // ü as U+00FC
+        let nfd = "/tmp/u\u{0308}nion"; // ü as u + combining diaeresis
+        assert_eq!(path_key(Path::new(nfc)), path_key(Path::new(nfd)));
+        // Simple-case-fold shape: ß must not expand to ss.
+        assert_ne!(path_key(Path::new("/ß")), path_key(Path::new("/ss")));
+        // Distinct names keep distinct keys.
+        assert_ne!(path_key(Path::new("/a.jar")), path_key(Path::new("/b.jar")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_keys_keep_invalid_utf8_names_distinct() {
+        use std::os::unix::ffi::OsStringExt;
+        let name = |byte: u8| {
+            let mut bytes = b"/x/".to_vec();
+            bytes.extend_from_slice(&[0xff, byte]);
+            PathBuf::from(std::ffi::OsString::from_vec(bytes))
+        };
+        // Two names differing only in the invalid byte must not collapse to one lossy key.
+        assert_ne!(path_key(&name(1)), path_key(&name(2)));
+        // The valid spans around the invalid byte still fold case.
+        let lower = PathBuf::from(std::ffi::OsString::from_vec(b"/x/\xffabc".to_vec()));
+        let upper = PathBuf::from(std::ffi::OsString::from_vec(b"/x/\xffABC".to_vec()));
+        assert_eq!(path_key(&lower), path_key(&upper));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn filesystem_root_links_are_refused_even_with_opt_in() {
+        let dir = temp("fs-root-link");
+        let paths = Paths { root: dir.join("ferro") };
+        let source = dir.join("source");
+        write_prism_instance(&source, "Root Link");
+        junction(&source.join(".minecraft").join("root"), Path::new("/"));
+        let mut found = detect(std::slice::from_ref(&source), None, &paths.root).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].external_links.iter().any(|l| l.refused), "{:?}", found[0].external_links);
+        let mut selected = found.remove(0);
+        selected.approve_detected_external_links();
+        let (instance, warnings) = prepare_import(&paths, &selected, &quiet_progress()).unwrap();
+        assert!(!instance.game_dir().join("root").exists());
+        assert!(warnings.iter().any(|w| w.contains("refusing to follow") && w.contains("filesystem root")), "{warnings:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn game_root_symlink_to_the_filesystem_root_is_refused() {
+        let dir = temp("game-root-fs");
+        let paths = Paths { root: dir.join("ferro") };
+        let source = dir.join("source");
+        write_prism_instance(&source, "Filesystem Root");
+        std::fs::remove_dir(source.join(".minecraft")).unwrap();
+        junction(&source.join(".minecraft"), Path::new("/"));
+
+        let mut found = detect(std::slice::from_ref(&source), None, &paths.root).unwrap();
+        let links = &found[0].external_links;
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert!(links[0].refused);
+        assert_eq!(links[0].size, 0);
+        let mut selected = found.remove(0);
+        selected.approve_detected_external_links();
+        let (instance, warnings) = prepare_import(&paths, &selected, &quiet_progress()).unwrap();
+        assert!(std::fs::read_dir(instance.game_dir()).map_or(true, |mut r| r.next().is_none()), "nothing may be copied from the filesystem root");
+        assert!(warnings.iter().any(|w| w.contains("filesystem root") && w.contains("settings only")), "{warnings:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_system_and_user_roots_are_refused_external_targets() {
+        for root in system_root_paths() {
+            assert!(forbidden_target_reason(&root, None, None, None).is_some(), "{}", root.path().display());
+        }
+        assert_eq!(
+            forbidden_target_reason(&locate(Path::new("/")), None, None, None).as_deref(),
+            Some("the filesystem root")
+        );
+        assert_eq!(
+            forbidden_target_reason(&locate(Path::new("/Users")), None, None, None).as_deref(),
+            Some("the shared Users directory")
+        );
+        assert!(test_forbidden_boundary(Path::new("/"), None, None));
+        assert!(test_forbidden_boundary(Path::new("/Users"), None, None));
+        // Not forbidden: ordinary user folders and *descendants* of the sensitive roots.
+        let dir = temp("unix-roots-ordinary");
+        assert!(!test_forbidden_boundary(dir.join("ordinary"), None, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn volume_keys_follow_the_filesystem_device() {
+        // Everything under one mount shares a key; the key is shaped from st_dev, not a constant, so a second
+        // filesystem would differ. `/` always exists, which exercises the fallback-free path.
+        let root_key = volume_key(&locate(Path::new("/")));
+        assert!(root_key.starts_with("dev:"), "{root_key}");
+        assert_ne!(root_key, "dev:?");
+        let tmp = temp("volume-key");
+        assert_eq!(volume_key(&locate(tmp.as_ref())), volume_key(&locate(&tmp.join("sub/dir"))),
+            "a not-yet-existing tail resolves to its deepest existing ancestor's device");
+        assert_eq!(volume_key(&locate(Path::new("/"))), volume_key(&locate(Path::new("/System"))),
+            "the boot volume root and /System share a device on every supported macOS layout");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn os_aliases_are_spelling_not_indirection() {
+        // macOS ships /var -> /private/var. A scan root spelled through the alias must scan as a plain
+        // directory: no external links, no reparse boundary. This is what makes the plain `$TMPDIR` spelling
+        // (`/var/folders/…`) behave like the canonical one.
+        if !is_os_alias(Path::new("/var")) {
+            return; // not macOS-like: the test's premise doesn't hold
+        }
+        let uncanonical = std::env::temp_dir();
+        assert!(uncanonical.starts_with("/var/") || !uncanonical.starts_with("/private/"), "test premise: $TMPDIR is alias-spelled, got {uncanonical:?}");
+        let dir = uncanonical.join(format!("ferro-alias-test-{}", uuid::Uuid::new_v4().simple()));
+        let source = dir.join("source");
+        write_prism_instance(&source, "Aliased");
+        std::fs::write(source.join(".minecraft/options.txt"), "fov:80\n").unwrap();
+        let paths = Paths { root: dir.join("ferro") };
+
+        let found = detect(std::slice::from_ref(&source), None, &paths.root).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].external_links.is_empty(), "alias spellings are not links: {:?}", found[0].external_links);
+        assert!(!uses_reparse_path(&source.join(".minecraft"), &locate(&source.join(".minecraft"))),
+            "an ordinary alias-spelled game root must not count as a reparse path");
+        // A user symlink inside that tree still counts as indirection.
+        junction(&source.join(".minecraft").join("linked"), &dir.join("elsewhere"));
+        assert!(uses_reparse_path(&source.join(".minecraft").join("linked"), &locate(&dir.join("elsewhere"))),
+            "user symlinks are still reparse points");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// unix variant: the game (or anything using java-style POSIX byte-range locking) holding
+    /// `session.lock` refuses the import with the same friendly message Windows' sharing violation produces.
+    /// The lock is held by a spawned copy of this test binary because POSIX locks are per-process: a lock
+    /// taken by this process would not conflict with its own probe.
+    #[cfg(unix)]
+    #[test]
+    fn importing_a_running_instance_says_to_close_it() {
+        let dir = temp("running-instance-unix");
+        let paths = Paths { root: dir.join("ferro") };
+        let source = dir.join("source");
+        write_prism_instance(&source, "Running");
+        let lock_file = source.join(".minecraft/saves/World/session.lock");
+        std::fs::create_dir_all(lock_file.parent().unwrap()).unwrap();
+        std::fs::write(&lock_file, "lock").unwrap();
+        let ready = dir.join("lock-ready");
+        let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["launcher_import::tests::posix_session_lock_holder", "--ignored", "--nocapture"])
+            .env("FERRO_SESSION_LOCK", &lock_file)
+            .env("FERRO_SESSION_LOCK_READY", &ready)
+            .spawn()
+            .expect("spawn the lock holder copy of the test binary");
+        for _ in 0..100 {
+            if ready.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ready.exists(), "the lock holder never signalled readiness");
+
+        // Sanity: the probe itself sees the held lock, and not the absence of one.
+        assert!(posix_file_locked(&lock_file));
+        let found = detect(std::slice::from_ref(&source), None, &paths.root).unwrap();
+        let err = prepare_import(&paths, &found[0], &quiet_progress()).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("close Prism Launcher and the instance \"Running\""), "{message}");
+        assert!(message.contains("try again"), "{message}");
+        assert!(!paths.instances().join("running").exists());
+        holder.kill().unwrap();
+        let _ = holder.wait();
+
+        // Once the game exits the same import succeeds.
+        assert!(!posix_file_locked(&lock_file));
+        let found = detect(std::slice::from_ref(&source), None, &paths.root).unwrap();
+        let (instance, _) = prepare_import(&paths, &found[0], &quiet_progress()).unwrap();
+        assert_eq!(std::fs::read_to_string(instance.game_dir().join("saves/World/session.lock")).unwrap(), "lock");
+    }
+
+    /// Helper entry point for the running-instance test: takes a POSIX byte-range write lock on
+    /// `FERRO_SESSION_LOCK` the way java's `FileChannel.lock()` does, signals readiness, then sleeps.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "lock-holder child; only runs as a spawned subprocess"]
+    #[allow(clippy::unnecessary_cast)] // see posix_file_locked: the i16 cast is required on some unices
+    fn posix_session_lock_holder() {
+        use std::os::unix::io::AsRawFd;
+        let (Some(path), Some(ready)) = (std::env::var_os("FERRO_SESSION_LOCK"), std::env::var_os("FERRO_SESSION_LOCK_READY")) else { return };
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+        fl.l_type = libc::F_WRLCK as i16;
+        fl.l_whence = libc::SEEK_SET as i16;
+        assert_eq!(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &fl) }, 0, "the holder must acquire the lock");
+        std::fs::write(&ready, "").unwrap();
+        std::thread::sleep(Duration::from_secs(60));
     }
 }

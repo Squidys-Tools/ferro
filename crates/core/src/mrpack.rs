@@ -105,11 +105,16 @@ impl Default for ExportOptions {
 /// A path inside the game directory. Rejects absolute paths, drive letters and `..`, so a pack can't write
 /// anywhere outside its instance.
 pub fn safe_relative(path: &str) -> Option<PathBuf> {
+    // These paths are data from a modpack or launcher config, not host input: they are separator-agnostic, so a
+    // backslash means a separator on every platform (exactly what Windows parsing already does). Without that,
+    // `mods\..\evil` is a single harmless-looking component on POSIX and the traversal check below never sees
+    // the `..`.
     if path.contains(':') {
         return None;
     }
+    let normalized = path.replace('\\', "/");
     let mut out = PathBuf::new();
-    for c in Path::new(path).components() {
+    for c in Path::new(&normalized).components() {
         match c {
             Component::Normal(s) => out.push(s),
             Component::CurDir => {}
@@ -420,17 +425,14 @@ fn cleanup_backup(backup_dir: &Path, journal_path: &Path) -> Result<()> {
 }
 
 pub(crate) struct InstanceOperationLock {
-    _file: std::fs::File,
+    _file: crate::filelock::FileLock,
 }
 
 pub(crate) fn try_lock_instance_operation(instance_dir: &Path) -> Result<Option<InstanceOperationLock>> {
-    use std::os::windows::fs::OpenOptionsExt;
     let path = instance_dir.join(OPERATION_LOCK_FILE);
-    match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(&path) {
-        Ok(file) => Ok(Some(InstanceOperationLock { _file: file })),
-        Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("opening {}", path.display())),
-    }
+    crate::filelock::try_lock_file(&path)
+        .map(|lock| lock.map(|lock| InstanceOperationLock { _file: lock }))
+        .with_context(|| format!("opening {}", path.display()))
 }
 
 pub(crate) fn lock_instance_operation(instance: &Instance) -> Result<InstanceOperationLock> {
@@ -1321,12 +1323,7 @@ mod tests {
         let touched = HashSet::from(["mods/old.jar".to_string(), "mods/new.jar".to_string()]);
         let backup = UpdateBackup::create(&inst, &touched).unwrap();
         std::fs::write(mods.join("old.jar"), "locked replacement").unwrap();
-        use std::os::windows::fs::OpenOptionsExt;
-        let locked = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .open(mods.join("old.jar"))
-            .unwrap();
+        let locked = crate::testutil::HeldFile::hold(&mods.join("old.jar"));
         let err = backup.rollback().unwrap_err();
         let text = format!("{err:#}");
         assert!(text.contains("rollback did not fully restore"), "{text}");

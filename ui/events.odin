@@ -7,7 +7,6 @@ import "core:encoding/json"
 import "core:fmt"
 import vmem "core:mem/virtual"
 import "core:strings"
-import win "core:sys/windows"
 
 Import_External_Link :: struct {
 	path, target: string,
@@ -886,7 +885,7 @@ handle_event :: proc(e: json.Object) {
 		case .Hide:
 			enter_game_mode()
 		case .Exit:
-			win.PostQuitMessage(0)
+			platform_exit()
 		}
 	case "game_exited":
 		code := e["code"]

@@ -6,8 +6,21 @@ license.workspace = true
 
 [lib]
 name = "ferro"
-crate-type = ["cdylib"]
+# `rlib` alongside the cdylib so integration tests can link the same code the dylib exports; the shipped
+# artifact is unchanged (`ferro.dll`/`libferro.dylib`).
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 ferro-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2.191"
+
+[dev-dependencies]
+serde_json.workspace = true

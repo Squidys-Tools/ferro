@@ -20,7 +20,8 @@ pub struct InstanceChanges {
     pub loader: Option<LoaderChoice>,
     pub memory_min_mb: Option<u32>,
     pub memory_max_mb: Option<u32>,
-    /// Path to `javaw.exe`; an empty string goes back to the Mojang runtime.
+    /// Path to the java executable (`javaw.exe` on Windows, `java` elsewhere); an empty string goes back to
+    /// the Mojang runtime.
     pub java_path: Option<String>,
     /// Extra JVM arguments, separated by whitespace.
     pub jvm_args: Option<String>,
@@ -80,13 +81,17 @@ pub fn apply_local(mut config: InstanceConfig, changes: &InstanceChanges, total_
             "" => None,
             p => {
                 let p = PathBuf::from(p);
-                let file_name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-                if !p.is_file() || !(file_name == "javaw.exe" || file_name == "java.exe") {
-                    bail!("{} is not a java.exe or javaw.exe", p.display());
+                // The probe spawns the java binary, so it only runs when the path actually changes;
+                // otherwise every settings save would pay a JVM startup. Hand-edited configs that store a
+                // dead path are still caught by the pre-launch checks, which is the existing safety net.
+                // validate_custom_java checks the name, existence, the javaw sibling pair on Windows and
+                // probes the binary, so no separate executable check is needed here.
+                let unchanged = java.path.as_ref().is_some_and(|current| current == &p);
+                if unchanged {
+                    Some(p)
+                } else {
+                    Some(crate::java_manage::validate_custom_java(&p)?)
                 }
-                // javaw has no console window; prefer it when it sits next to java.exe.
-                let javaw = p.with_file_name("javaw.exe");
-                Some(if javaw.is_file() { javaw } else { p })
             }
         };
     }

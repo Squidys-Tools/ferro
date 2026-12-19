@@ -18,7 +18,7 @@ mod ui_control;
 #[derive(Parser)]
 #[command(name = "ferro", version, about = "A fast, light Minecraft launcher")]
 struct Cli {
-    /// Data directory (defaults to %APPDATA%\ferro, or FERRO_HOME).
+    /// Data directory (defaults to %APPDATA%\ferro on Windows, ~/Library/Application Support/ferro elsewhere, or FERRO_HOME).
     #[arg(long, global = true)]
     root: Option<PathBuf>,
     #[command(subcommand)]
@@ -173,7 +173,7 @@ enum Cmd {
         memory_max: Option<u32>,
         #[arg(long)]
         memory_min: Option<u32>,
-        /// Path to javaw.exe, or "" for the bundled Mojang runtime.
+        /// Path to the java executable, or "" for the bundled Mojang runtime.
         #[arg(long)]
         java: Option<String>,
         /// Extra JVM arguments, e.g. "-XX:+UseZGC".
@@ -649,7 +649,8 @@ async fn main() -> Result<()> {
         }
         Cmd::Create { name, mc, loader, loader_version } => {
             let i = core.create_instance(&name, &mc, loader.kind(), loader_version).await?;
-            println!("created `{}` ({} {:?}) at {}", i.id, i.config.minecraft, i.config.loader, i.dir.display());
+            let loader = i.config.loader.kind_and_version().map_or("vanilla".to_string(), |(k, v)| format!("{} {v}", k.as_str()));
+            println!("created `{}` ({} {loader}) at {}", i.id, i.config.minecraft, i.dir.display());
         }
         Cmd::Update { command } => {
             let core = Arc::new(core);
@@ -978,6 +979,9 @@ mod tests {
         }
     }
 
+    // Windows-domain display: separator normalization and verbatim-prefix stripping only apply on Windows,
+    // where `\` is a separator. On unix these spellings are literal file names and must display unchanged.
+    #[cfg(windows)]
     #[test]
     fn import_list_normalises_windows_separators_and_lists_external_links() {
         let mut candidate = import_candidate(r"C:\launchers\prism/instances/Modded");
@@ -1003,5 +1007,22 @@ mod tests {
         assert!(!lines[0].contains("prism/instances"), "{}", lines[0]);
         assert_eq!(lines[1], r"  external link (approval needed): saves\shared -> C:\shared\saves (>= 2.0 KB)");
         assert_eq!(lines[2], r"  external link (refused): drive -> C:\ (0.0 KB)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_list_displays_unix_paths_unmodified() {
+        let mut candidate = import_candidate("/Users/someone/Library/Application Support/PrismLauncher/instances/Modded");
+        candidate.external_links = vec![ImportExternalLink {
+            path: "saves/shared".into(),
+            target: PathBuf::from("/Volumes/Data/shared/saves"),
+            size: 2048,
+            size_capped: true,
+            refused: false,
+        }];
+
+        let lines = import_candidate_lines(&candidate);
+        assert!(lines[0].ends_with("/Users/someone/Library/Application Support/PrismLauncher/instances/Modded"), "{}", lines[0]);
+        assert_eq!(lines[1], "  external link (approval needed): saves/shared -> /Volumes/Data/shared/saves (>= 2.0 KB)");
     }
 }

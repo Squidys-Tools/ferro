@@ -1,252 +1,27 @@
 package ferro_ui
 
+// Win32 windowing: the window procedure, message loop, tray icon, file dialogs, chrome hit-testing and
+// everything else that is genuinely Windows-only. The shared app state lives in app.odin; small platform
+// services used by shared code are in platform_windows.odin.
+
 import "base:runtime"
-import "core:path/filepath"
 import "core:strings"
 import win "core:sys/windows"
-import "core:time"
-
-App :: struct {
-	hwnd:            win.HWND,
-	gfx:             Gfx,
-	fonts:           Fonts,
-	theme:           Theme,
-	themes_dir:      string,
-	theme_names:     []string,
-	theme_watch:     win.HANDLE,
-	theme_file:      string,
-	core:            Core,
-	core_error:      string,
-	dirty:           bool,
-	page:            Page,
-	history:         [dynamic]Page,
-	tab:             Tab,
-	menu:            Menu,
-	menu_anchor:     Rect,
-	section:         Section,
-	status:          string,
-	status_queue:    [dynamic]Queued_Status,
-	status_warning:  bool, // the current status toast is a warning (something partly failed), not a success
-	status_at:       time.Tick,
-	error:           string,
-	error_log:       string, // instance whose crash the error toast is about ("View log")
-	logs:            Log_View,
-	saves:           Saves_View,
-	servers:         Servers_View,
-	server_name:     Text_Field,
-	server_address:  Text_Field,
-	thumbs:          Thumbs,
-	root_dir:        string,
-	version:         string,
-	demo:            bool, // the core runs on generated demo data (`ferro demo`)
-	curseforge:      bool, // this build (or config) has a CurseForge API key, or runs on demo data
-	check_updates:   bool,
-	update:          Update_View,
-	// window chrome: the top bar doubles as the title bar, except over these rects
-	chrome_hot:      [dynamic]Rect,
-	topbar_h:        f32,
-	tracking_mouse:  bool,
-	// instances and accounts
-	instances:       [dynamic]Instance,
-	instances_store: Store,
-	selected:        int,
-	pending_select:  string,
-	accounts:        [dynamic]Account,
-	accounts_store:  Store,
-	default_account: string,
-	versions:        [dynamic]string,
-	versions_store:  Store,
-	launch:          Launch,
-	// new instance dialog and the instances page
-	new_name:        Text_Field,
-	version_index:   int,
-	loader_index:    int,
-	new_step:        int,
-	new_type:        New_Type,
-	instances_filter: int,
-	instances_group: string,
-	instances_sort: Instance_Sort,
-	instances_search: Text_Field,
-	content_search:  Text_Field,
-	import_path:     string,
-	import_candidates: [dynamic]Import_Candidate,
-	import_store:    Store,
-	import_request:  u64,
-	import_loading:  bool,
-	import_extra:    string,
-	duplicate_worlds: bool,
-	// settings page
-	offline_name:    Text_Field,
-	skins:           Skins_View,
-	skin_art:        Skin_Art,
-	skin_name:       Text_Field,
-	skin_account:    string,
-	device_code:     string,
-	device_uri:      string,
-	msa_request:     u64,
-	msa_cancel:      u64,
-	msa:             bool, // this build/config has a Microsoft application id (demo data uses a fake one)
-	offline_allowed: bool, // a currently stored Microsoft account has verified Minecraft ownership
-	on_launch:       On_Launch,
-	config_loaded:   bool,
-	// content and Modrinth
-	content:         [dynamic]Content_Entry,
-	content_store:   Store,
-	content_for:     string,
-	updates:         [dynamic]Update_Info,
-	updates_store:   Store,
-	updates_checked: bool,
-	modpack_update:  Modpack_Update,
-	modpack_store:   Store,
-	modpack_checked: bool,
-	modpack_for:     string,
-	export_configs:  bool,
-	export_local:    bool,
-	hits:            [dynamic]Hit,
-	hits_store:      Store,
-	hits_total:      int,
-	search_field:    Text_Field,
-	browse_kind:     int,
-	browse_source:   int, // index into BROWSE_SOURCES
-	browse_target:   string,
-	search_req:      u64,
-	search_key:      string,
-	search_loading:  bool,
-	op:              Operation,
-	op_label:        string,
-	op_project:      string,
-	op_stage:        string,
-	icons:           Icons,
-	dialog:          Dialog,
-	blocked:         Blocked_Files,
-	diag:            Diagnostics_View,
-	clean_result:    string,
-	form:            Instance_Form,
-	// Java runtimes and detected installations
-	java_runtimes:   [dynamic]Java_Runtime,
-	java_installs:   [dynamic]Java_Install,
-	java_store:      Store,
-	java_loaded:     bool,
-	java_request:    u64,
-	// game mode
-	game_mode:       bool,
-	images:          Images,
-	editor:          Editor,
-	animation_ms:    int,
-	motion:          bool, // Windows "show animations" setting
-	transition:      Transition,
-}
-
-app: App
-
 
 TRAY_MESSAGE :: win.WM_APP + 1
+DROP_TEST_MESSAGE :: win.WM_APP + 2
+CONTROL_MESSAGE :: win.WM_APP + 3
 WVR_VALIDRECTS :: 0x0400
 
-replace :: proc(dst: ^string, src: string) {
-	delete(dst^)
-	dst^ = strings.clone(src)
+// Shown under the version in Settings; the label is part of the platform because the port targets one OS each.
+PLATFORM_LABEL :: "Windows"
+
+app_hwnd :: proc() -> win.HWND {
+	return win.HWND(app.hwnd)
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-// Theme
-
-// Switches to a theme by id: the built-in `ferro-dark`, or `<themes_dir>/<id>.json`. A file that can't be read
-// keeps the current theme (editors often save in several partial writes).
-apply_theme :: proc(name: string) -> bool {
-	theme: Theme
-	if name == "" || name == DEFAULT_THEME_ID {
-		theme = default_theme()
-	} else {
-		path, _ := filepath.join({app.themes_dir, concat({name, ".json"})}, context.temp_allocator)
-		loaded, ok := theme_load(path)
-		if !ok {
-			return false
-		}
-		theme = loaded
-	}
-	set_theme(theme)
-	id := name if name != "" else DEFAULT_THEME_ID
-	if id != app.theme_file {replace(&app.theme_file, id)}
-	app.dirty = true
-	return true
-}
-
-// Swaps in a built theme. Fonts are rebaked only when they changed (the editor rebuilds on every edit).
-set_theme :: proc(theme: Theme) {
-	fonts_changed := theme.font_family != app.theme.font_family || theme.title_family != app.theme.title_family || theme.mono_family != app.theme.mono_family || theme.font_size != app.theme.font_size || theme.title_size != app.theme.title_size || app.fonts.body.height == 0
-	images_changed := false
-	for st, slot in theme.slots {
-		if st.image != app.theme.slots[slot].image {images_changed = true}
-	}
-	theme_destroy(&app.theme)
-	app.theme = theme
-	if fonts_changed {rebake_fonts()}
-	if images_changed {images_reset()}
-	apply_title_bar()
-	app.dirty = true
-}
-
-// Applies and remembers a theme the user picked.
-choose_theme :: proc(id: string) {
-	if apply_theme(id) {
-		send(struct {op, theme: string} {"set_config", app.theme_file})
-	} else {
-		replace(&app.error, concat({"Theme `", id, "` couldn't be read; keeping ", app.theme.name}))
-	}
-}
-
-// The window has no system title bar (the top bar replaces it); the frame border follows the theme.
-apply_title_bar :: proc() {
-	dark := win.BOOL(true)
-	win.DwmSetWindowAttribute(app.hwnd, 20, &dark, size_of(dark)) // DWMWA_USE_IMMERSIVE_DARK_MODE
-	border := colorref(app.theme.colors.border)
-	win.DwmSetWindowAttribute(app.hwnd, 34, &border, size_of(border)) // DWMWA_BORDER_COLOR
-}
-
-// Thickness of the invisible resize frame (also how far a maximised window hangs off-screen).
-frame_thickness :: proc(hwnd: win.HWND) -> i32 {
-	dpi := win.GetDpiForWindow(hwnd)
-	return win.GetSystemMetricsForDpi(win.SM_CYFRAME, dpi) + win.GetSystemMetricsForDpi(win.SM_CXPADDEDBORDER, dpi)
-}
-
-colorref :: proc(c: Color) -> u32 {
-	return u32(c.r * 255) | u32(c.g * 255) << 8 | u32(c.b * 255) << 16
-}
-
-// Called when the core says where theme files live: list them and watch the folder for edits.
-set_themes_dir :: proc(dir: string) {
-	if dir == app.themes_dir {
-		return
-	}
-	replace(&app.themes_dir, dir)
-	refresh_theme_list()
-	if app.theme_watch == nil {
-		app.theme_watch = win.FindFirstChangeNotificationW((^u16)(rawptr(win.utf8_to_wstring(dir))), false, win.FILE_NOTIFY_CHANGE_LAST_WRITE | win.FILE_NOTIFY_CHANGE_FILE_NAME)
-		if app.theme_watch == win.INVALID_HANDLE_VALUE {app.theme_watch = nil}
-	}
-}
-
-refresh_theme_list :: proc() {
-	for n in app.theme_names {delete(n)}
-	delete(app.theme_names)
-	app.theme_names = theme_list(app.themes_dir)
-}
-
-// Bakes the font atlas and uploads it; the CPU copy is freed straight away since only the GPU needs it.
-rebake_fonts :: proc() {
-	if app.gfx.device == nil {
-		return
-	}
-	fonts, ok := fonts_bake(app.theme, ui.scale)
-	if !ok {
-		return
-	}
-	gfx_set_atlas(&app.gfx, fonts.pixels, u32(fonts.atlas_size), u32(fonts.atlas_size))
-	delete(fonts.pixels)
-	fonts.pixels = nil
-	app.fonts = fonts
-	perf_font_baked(fonts.atlas_size)
+gfx_target :: proc() -> rawptr {
+	return app.hwnd
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -264,7 +39,7 @@ file_dialog :: proc(save: bool, default_name := "", filter := "Modrinth modpack 
 	filter_w := win.utf8_to_wstring(filter, context.temp_allocator)
 	ofn := win.OPENFILENAMEW {
 		lStructSize = size_of(win.OPENFILENAMEW),
-		hwndOwner   = app.hwnd,
+		hwndOwner   = app_hwnd(),
 		lpstrFilter = filter_w,
 		lpstrFile   = &buf[0],
 		nMaxFile    = len(buf),
@@ -288,7 +63,7 @@ folder_dialog :: proc() -> (path: string, ok: bool) {
 	display: [1024]u16
 	title := win.utf8_to_wstring("Choose a launcher instance or instances folder", context.temp_allocator)
 	info := win.BROWSEINFOW {
-		hwndOwner = app.hwnd,
+		hwndOwner = app_hwnd(),
 		pszDisplayName = &display[0],
 		lpszTitle = title,
 		ulFlags = win.BIF_RETURNONLYFSDIRS | win.BIF_NEWDIALOGSTYLE,
@@ -307,8 +82,7 @@ folder_dialog :: proc() -> (path: string, ok: bool) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Game mode: while the game runs, the launcher gives back its window, GPU device and caches, keeping only the
-// core (to notice the game exiting) and a tray icon.
+// Tray icon and game-mode hooks
 
 app_icon :: proc(instance: win.HINSTANCE, cx, cy: win.INT) -> win.HICON {
 	return win.HICON(win.LoadImageW(instance, cstring16(win.MAKEINTRESOURCEW(101)), win.IMAGE_ICON, cx, cy, win.LR_DEFAULTCOLOR | win.LR_SHARED))
@@ -318,7 +92,7 @@ tray_icon :: proc(add: bool) {
 	instance := win.HINSTANCE(win.GetModuleHandleW(nil))
 	nid := win.NOTIFYICONDATAW {
 		cbSize           = size_of(win.NOTIFYICONDATAW),
-		hWnd             = app.hwnd,
+		hWnd             = app_hwnd(),
 		uID              = 1,
 		uFlags           = win.NIF_MESSAGE | win.NIF_ICON | win.NIF_TIP,
 		uCallbackMessage = TRAY_MESSAGE,
@@ -329,41 +103,27 @@ tray_icon :: proc(add: bool) {
 	win.Shell_NotifyIconW(win.NIM_ADD if add else win.NIM_DELETE, &nid)
 }
 
-enter_game_mode :: proc() {
-	if app.game_mode {
-		return
-	}
-	app.game_mode = true
-	// No frames run while hidden, so a request waiting on one would never be answered.
-	if control.stage != .Idle {control_fail("the window was hidden because the game started")}
-	win.ShowWindow(app.hwnd, win.SW_HIDE)
-	gfx_shutdown(&app.gfx)
-	icons_reset()
-	thumbs_reset()
-	skin_art_reset()
-	images_reset()
+platform_game_mode_enter :: proc() {
+	win.ShowWindow(app_hwnd(), win.SW_HIDE)
 	tray_icon(true)
-	free_all(context.temp_allocator)
 	// Hand the now-unused pages back to Windows right away.
 	win.SetProcessWorkingSetSizeEx(win.GetCurrentProcess(), ~uint(0), ~uint(0), 0)
 }
 
-leave_game_mode :: proc() {
-	if !app.game_mode {
-		return
-	}
-	app.game_mode = false
+// Called by the shared leave_game_mode once the GPU device and fonts are back.
+platform_game_mode_show :: proc() {
 	tray_icon(false)
-	if !gfx_init(&app.gfx, app.hwnd) {
-		replace(&app.core_error, "Direct3D 11 could not be restarted")
-	}
 	rc: win.RECT
-	win.GetClientRect(app.hwnd, &rc)
+	win.GetClientRect(app_hwnd(), &rc)
 	gfx_resize(&app.gfx, u32(rc.right - rc.left), u32(rc.bottom - rc.top))
-	rebake_fonts()
-	win.ShowWindow(app.hwnd, win.SW_SHOW)
-	win.SetForegroundWindow(app.hwnd)
-	app.dirty = true
+	win.ShowWindow(app_hwnd(), win.SW_SHOW)
+	win.SetForegroundWindow(app_hwnd())
+}
+
+// Thickness of the invisible resize frame (also how far a maximised window hangs off-screen).
+frame_thickness :: proc(hwnd: win.HWND) -> i32 {
+	dpi := win.GetDpiForWindow(hwnd)
+	return win.GetSystemMetricsForDpi(win.SM_CYFRAME, dpi) + win.GetSystemMetricsForDpi(win.SM_CXPADDEDBORDER, dpi)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -449,10 +209,7 @@ wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lp
 		run_drop_test_hook()
 		return 0
 	case win.WM_TIMER:
-		// The status-toast timer fires once; the log poll timer repeats until the Logs tab stops it.
-		if wparam != LOG_POLL_TIMER {win.KillTimer(hwnd, uintptr(wparam))}
-		advance_status_queue()
-		app.dirty = true
+		timer_fired(u64(wparam))
 		return 0
 	case win.WM_LBUTTONDOWN, win.WM_LBUTTONDBLCLK:
 		win.SetCapture(hwnd)
@@ -501,16 +258,16 @@ wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lp
 		app.dirty = true
 		return 0
 	case win.WM_SYSKEYDOWN:
-		keyboard_key(wparam, true)
+		keyboard_key(u32(wparam), true)
 		// Ctrl+Alt+A always gets back to the built-in theme, whatever a custom theme did.
 		if wparam == 'A' && (ui.ctrl_down || win.GetKeyState(win.VK_CONTROL) < 0) {
 			choose_theme(DEFAULT_THEME_ID)
 			return 0
 		}
 	case win.WM_KEYDOWN:
-		keyboard_key(wparam, true)
+		keyboard_key(u32(wparam), true)
 	case win.WM_KEYUP, win.WM_SYSKEYUP:
-		keyboard_key(wparam, false)
+		keyboard_key(u32(wparam), false)
 	case TRAY_MESSAGE:
 		switch win.LOWORD(lparam) {
 		case win.WM_LBUTTONUP, win.WM_LBUTTONDBLCLK, win.WM_RBUTTONUP:
@@ -552,14 +309,15 @@ main :: proc() {
 		hIconSm       = app_icon(instance, win.GetSystemMetrics(win.SM_CXSMICON), win.GetSystemMetrics(win.SM_CYSMICON)),
 	}
 	win.RegisterClassExW(&wc)
-	app.hwnd = win.CreateWindowExW(0, class_name, win.L("ferro"), win.WS_OVERLAPPEDWINDOW, win.CW_USEDEFAULT, win.CW_USEDEFAULT, 1100, 720, nil, nil, instance, nil)
+	hwnd := win.CreateWindowExW(0, class_name, win.L("ferro"), win.WS_OVERLAPPEDWINDOW, win.CW_USEDEFAULT, win.CW_USEDEFAULT, 1100, 720, nil, nil, instance, nil)
+	app.hwnd = rawptr(hwnd)
 	perf_event("window_created")
-	win.DragAcceptFiles(app.hwnd, true)
+	win.DragAcceptFiles(hwnd, true)
 	control_start()
-	ui.scale = f32(win.GetDpiForWindow(app.hwnd)) / 96
+	ui.scale = f32(win.GetDpiForWindow(hwnd)) / 96
 	ui.clip = NO_CLIP_RECT
 	// SWP_FRAMECHANGED makes Windows ask WM_NCCALCSIZE again, which removes the system title bar.
-	win.SetWindowPos(app.hwnd, nil, 0, 0, i32(1200 * ui.scale), i32(800 * ui.scale), win.SWP_NOMOVE | win.SWP_NOZORDER | win.SWP_FRAMECHANGED)
+	win.SetWindowPos(hwnd, nil, 0, 0, i32(1200 * ui.scale), i32(800 * ui.scale), win.SWP_NOMOVE | win.SWP_NOZORDER | win.SWP_FRAMECHANGED)
 
 	if !gfx_init(&app.gfx, app.hwnd) {
 		win.MessageBoxW(nil, win.L("Direct3D 11 initialisation failed."), win.L("ferro"), win.MB_ICONERROR)
@@ -592,7 +350,7 @@ main :: proc() {
 	app.dirty = true
 	show := win.SW_SHOWDEFAULT
 	if app.update.handoff_clicked != 0 {show = win.SW_SHOWMAXIMIZED if app.update.show_maximized else win.SW_SHOWNORMAL}
-	win.ShowWindow(app.hwnd, show)
+	win.ShowWindow(hwnd, show)
 	// Idle costs nothing: the loop sleeps until input, a core event or a theme file change.
 	for {
 		msg: win.MSG
@@ -618,14 +376,13 @@ main :: proc() {
 		// The theme folder watch only exists once the core has told us where it is.
 		handles: [2]win.HANDLE
 		count: u32
-		if app.core.wait != nil {handles[count] = app.core.wait; count += 1}
+		if app.core.wait != nil {handles[count] = win.HANDLE(app.core.wait); count += 1}
 		watch_index := count
-		if app.theme_watch != nil {handles[count] = app.theme_watch; count += 1}
+		if app.theme_watch != nil {handles[count] = win.HANDLE(app.theme_watch); count += 1}
 		wait := win.MsgWaitForMultipleObjects(count, &handles[0], false, win.INFINITE, win.QS_ALLINPUT)
 		if app.theme_watch != nil && wait == win.WAIT_OBJECT_0 + watch_index {
-			win.FindNextChangeNotification(app.theme_watch)
-			refresh_theme_list()
-			if !app.game_mode {apply_theme(strings.clone(app.theme_file, context.temp_allocator))}
+			win.FindNextChangeNotification(win.HANDLE(app.theme_watch))
+			theme_files_changed()
 		}
 	}
 }

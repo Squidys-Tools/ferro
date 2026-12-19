@@ -1,15 +1,29 @@
+// The payload format and manifest are platform-neutral (the archive is how the payload travels). Everything
+// else is the Win32 installer proper; macOS installation is a deferred port stream and gets no stub behavior.
 pub mod archive;
 pub mod args;
+#[cfg(windows)]
 pub mod install;
+#[cfg(windows)]
 mod install_lock;
 pub mod manifest;
+#[cfg(windows)]
 pub mod paths;
+#[cfg(windows)]
 pub mod processes;
+#[cfg(windows)]
 pub mod registry;
+#[cfg(windows)]
 mod restart_manager;
+#[cfg(test)]
+pub mod testutil;
+#[cfg(windows)]
 pub mod shortcuts;
+#[cfg(windows)]
 pub mod ui;
+#[cfg(windows)]
 pub mod util;
+#[cfg(windows)]
 pub mod winfs;
 
 use anyhow::{Result, bail};
