@@ -201,18 +201,14 @@ page_settings :: proc(r: Rect) {
 		ry += 14 * s
 		section_label("ADD AN ACCOUNT", body.x + 2 * s, ry)
 		ry += fonts.strong.height + 10 * s
+		// Sign-in is always available: a configured application id uses the third-party flow, everything
+		// else falls back to the first-party paste-back flow.
 		msa_info := "Needed for online servers, Realms and skins."
-		if !app.msa {msa_info = "Microsoft sign-in isn't available in this build."}
-		else if app.msa_request != 0 {msa_info = "Finish sign-in in the dialog."}
+		if app.msa_request != 0 {msa_info = "Finish sign-in in the dialog."}
 		ctl := setting_row({body.x, ry, w, row_h}, "Microsoft account", msa_info, 180 * s, Icon.Person)
-		if !app.msa {
-			label := "Unavailable"
-			draw_text(g, &fonts.body, label, ctl.x + (ctl.w - text_width(&fonts.body, label)) / 2, ctl.y + (ctl.h - fonts.body.height) / 2, c.text_muted)
-		} else {
-			label := "Signing in..." if app.msa_request != 0 else "Sign in"
-			if button(g, fonts, t, label, ctl, .Primary, "microsoft", nil, true, "button:microsoft-signin") && app.msa_request == 0 {
-				start_microsoft_signin()
-			}
+		label := "Signing in..." if app.msa_request != 0 else "Sign in"
+		if button(g, fonts, t, label, ctl, .Primary, "microsoft", nil, true, "button:microsoft-signin") && app.msa_request == 0 {
+			start_microsoft_signin()
 		}
 		next(&ry, row_h)
 		if app.offline_allowed {

@@ -89,6 +89,14 @@ App :: struct {
 	device_uri:      string,
 	msa_request:     u64,
 	msa_cancel:      u64,
+	// First-party sign-in (no configured application id): the sign-in URL to open/copy, and the pasted
+	// redirect address the flow waits for. login_paste_error explains why the last paste was refused;
+	// login_paste_accepted means the core took it and sign-in is finishing.
+	login_url:            string,
+	login_paste:          Text_Field,
+	login_paste_request:  u64,
+	login_paste_error:    string,
+	login_paste_accepted: bool,
 	msa:             bool, // this build/config has a Microsoft application id (demo data uses a fake one)
 	offline_allowed: bool, // a currently stored Microsoft account has verified Minecraft ownership
 	on_launch:       On_Launch,

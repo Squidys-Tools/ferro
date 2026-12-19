@@ -18,6 +18,9 @@ md-5 = "0.11.0"
 httpdate = "1.0.3"
 reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "json", "form", "query", "gzip", "system-proxy"] }
 sha2 = "=0.11.1"
+# P-256 ECDSA for the Xbox first-party sign-in proof-of-possession device key. Kept minimal: ECDSA signing plus
+# PKCS#8 PEM persistence. Versions line up with the already-locked RustCrypto crates (signature 3.x, rand_core 0.10).
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "pem", "alloc"] }
 # Update signatures. Pinned: curve25519-dalek 5.1.0 was under two weeks old when this was added.
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
 curve25519-dalek = { version = "=5.0.0", default-features = false }

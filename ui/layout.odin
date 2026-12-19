@@ -623,7 +623,7 @@ draw_dialog :: proc(W, H: f32) {
 	case .Report_Problem: w, h = min(W - 80 * s, 820 * s), min(H - 80 * s, 660 * s)
 	case .Launch_Check: w, h = min(W - 80 * s, 760 * s), min(H - 80 * s, 560 * s)
 	case .Blocked: w, h = min(W - 80 * s, 760 * s), min(H - 80 * s, 244 * s + 4 * fonts.body.height + 68 * s * f32(max(1, len(app.blocked.files))))
-	case .Sign_In: w, h = min(W - 80 * s, 620 * s), min(H - 80 * s, 330 * s)
+	case .Sign_In: w, h = min(W - 80 * s, 620 * s), min(H - 80 * s, 400 * s if app.login_url != "" else 330 * s)
 	case .Reauth: w, h = min(W - 80 * s, 640 * s), min(H - 80 * s, 330 * s)
 	}
 	panel := Rect{(W - w) / 2, (H - h) / 2, w, h}
@@ -848,6 +848,70 @@ draw_dialog :: proc(W, H: f32) {
 dialog_sign_in :: proc(inner: Rect) {
 	g, t, fonts, s := &app.gfx, &app.theme, &app.fonts, ui.scale
 	c := &t.colors
+	if app.login_url != "" {
+		// First-party sign-in: the browser lands on a fixed Microsoft page at the end, so the user copies its
+		// address back here. The core validates the paste (state, code, decline) and reports by event.
+		page_title("Sign in with Microsoft", inner)
+		y := inner.y + fonts.title.height + 14 * s
+		intro := "Sign in with Microsoft in the browser window that opened. When the browser finishes, it lands on a blank page. Copy that page's full address and paste it below."
+		for line in wrap_text(&fonts.body, intro, inner.w, 3) {
+			muted(line, inner.x, y)
+			y += fonts.body.height + 2 * s
+		}
+		y += 12 * s
+
+		// The URL the browser opened, for when it didn't (copy it into one manually).
+		draw_slot(g, .Input, {inner.x, y, inner.w, 40 * s})
+		draw_text(g, &fonts.mono, fit_text(&fonts.mono, app.login_url, inner.w - 20 * s), inner.x + 10 * s, y + (40 * s - fonts.mono.height) / 2, c.text_muted)
+		y += 40 * s + 20 * s
+
+		submitted := false
+		if app.login_paste_accepted {
+			muted("Finishing sign-in...", inner.x, y + 12 * s)
+		} else {
+			submitted = text_field(g, fonts, t, &app.login_paste, "Paste the page address here", {inner.x, y, inner.w, 44 * s})
+		}
+		y += 44 * s + 8 * s
+		if app.login_paste_error != "" {
+			for line in wrap_text(&fonts.body, app.login_paste_error, inner.w, 2) {
+				draw_text(g, &fonts.body, line, inner.x, y, c.danger)
+				y += fonts.body.height + 2 * s
+			}
+		} else if !app.login_paste_accepted {
+			muted("The address starts with https://login.live.com/oauth20_desktop.srf", inner.x, y)
+		}
+
+		by := inner.y + inner.h - 42 * s
+		bx := inner.x + inner.w
+		bw := f32(120 * s)
+		bx -= bw
+		confirm := "Confirm"
+		if app.login_paste_request != 0 {confirm = "Checking..."}
+		if button(g, fonts, t, confirm, {bx, by, bw, 42 * s}, .Primary, "", nil, true, "button:signin-confirm") || submitted {
+			submit_login_paste()
+		}
+		bw = 104 * s
+		bx -= bw + 8 * s
+		if button(g, fonts, t, "Cancelling..." if app.msa_cancel != 0 else "Cancel", {bx, by, bw, 42 * s}, .Ghost, "", nil, true, "button:signin-cancel") {
+			cancel_microsoft_signin()
+		}
+		bw = 108 * s
+		bx -= bw + 8 * s
+		if button(g, fonts, t, "Copy link", {bx, by, bw, 42 * s}, .Secondary, "", nil, true, "button:signin-copy") {
+			if copy_to_clipboard(app.login_url) {
+				set_status("Copied sign-in link")
+			} else {
+				replace(&app.error, "Couldn't copy the sign-in link")
+			}
+		}
+		bw = 128 * s
+		bx -= bw + 8 * s
+		if button(g, fonts, t, "Open page", {bx, by, bw, 42 * s}, .Secondary, "", Icon.External, true, "button:signin-open") {
+			open_path(app.login_url)
+		}
+		return
+	}
+
 	page_title("Sign in with Microsoft", inner)
 	y := inner.y + fonts.title.height + 18 * s
 	intro := "A browser window may open for Microsoft sign-in. You can also open the device page and enter this code; whichever sign-in finishes first is used."

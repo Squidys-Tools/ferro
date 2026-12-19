@@ -10,6 +10,7 @@ pub mod diagnostics;
 pub mod download;
 pub mod duplicate;
 mod filelock;
+mod first_party;
 mod fs;
 pub mod gc;
 pub mod icons;
